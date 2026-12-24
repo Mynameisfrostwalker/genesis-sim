@@ -1,0 +1,9 @@
+[package]
+name = "genesis-art"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+genesis-sim = { path = "../genesis-sim" }
+png.workspace = true
