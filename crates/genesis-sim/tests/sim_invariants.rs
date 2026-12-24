@@ -570,6 +570,24 @@ fn sim_year1_frontier_camp_and_growth() {
             t.name,
             t.residents.len()
         );
+        assert!(
+            t.known_towns.is_empty(),
+            "Starting camp {} should begin with empty known_towns on Y1 D1, got {}",
+            t.name,
+            t.known_towns.len()
+        );
+        let distinct_tiles: BTreeSet<(u16, u16)> = t
+            .residents
+            .iter()
+            .filter_map(|&pid| world.person(pid).map(|p| p.tile))
+            .collect();
+        assert!(
+            distinct_tiles.len() >= 4.min(t.residents.len()),
+            "Starting camp {} residents must spread across >= 4 distinct tiles on Y1 D1 (got {} across {} residents)",
+            t.name,
+            distinct_tiles.len(),
+            t.residents.len()
+        );
     }
     let prebuilt_dwellings = world
         .buildings
@@ -590,13 +608,31 @@ fn sim_year1_frontier_camp_and_growth() {
         "Year 1 Day 1 camps must begin with 0 prebuilt farms"
     );
 
-    // Step organically over Years 1..=50 and verify frontier camp -> hut -> farm -> palisade -> stone wall growth
+    // Step organically over Years 1..=50 and verify frontier camp -> spread/explore -> hut -> farm -> palisade -> stone wall growth
+    let mut saw_spread_away_from_center = false;
+    let mut saw_neighbor_discovery = false;
     let mut saw_dwelling = false;
     let mut saw_farm = false;
     let mut saw_palisade = false;
     let mut saw_stone_wall = false;
-    for _ in 0..50 {
+    for yr in 1..=50 {
         world.step_years(1);
+        if yr <= 10 {
+            for t in world.towns.iter().filter(|t| t.alive) {
+                let away_tiles: BTreeSet<(u16, u16)> = t
+                    .residents
+                    .iter()
+                    .filter_map(|&pid| world.person(pid).map(|p| p.tile))
+                    .filter(|&tile| tile != t.center)
+                    .collect();
+                if away_tiles.len() >= 2 {
+                    saw_spread_away_from_center = true;
+                }
+                if !t.known_towns.is_empty() {
+                    saw_neighbor_discovery = true;
+                }
+            }
+        }
         if world
             .buildings
             .iter()
@@ -625,6 +661,14 @@ fn sim_year1_frontier_camp_and_growth() {
         0,
         "Year 50 frontier growth violations:\n{}",
         format_diagnostics_report(&y50_diag)
+    );
+    assert!(
+        saw_spread_away_from_center,
+        "Expected residents to spread across multiple tiles away from town.center within Years 1..=10"
+    );
+    assert!(
+        saw_neighbor_discovery,
+        "Expected land explorers to organically discover at least one neighboring town within Years 1..=10"
     );
     assert!(saw_dwelling, "Expected first Dwelling hut built within 50 years");
     assert!(saw_farm, "Expected first FarmPlot cleared within 50 years");

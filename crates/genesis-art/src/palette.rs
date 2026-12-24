@@ -419,6 +419,70 @@ pub const fn day_phase_ambient(phase: DayPhase) -> [f32; 3] {
     }
 }
 
+#[inline]
+fn smoothstep01(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+#[inline]
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let s = smoothstep01(t);
+    [
+        a[0] + (b[0] - a[0]) * s,
+        a[1] + (b[1] - a[1]) * s,
+        a[2] + (b[2] - a[2]) * s,
+    ]
+}
+
+/// Smooth continuous ambient tint across the full day cycle (`0.0..1.0`):
+/// Dawn (`0.0`) -> Day (`0.33`) -> Dusk (`0.62`) -> readable twilight Night (`0.85`) -> Dawn.
+/// When `fast_forward_mode` is `true` (`10x`/`100x`), holds steady daylight to prevent strobing.
+pub fn continuous_day_ambient(day_time_01: f32, fast_forward_mode: bool) -> [f32; 3] {
+    if fast_forward_mode {
+        return [1.0, 1.0, 1.0];
+    }
+    const DAWN: [f32; 3] = [0.93, 0.88, 0.85];
+    const DAY: [f32; 3] = [1.00, 1.00, 1.00];
+    const DUSK: [f32; 3] = [0.96, 0.85, 0.75];
+    const NIGHT: [f32; 3] = [0.58, 0.62, 0.78];
+
+    let t = day_time_01.rem_euclid(1.0);
+    if t < 0.33 {
+        lerp3(DAWN, DAY, t / 0.33)
+    } else if t < 0.62 {
+        lerp3(DAY, DUSK, (t - 0.33) / (0.62 - 0.33))
+    } else if t < 0.85 {
+        lerp3(DUSK, NIGHT, (t - 0.62) / (0.85 - 0.62))
+    } else {
+        lerp3(NIGHT, DAWN, (t - 0.85) / (1.0 - 0.85))
+    }
+}
+
+/// Smooth continuous window/torchlight intensity curve (`0.0..=1.0`) matching `continuous_day_ambient`.
+/// Returns `0.0` during `fast_forward_mode` so `10x`/`100x` stays crisp and strobe-free.
+pub fn continuous_light_intensity(day_time_01: f32, fast_forward_mode: bool) -> f32 {
+    if fast_forward_mode {
+        return 0.0;
+    }
+    let t = day_time_01.rem_euclid(1.0);
+    if t < 0.22 {
+        // Dawn fading out into bright morning
+        0.35 * (1.0 - smoothstep01(t / 0.22))
+    } else if t < 0.50 {
+        0.0
+    } else if t < 0.62 {
+        // Golden dusk warming up lanterns
+        0.55 * smoothstep01((t - 0.50) / 0.12)
+    } else if t < 0.85 {
+        // Full twilight glow
+        0.55 + 0.45 * smoothstep01((t - 0.62) / (0.85 - 0.62))
+    } else {
+        // Late night dimming toward dawn
+        1.0 - 0.65 * smoothstep01((t - 0.85) / (1.0 - 0.85))
+    }
+}
+
 /// Whether cottage windows and street lanterns glow warmly.
 #[inline]
 pub const fn is_lit_phase(phase: DayPhase) -> bool {

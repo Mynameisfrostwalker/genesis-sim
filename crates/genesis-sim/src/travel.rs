@@ -5,9 +5,9 @@
 
 use crate::id::{PersonId, TownId};
 use crate::types::{
-    ActivityMode, ChronicleCategory, DayPhase, DeathCause, FieldMission, FieldMissionKind,
-    FoundingOrigin, GoodKind, IntelRecord, OutcastKind, Season, SocialRole, TechId, TownTask,
-    VisualScene, VisualSceneKind, WeatherKind,
+    ActivityMode, CarryKind, ChronicleCategory, DayPhase, DeathCause, FieldMission,
+    FieldMissionKind, FoundingOrigin, GoodKind, IntelRecord, OutcastKind, Season, SocialRole,
+    TechId, TownTask, VisualScene, VisualSceneKind, WeatherKind,
 };
 use crate::world::SimWorld;
 
@@ -297,6 +297,11 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
     let is_winter = world.clock.season == Season::Winter;
     let is_blizzard = world.climate.global_weather == WeatherKind::Blizzard;
 
+    // On Day 2 of each season (including Year 1 Spring Day 2!), dispatch visible land explorers.
+    if phase == DayPhase::Dawn && world.clock.day_in_season == 2 {
+        step_season_land_explorers(world);
+    }
+
     // 1. Advance active LandlessCamp marches so captain + band walk together strictly on land.
     let camp_count = world.camps.len();
     for ci in 0..camp_count {
@@ -372,6 +377,11 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
 
         match activity {
             ActivityMode::InFieldMission { mut mission } => {
+                // Caravan traders are driven and settled by `trade.rs` — never override or teleport them here.
+                if mission.kind == FieldMissionKind::TradeCaravan {
+                    continue;
+                }
+
                 // Guarantee traveler stands on passable land (zero water walking!).
                 let mut cur_tile = tile;
                 if !crate::topology::is_passable_on_foot(world, cur_tile.0, cur_tile.1) {
@@ -649,6 +659,9 @@ fn record_en_route_discoveries(
     origin_town: TownId,
     tile: (u16, u16),
 ) {
+    // First-sighting terrain discovery chronicle (shared with `people.rs`).
+    crate::people::record_terrain_discovery(world, person_id, tile);
+
     // Region first-discovery chronicle alert.
     let region_id = world.tile(tile.0, tile.1).region_id;
     if let Some(region) = world.regions.get_mut(region_id.index()) {
@@ -671,14 +684,20 @@ fn record_en_route_discoveries(
         }
     }
 
-    // Nearby town discovery -> carrier contact!
+    // Nearby town discovery -> First Contact + bidirectional carrier intel!
     let nearby_towns: Vec<TownId> = world
         .towns
         .iter()
-        .filter(|t| t.alive && t.id != origin_town && chebyshev_dist(t.center, tile) <= 8)
+        .filter(|t| t.alive && t.id != origin_town && chebyshev_dist(t.center, tile) <= 6)
         .map(|t| t.id)
         .collect();
     for other in nearby_towns {
+        let already_known = world
+            .town(origin_town)
+            .is_some_and(|t| t.known_towns.contains(&other));
+        if !already_known {
+            crate::diplomacy::handle_first_contact(world, origin_town, other, Some(person_id));
+        }
         exchange_carrier_intel(world, origin_town, other);
     }
 
@@ -893,13 +912,133 @@ fn handle_mission_arrival(world: &mut SimWorld, pid: PersonId, mission: FieldMis
                 };
             }
         }
-        FieldMissionKind::LandExplore
-        | FieldMissionKind::SeaExplore
-        | FieldMissionKind::TradeCaravan => {
+        FieldMissionKind::LandExplore => {
+            record_en_route_discoveries(world, pid, mission.origin_town, mission.target_tile);
+            if let Some(p) = world.person_mut(pid) {
+                p.skills.exploration = p.skills.exploration.saturating_add(2).min(100);
+                p.carrying = CarryKind::None;
+            }
+            return_traveler_home(world, pid, mission.origin_town);
+        }
+        FieldMissionKind::SeaExplore => {
             if let Some(p) = world.person_mut(pid) {
                 p.skills.exploration = p.skills.exploration.saturating_add(2).min(100);
             }
             return_traveler_home(world, pid, mission.origin_town);
+        }
+        FieldMissionKind::TradeCaravan => {}
+    }
+}
+
+/// Dispatches real visible land explorers (`FieldMissionKind::LandExplore`, `CarryKind::Scroll`)
+/// from every living town that has not yet discovered all living same-landmass towns.
+pub fn step_season_land_explorers(world: &mut SimWorld) {
+    let town_ids: Vec<TownId> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive && t.under_siege.is_none())
+        .map(|t| t.id)
+        .collect();
+
+    for tid in town_ids {
+        // Skip if this town already has an active LandExplore scout out in the field.
+        let has_active_scout = world.people.iter().any(|p| {
+            p.alive
+                && matches!(
+                    &p.activity,
+                    ActivityMode::InFieldMission { mission }
+                        if mission.origin_town == tid && mission.kind == FieldMissionKind::LandExplore
+                )
+        });
+        if has_active_scout {
+            continue;
+        }
+
+        let Some((origin_center, origin_lm, known)) = world
+            .town(tid)
+            .map(|t| (t.center, t.landmass_id, t.known_towns.clone()))
+        else {
+            continue;
+        };
+
+        // Target nearest unknown living town on the same landmass (or nearest undiscovered region!).
+        let target_tile = world
+            .towns
+            .iter()
+            .filter(|t| {
+                t.alive
+                    && t.id != tid
+                    && !known.contains(&t.id)
+                    && (origin_lm == 0 || t.landmass_id == origin_lm)
+            })
+            .min_by_key(|t| chebyshev_dist(t.center, origin_center))
+            .map(|t| t.center)
+            .or_else(|| {
+                if world.clock.year <= 15 {
+                    world
+                        .regions
+                        .iter()
+                        .filter(|r| {
+                            r.discovered_year.is_none()
+                                && crate::topology::is_passable_on_foot(world, r.center.0, r.center.1)
+                                && (origin_lm == 0
+                                    || world
+                                        .topology
+                                        .landmass_id
+                                        .get(world.tile_idx(r.center.0, r.center.1))
+                                        .copied()
+                                        .unwrap_or(0)
+                                        == origin_lm)
+                        })
+                        .min_by_key(|r| chebyshev_dist(r.center, origin_center))
+                        .map(|r| r.center)
+                } else {
+                    None
+                }
+            });
+        let Some(dest_tile) = target_tile else {
+            continue;
+        };
+
+        // Pick a healthy non-ruler adult resident (keep at least 3 civilians at home).
+        let Some(residents) = world.town(tid).map(|t| t.residents.clone()) else {
+            continue;
+        };
+        if residents.len() <= 3 {
+            continue;
+        }
+        let scout = residents
+            .iter()
+            .copied()
+            .filter(|&pid| {
+                Some(pid) != world.inhabited_person
+                    && !crate::titles::is_sitting_ruler(world, pid)
+                    && world.person(pid).is_some_and(|p| {
+                        p.alive
+                            && (16..=58).contains(&p.age)
+                            && matches!(p.activity, ActivityMode::InTown { .. })
+                    })
+            })
+            .max_by_key(|&pid| {
+                world
+                    .person(pid)
+                    .map(|p| (p.skills.exploration as u32) * 2 + p.skills.foraging as u32)
+                    .unwrap_or(0)
+            });
+
+        if let Some(scout_id) = scout {
+            if start_field_mission(
+                world,
+                scout_id,
+                FieldMissionKind::LandExplore,
+                tid,
+                dest_tile,
+                None,
+            ) {
+                if let Some(p) = world.person_mut(scout_id) {
+                    p.carrying = CarryKind::Scroll;
+                }
+            }
         }
     }
 }

@@ -4,7 +4,7 @@
 //! and carrier intel + trade-hub rumor propagation.
 //! Owned in Wave 2B by `sim-world`.
 
-use crate::id::{CaravanId, ShipId, TownId};
+use crate::id::{CaravanId, PersonId, ShipId, TownId};
 use crate::types::*;
 use crate::world::SimWorld;
 
@@ -88,6 +88,11 @@ fn dispatch_caravan_internal(
         return None;
     }
 
+    // Require at least 2 buildings (established settlement) and a real discovery before dispatching caravans!
+    if o_town.known_towns.is_empty() || o_town.buildings.len() < 2 {
+        return None;
+    }
+
     let realm_o = crate::titles::top_liege(world, o_town.barony_title);
     let realm_t = crate::titles::top_liege(world, t_town.barony_title);
     if crate::war::are_realms_at_war(world, realm_o, realm_t) {
@@ -105,6 +110,53 @@ fn dispatch_caravan_internal(
         return None;
     }
 
+    // ALWAYS assign a real living Trader (prefer Burgher::Merchant, fallback to highest-trading non-ruler adult InTown).
+    // Keep at least 4 adults home so small camps never empty out!
+    let (merchant_id, in_town_adults) = match world.town(origin) {
+        Some(t) => {
+            let mut adults = 0usize;
+            let mut best_merchant: Option<PersonId> = None;
+            let mut best_fallback: Option<(u8, PersonId)> = None;
+            for &pid in &t.residents {
+                let Some(p) = world.person(pid) else {
+                    continue;
+                };
+                if !p.alive || p.age < 16 {
+                    continue;
+                }
+                if !matches!(p.activity, ActivityMode::InTown { .. }) {
+                    continue;
+                }
+                adults += 1;
+                if matches!(p.role, SocialRole::Ruler { .. }) || p.occupation_locked {
+                    continue;
+                }
+                if matches!(
+                    p.role,
+                    SocialRole::Burgher {
+                        craft: CraftKind::Merchant,
+                        ..
+                    }
+                ) {
+                    if best_merchant.is_none() {
+                        best_merchant = Some(pid);
+                    }
+                } else if matches!(p.role, SocialRole::Commoner { .. }) {
+                    let score = p.skills.trading;
+                    if best_fallback.is_none_or(|(bs, _)| score > bs) {
+                        best_fallback = Some((score, pid));
+                    }
+                }
+            }
+            (best_merchant.or_else(|| best_fallback.map(|(_, id)| id)), adults)
+        }
+        None => (None, 0),
+    };
+    if in_town_adults < 4 {
+        return None;
+    }
+    let merchant_id = merchant_id?;
+
     // Deduct real cargo from origin town stockpile
     if let Some(o) = world.town_mut(origin) {
         let take = (amount as u32).min(o.stockpiles[good as usize]);
@@ -113,22 +165,6 @@ fn dispatch_caravan_internal(
         }
         o.stockpiles[good as usize] -= take;
     }
-
-    // Pick a local merchant/burgher tag if available (without pulling rulers/exiles!)
-    let merchant_id = world.town(origin).and_then(|t| {
-        t.residents.iter().copied().find(|&pid| {
-            world.person(pid).is_some_and(|p| {
-                p.alive
-                    && matches!(
-                        p.role,
-                        SocialRole::Burgher {
-                            craft: CraftKind::Merchant,
-                            ..
-                        }
-                    )
-            })
-        })
-    });
 
     // Advance a tiny toll purse (conserved from origin treasury -> caravan -> bridge/pass owners -> origin)
     let purse = world
@@ -141,13 +177,36 @@ fn dispatch_caravan_internal(
         .unwrap_or(0);
 
     let start_tile = path[0];
+    let target_tile = *path.last().unwrap_or(&start_tile);
+    let carry = carry_for_good(good);
+
+    // Move the real Trader into FieldMissionKind::TradeCaravan visibly on the map
+    if let Some(p) = world.person_mut(merchant_id) {
+        p.prev_tile = p.tile;
+        p.tile = start_tile;
+        p.walk_target = None;
+        p.walk_path.clear();
+        p.carrying = carry;
+        p.activity = ActivityMode::InFieldMission {
+            mission: FieldMission {
+                kind: FieldMissionKind::TradeCaravan,
+                origin_town: origin,
+                target_tile,
+                rations_days: 45,
+                camped_tonight: false,
+                sponsor_id: None,
+            },
+        };
+    }
+
     let cid = CaravanId(world.caravans.len() as u32);
     world.caravans.push(Caravan {
         id: cid,
         origin_town: origin,
         target_town: target,
-        merchant_id,
+        merchant_id: Some(merchant_id),
         tile: start_tile,
+        prev_tile: start_tile,
         path,
         good,
         amount,
@@ -163,9 +222,56 @@ fn dispatch_caravan_internal(
     Some(cid)
 }
 
+#[inline]
+fn carry_for_good(good: GoodKind) -> CarryKind {
+    match good {
+        GoodKind::Grain | GoodKind::Bread | GoodKind::Fish | GoodKind::Salt | GoodKind::Spice => {
+            CarryKind::Grain
+        }
+        GoodKind::Timber | GoodKind::Firewood | GoodKind::Stone | GoodKind::IronOre => {
+            CarryKind::Timber
+        }
+        _ => CarryKind::Scroll,
+    }
+}
+
+fn return_trader_to_town(world: &mut SimWorld, merchant_id: Option<PersonId>, origin: TownId) {
+    let Some(mid) = merchant_id else {
+        return;
+    };
+    let safe_tile = world.town(origin).map(|t| t.center).unwrap_or((0, 0));
+    if let Some(p) = world.person_mut(mid) {
+        if !p.alive {
+            return;
+        }
+        if matches!(
+            p.activity,
+            ActivityMode::InFieldMission {
+                mission: FieldMission {
+                    kind: FieldMissionKind::TradeCaravan,
+                    ..
+                }
+            }
+        ) {
+            p.prev_tile = p.tile;
+            p.tile = safe_tile;
+            p.carrying = CarryKind::None;
+            p.walk_target = None;
+            p.walk_path.clear();
+            p.activity = ActivityMode::InTown {
+                task: TownTask::Trading,
+            };
+        }
+    }
+}
+
 fn pick_best_land_trade_target(world: &SimWorld, origin: TownId) -> Option<(TownId, bool)> {
     let o_town = world.town(origin)?;
-    if o_town.under_siege.is_some() || o_town.gates_quarantined {
+    if o_town.under_siege.is_some()
+        || o_town.gates_quarantined
+        || o_town.known_towns.is_empty()
+        || o_town.buildings.len() < 2
+    {
         return None;
     }
     let realm_o = crate::titles::top_liege(world, o_town.barony_title);
@@ -277,67 +383,99 @@ fn pick_best_surplus_good(origin: &Town, target: &Town) -> Option<(GoodKind, u16
     best.map(|(_, g, q)| (g, q))
 }
 
+/// Smooth visual subtick step (`1x–5x`, zero `SimRng` perturbation):
+/// advances each active caravan 1 tile along its path and keeps its Trader synced.
+pub fn step_subtick_caravans(world: &mut SimWorld) {
+    let clen = world.caravans.len();
+    for i in 0..clen {
+        if !world.caravans[i].active {
+            continue;
+        }
+        step_caravan_one_tile(world, i);
+    }
+    world.caravans.retain(|c| c.active);
+}
+
+fn step_caravan_one_tile(world: &mut SimWorld, i: usize) -> bool {
+    if !world.caravans[i].active {
+        return false;
+    }
+    if world.caravans[i].path.is_empty() {
+        settle_caravan_leg(world, i);
+        return false;
+    }
+    let next_tile = world.caravans[i].path[0];
+    // Strictly enforce zero water-walking (e.g., if a timber bridge burned mid-route!)
+    if !crate::topology::is_passable_on_foot(world, next_tile.0, next_tile.1) {
+        if !world.caravans[i].returning {
+            let orig = world.caravans[i].origin_town;
+            let cur = world.caravans[i].tile;
+            let orig_center = world.town(orig).map(|t| t.center).unwrap_or(cur);
+            if let Some(ret_path) = crate::topology::find_land_route(world, cur, orig_center) {
+                world.caravans[i].returning = true;
+                world.caravans[i].path = ret_path;
+                return true;
+            }
+        }
+        refund_and_close_caravan(world, i);
+        return false;
+    }
+
+    let prev = world.caravans[i].tile;
+    world.caravans[i].prev_tile = prev;
+    world.caravans[i].path.remove(0);
+    world.caravans[i].tile = next_tile;
+
+    // Keep Trader person synced tile-for-tile with their caravan
+    if let Some(mid) = world.caravans[i].merchant_id {
+        let carry = carry_for_good(world.caravans[i].good);
+        if let Some(p) = world.person_mut(mid) {
+            if p.alive {
+                p.prev_tile = prev;
+                p.tile = next_tile;
+                p.carrying = carry;
+            }
+        }
+    }
+
+    // Organic road wear driving Dirt -> Cobble -> Paved Highway (never trample FarmPlots!)
+    if world.in_bounds(next_tile.0 as i32, next_tile.1 as i32) {
+        let tidx = world.tile_idx(next_tile.0, next_tile.1);
+        let is_farm = world.tiles[tidx].building.is_some_and(|bid| {
+            world
+                .buildings
+                .get(bid.index())
+                .is_some_and(|b| b.kind == BuildingKind::FarmPlot)
+        });
+        if !is_farm {
+            world.tiles[tidx].road_traffic = world.tiles[tidx].road_traffic.saturating_add(1);
+            if tidx < world.road_wear.len() {
+                world.road_wear[tidx] = world.road_wear[tidx].saturating_add(3);
+            }
+            if world.tiles[tidx].road == RoadTier::None && world.tiles[tidx].road_traffic >= 8 {
+                world.tiles[tidx].road = RoadTier::Dirt;
+            }
+        }
+    }
+
+    // Collect Bridge & Mountain Pass tolls (conserved coin!)
+    collect_transit_tolls(world, i, next_tile);
+
+    if world.caravans[i].path.is_empty() {
+        settle_caravan_leg(world, i);
+        return false;
+    }
+    true
+}
+
 fn advance_caravans(world: &mut SimWorld) {
     let clen = world.caravans.len();
     for i in 0..clen {
         if !world.caravans[i].active {
             continue;
         }
-        let steps = 3usize;
-        for _ in 0..steps {
-            if !world.caravans[i].active {
-                break;
-            }
-            if world.caravans[i].path.is_empty() {
-                settle_caravan_leg(world, i);
-                break;
-            }
-            let next_tile = world.caravans[i].path[0];
-            // Strictly enforce zero water-walking (e.g., if a timber bridge burned mid-route!)
-            if !crate::topology::is_passable_on_foot(world, next_tile.0, next_tile.1) {
-                // Turn back cleanly to origin or safely terminate returning coin/goods
-                if !world.caravans[i].returning {
-                    let orig = world.caravans[i].origin_town;
-                    let cur = world.caravans[i].tile;
-                    let orig_center = world.town(orig).map(|t| t.center).unwrap_or(cur);
-                    if let Some(ret_path) = crate::topology::find_land_route(world, cur, orig_center) {
-                        world.caravans[i].returning = true;
-                        world.caravans[i].path = ret_path;
-                        continue;
-                    }
-                }
-                refund_and_close_caravan(world, i);
-                break;
-            }
-
-            world.caravans[i].path.remove(0);
-            world.caravans[i].tile = next_tile;
-
-            // Organic road wear driving Dirt -> Cobble -> Paved Highway (never trample FarmPlots!)
-            if world.in_bounds(next_tile.0 as i32, next_tile.1 as i32) {
-                let tidx = world.tile_idx(next_tile.0, next_tile.1);
-                let is_farm = world.tiles[tidx].building.is_some_and(|bid| {
-                    world
-                        .buildings
-                        .get(bid.index())
-                        .is_some_and(|b| b.kind == BuildingKind::FarmPlot)
-                });
-                if !is_farm {
-                    world.tiles[tidx].road_traffic = world.tiles[tidx].road_traffic.saturating_add(1);
-                    if tidx < world.road_wear.len() {
-                        world.road_wear[tidx] = world.road_wear[tidx].saturating_add(3);
-                    }
-                    if world.tiles[tidx].road == RoadTier::None && world.tiles[tidx].road_traffic >= 8 {
-                        world.tiles[tidx].road = RoadTier::Dirt;
-                    }
-                }
-            }
-
-            // Collect Bridge & Mountain Pass tolls (conserved coin!)
-            collect_transit_tolls(world, i, next_tile);
-
-            if world.caravans[i].path.is_empty() {
-                settle_caravan_leg(world, i);
+        for _ in 0..3 {
+            if !step_caravan_one_tile(world, i) {
                 break;
             }
         }
@@ -503,6 +641,7 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
             }
         }
         sync_carrier_intel_and_rumors(world, target, origin);
+        return_trader_to_town(world, merchant_id, origin);
         world.caravans[cidx].gold_carried = 0;
         world.caravans[cidx].amount = 0;
         world.caravans[cidx].active = false;
@@ -510,9 +649,9 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
 }
 
 fn refund_and_close_caravan(world: &mut SimWorld, cidx: usize) {
-    let (origin, good, amount, gold) = {
+    let (origin, good, amount, gold, merchant_id) = {
         let c = &world.caravans[cidx];
-        (c.origin_town, c.good, c.amount, c.gold_carried)
+        (c.origin_town, c.good, c.amount, c.gold_carried, c.merchant_id)
     };
     if let Some(o) = world.town_mut(origin) {
         o.treasury = o.treasury.saturating_add(gold);
@@ -520,6 +659,7 @@ fn refund_and_close_caravan(world: &mut SimWorld, cidx: usize) {
             o.stockpiles[good as usize] = o.stockpiles[good as usize].saturating_add(amount as u32);
         }
     }
+    return_trader_to_town(world, merchant_id, origin);
     world.caravans[cidx].gold_carried = 0;
     world.caravans[cidx].amount = 0;
     world.caravans[cidx].active = false;

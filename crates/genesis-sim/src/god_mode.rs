@@ -416,6 +416,7 @@ pub fn cast_god_power(
             };
             world.deer_herds.push(DeerHerd {
                 tile: land_tile,
+                prev_tile: land_tile,
                 count: 6,
             });
             if let Some(tid) = resolved_town {

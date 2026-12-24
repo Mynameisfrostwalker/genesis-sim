@@ -254,7 +254,7 @@ fn draw_town_overview(
         ui.add_space(4.0);
     }
 
-    // 2. Treasury & Debt
+    // 2. Treasury, Debt & Housing Summary
     theme::section_card(ui, |ui| {
         let debt_str = if town.debt_total == 0 {
             "no debt".to_string()
@@ -265,6 +265,34 @@ fn draw_town_overview(
             RichText::new(format!("Treasury: {} gold, {}", town.treasury, debt_str))
                 .color(theme::TEXT_PRIMARY)
                 .strong(),
+        );
+        let living_res = town
+            .residents
+            .iter()
+            .filter(|&&pid| app.world.person(pid).is_some_and(|p| p.alive))
+            .count();
+        let homes = town
+            .buildings
+            .iter()
+            .filter_map(|bid| app.world.buildings.get(bid.index()))
+            .filter(|b| b.kind == BuildingKind::Dwelling && b.abandoned_years == 0)
+            .count();
+        let roofed = town
+            .residents
+            .iter()
+            .filter_map(|&pid| app.world.person(pid))
+            .filter(|p| p.alive && p.home_property.is_some())
+            .count();
+        let without_roof = living_res.saturating_sub(roofed);
+        ui.label(
+            RichText::new(format!(
+                "People: {} living, {}, {} without a roof",
+                living_res,
+                text::plural(homes, "home", "homes"),
+                without_roof
+            ))
+            .color(if without_roof > 0 { theme::WARN_AMBER } else { theme::TEXT_MUTED })
+            .size(11.5),
         );
         if town.unpaid_garrison_seasons > 0 {
             ui.label(
@@ -2366,7 +2394,7 @@ pub fn format_social_role(world: &genesis_sim::SimWorld, person: &Person) -> Str
     }
 }
 
-fn describe_activity(world: &genesis_sim::SimWorld, person: &Person) -> String {
+pub fn describe_activity(world: &genesis_sim::SimWorld, person: &Person) -> String {
     match &person.activity {
         ActivityMode::Dead { year, season, cause } => {
             format!("Deceased (Y{} {} - {})", year, season.short(), cause.label())
@@ -2400,7 +2428,6 @@ fn describe_activity(world: &genesis_sim::SimWorld, person: &Person) -> String {
             FieldMissionKind::CampMarch(_) => "Marching with their landless company".to_string(),
         },
         ActivityMode::InTown { task } => match task {
-            TownTask::Sleeping => "Sleeping, because night has fallen".to_string(),
             TownTask::Working(bid) => {
                 let b = world
                     .buildings
@@ -2409,7 +2436,6 @@ fn describe_activity(world: &genesis_sim::SimWorld, person: &Person) -> String {
                     .unwrap_or("workplace");
                 format!("Working at the {}", b)
             }
-            TownTask::Governing => "Governing from the hall and hearing petitions".to_string(),
             TownTask::InspectingEstate(bid) => {
                 let b = world
                     .buildings
@@ -2418,13 +2444,7 @@ fn describe_activity(world: &genesis_sim::SimWorld, person: &Person) -> String {
                     .unwrap_or("estate");
                 format!("Inspecting their {}", b)
             }
-            TownTask::TrainingAtArms => "Drilling at arms and honing prowess".to_string(),
-            TownTask::Studying => "Studying codices and lore".to_string(),
-            TownTask::Feasting => "Feasting in the hall".to_string(),
-            TownTask::Preaching => "Preaching to the townsfolk".to_string(),
-            TownTask::Socializing => "Conversing at the hearth and tavern".to_string(),
-            TownTask::Foraging => "Foraging in the surrounding wilds".to_string(),
-            TownTask::Idle => "Resting in town".to_string(),
+            other => other.describe().to_string(),
         },
     }
 }

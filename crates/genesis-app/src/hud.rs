@@ -663,133 +663,148 @@ fn draw_bottom_left_panel(app: &mut GenesisApp, ctx: &egui::Context, _canvas: Re
     let minimap_w: u32 = 216;
     let minimap_h: u32 = 152;
 
-    // Bottom-Left Stack: Docked Legend (strictly ABOVE map modes!) -> Region Readout -> 2x3 Map Modes + Minimap
-    // Docking Legend strictly ABOVE guarantees ZERO bottom-edge clipping and ZERO overlap with Bottom Action Bar!
-    egui::Area::new(egui::Id::new("bottom_left_minimap"))
-        .order(Order::Middle)
-        .anchor(Align2::LEFT_BOTTOM, Vec2::new(8.0, -8.0))
-        .show(ctx, |ui| {
-            ui.vertical(|ui| {
-                // 1. Contextual Map-Mode Legend STRICTLY ABOVE the Bottom-Left Minimap box (capped + scrollable!)
-                if !modal_blocking && app.opts.map_mode != ArtMapMode::Terrain {
-                    theme::hud_bar_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
-                        ui.set_width(minimap_w as f32 + 4.0);
-                        ui.label(
-                            RichText::new(format!("{} Legend", map_mode_label(app.opts.map_mode)))
-                                .color(theme::GOLD)
-                                .strong()
-                                .size(11.5),
-                        );
-                        ui.separator();
-                        egui::ScrollArea::vertical()
-                            .id_salt(("map_mode_legend_scroll", app.opts.map_mode as u8))
-                            .max_height(124.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| match app.opts.map_mode {
-                                ArtMapMode::Realms => {
-                                    // STRICT Realms legend filter: ONLY living independent top-level realms holding >= 1 living town!
-                                    let mut realm_counts: std::collections::BTreeMap<genesis_sim::TitleId, usize> =
-                                        std::collections::BTreeMap::new();
-                                    for town in &app.world.towns {
-                                        if !town.alive {
-                                            continue;
+    // 1. Separate floating area for Region Readout + Map-Mode Legend anchored cleanly ABOVE the fixed minimap!
+    //    Separating this guarantees the Minimap NEVER shifts/jitters when region text or legend toggles.
+    let show_legend = !modal_blocking && app.opts.map_mode != ArtMapMode::Terrain;
+    let show_region = !modal_blocking && app.hovered_region_name.is_some();
+    if show_legend || show_region {
+        egui::Area::new(egui::Id::new("bottom_left_legend_and_region"))
+            .order(Order::Middle)
+            .movable(false)
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(8.0, -238.0))
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    if show_legend {
+                        theme::hud_bar_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
+                            ui.set_width(minimap_w as f32 + 4.0);
+                            ui.label(
+                                RichText::new(format!("{} Legend", map_mode_label(app.opts.map_mode)))
+                                    .color(theme::GOLD)
+                                    .strong()
+                                    .size(11.5),
+                            );
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .id_salt(("map_mode_legend_scroll", app.opts.map_mode as u8))
+                                .max_height(124.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| match app.opts.map_mode {
+                                    ArtMapMode::Realms => {
+                                        // STRICT Realms legend filter: ONLY living independent top-level realms holding >= 1 living town!
+                                        let mut realm_counts: std::collections::BTreeMap<genesis_sim::TitleId, usize> =
+                                            std::collections::BTreeMap::new();
+                                        for town in &app.world.towns {
+                                            if !town.alive {
+                                                continue;
+                                            }
+                                            let top = titles::top_liege(&app.world, town.barony_title);
+                                            *realm_counts.entry(top).or_insert(0) += 1;
                                         }
-                                        let top = titles::top_liege(&app.world, town.barony_title);
-                                        *realm_counts.entry(top).or_insert(0) += 1;
-                                    }
-                                    let mut sorted: Vec<(genesis_sim::TitleId, usize)> = realm_counts.into_iter().collect();
-                                    sorted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                                        let mut sorted: Vec<(genesis_sim::TitleId, usize)> = realm_counts.into_iter().collect();
+                                        sorted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
-                                    let mut shown = 0;
-                                    for (rid, town_cnt) in sorted {
-                                        if let Some(t) = app.world.title(rid) {
-                                            if t.dissolved_year.is_none() && t.de_facto_liege.is_none() {
-                                                let lbl = format!("{} ({})", t.name, town_cnt);
-                                                legend_swatch(ui, theme::palette_color32(t.color_idx), &lbl);
-                                                shown += 1;
+                                        let mut shown = 0;
+                                        for (rid, town_cnt) in sorted {
+                                            if let Some(t) = app.world.title(rid) {
+                                                if t.dissolved_year.is_none() && t.de_facto_liege.is_none() {
+                                                    let lbl = format!("{} ({})", t.name, town_cnt);
+                                                    legend_swatch(ui, theme::palette_color32(t.color_idx), &lbl);
+                                                    shown += 1;
+                                                }
+                                            }
+                                        }
+                                        if shown == 0 {
+                                            ui.label(RichText::new("Independent settlements").color(theme::TEXT_MUTED).size(10.5));
+                                        }
+                                    }
+                                    ArtMapMode::Peoples => {
+                                        for c in &app.world.cultures {
+                                            legend_swatch(ui, theme::palette_color32(c.color_idx), &c.name);
+                                        }
+                                    }
+                                    ArtMapMode::Faiths => {
+                                        if app.world.faiths.is_empty() {
+                                            ui.label(RichText::new("Folk shrines (no organized faiths yet)").color(theme::TEXT_MUTED).size(10.5));
+                                        } else {
+                                            for f in &app.world.faiths {
+                                                legend_swatch(ui, theme::palette_color32(f.color_idx), &f.name);
                                             }
                                         }
                                     }
-                                    if shown == 0 {
-                                        ui.label(RichText::new("Independent settlements").color(theme::TEXT_MUTED).size(10.5));
+                                    ArtMapMode::Trade => {
+                                        legend_swatch(ui, theme::GOLD_BRIGHT, "Booming / Trade Hub");
+                                        legend_swatch(ui, theme::GOOD_GREEN, "Prosperous");
+                                        legend_swatch(ui, Color32::from_rgb(120, 175, 220), "Steady");
+                                        legend_swatch(ui, theme::BAD_RED, "Crisis / Blockaded");
                                     }
-                                }
-                                ArtMapMode::Peoples => {
-                                    for c in &app.world.cultures {
-                                        legend_swatch(ui, theme::palette_color32(c.color_idx), &c.name);
+                                    ArtMapMode::Unrest => {
+                                        legend_swatch(ui, theme::GOOD_GREEN, "Calm (0-25)");
+                                        legend_swatch(ui, theme::WARN_AMBER, "Restless (26-60)");
+                                        legend_swatch(ui, theme::BAD_RED, "Riot / Revolt / Siege");
+                                        legend_swatch(ui, theme::FAITH_VIOLET, "Plague Outbreak");
                                     }
-                                }
-                                ArtMapMode::Faiths => {
-                                    if app.world.faiths.is_empty() {
-                                        ui.label(RichText::new("Folk shrines (no organized faiths yet)").color(theme::TEXT_MUTED).size(10.5));
-                                    } else {
-                                        for f in &app.world.faiths {
-                                            legend_swatch(ui, theme::palette_color32(f.color_idx), &f.name);
-                                        }
-                                    }
-                                }
-                                ArtMapMode::Trade => {
-                                    legend_swatch(ui, theme::GOLD_BRIGHT, "Booming / Trade Hub");
-                                    legend_swatch(ui, theme::GOOD_GREEN, "Prosperous");
-                                    legend_swatch(ui, Color32::from_rgb(120, 175, 220), "Steady");
-                                    legend_swatch(ui, theme::BAD_RED, "Crisis / Blockaded");
-                                }
-                                ArtMapMode::Unrest => {
-                                    legend_swatch(ui, theme::GOOD_GREEN, "Calm (0-25)");
-                                    legend_swatch(ui, theme::WARN_AMBER, "Restless (26-60)");
-                                    legend_swatch(ui, theme::BAD_RED, "Riot / Revolt / Siege");
-                                    legend_swatch(ui, theme::FAITH_VIOLET, "Plague Outbreak");
-                                }
-                                ArtMapMode::Terrain => {}
-                            });
-                    });
-                    ui.add_space(3.0);
-                }
-
-                // 2. Biome Region Hover Readout
-                if !modal_blocking {
-                    if let Some(region_name) = &app.hovered_region_name {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(20, 24, 36, 232))
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_GOLD))
-                            .corner_radius(CornerRadius::same(3))
-                            .inner_margin(Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.set_min_width(minimap_w as f32);
-                                ui.label(RichText::new(region_name).color(theme::GOLD_BRIGHT).size(11.5));
-                            });
+                                    ArtMapMode::Terrain => {}
+                                });
+                        });
                         ui.add_space(3.0);
                     }
-                }
 
-                // 3. 2x3 Map Modes + Minimap
-                theme::hud_bar_frame().inner_margin(Margin::same(5)).show(ui, |ui| {
-                    egui::Grid::new("map_mode_grid")
-                        .num_columns(3)
-                        .spacing(Vec2::new(3.0, 3.0))
-                        .show(ui, |ui| {
-                            for (idx, mode) in ALL_ART_MAP_MODES.iter().copied().enumerate() {
-                                let active = app.opts.map_mode == mode;
-                                let btn = theme::gold_button(map_mode_label(mode), active)
-                                    .min_size(Vec2::new(69.0, 22.0));
-                                if ui.add(btn).clicked() {
-                                    app.opts.map_mode = mode;
-                                }
-                                if idx == 2 {
-                                    ui.end_row();
-                                }
+                    if show_region {
+                        if let Some(region_name) = &app.hovered_region_name {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(20, 24, 36, 232))
+                                .stroke(Stroke::new(1.0_f32, theme::BORDER_GOLD))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(minimap_w as f32);
+                                    ui.label(RichText::new(region_name).color(theme::GOLD_BRIGHT).size(11.5));
+                                });
+                        }
+                    }
+                });
+            });
+    }
+
+    // 2. FIXED-POSITION, FIXED-HEIGHT Bottom-Left Map Modes + Cached Base Minimap
+    egui::Area::new(egui::Id::new("bottom_left_minimap"))
+        .order(Order::Middle)
+        .movable(false)
+        .anchor(Align2::LEFT_BOTTOM, Vec2::new(8.0, -8.0))
+        .show(ctx, |ui| {
+            theme::hud_bar_frame().inner_margin(Margin::same(5)).show(ui, |ui| {
+                ui.set_width(minimap_w as f32 + 2.0);
+                egui::Grid::new("map_mode_grid")
+                    .num_columns(3)
+                    .spacing(Vec2::new(3.0, 3.0))
+                    .show(ui, |ui| {
+                        for (idx, mode) in ALL_ART_MAP_MODES.iter().copied().enumerate() {
+                            let active = app.opts.map_mode == mode;
+                            let btn = theme::gold_button(map_mode_label(mode), active)
+                                .min_size(Vec2::new(69.0, 22.0));
+                            if ui.add(btn).clicked() {
+                                app.opts.map_mode = mode;
                             }
-                        });
+                            if idx == 2 {
+                                ui.end_row();
+                            }
+                        }
+                    });
 
-                    if app.show_minimap {
-                        ui.add_space(4.0);
-                        let (vw, vh) = app.last_world_buf_size;
-                        let mm_buf = app.art.render_minimap(
+                if app.show_minimap {
+                    ui.add_space(4.0);
+                    // Re-render & re-upload base minimap ONLY when map data actually changes (zero 60 FPS flicker!)
+                    let cache_key = (
+                        app.opts.map_mode,
+                        app.world.clock.season as u8,
+                        app.world.clock.total_days,
+                        app.world.topology.topology_version,
+                        app.world.living_town_count(),
+                    );
+                    if app.minimap_tex.is_none() || app.minimap_cache_key != Some(cache_key) {
+                        let mm_buf = app.art.render_minimap_base(
                             &app.world,
                             app.opts.map_mode,
-                            &app.cam,
-                            vw,
-                            vh,
                             minimap_w,
                             minimap_h,
                         );
@@ -804,58 +819,82 @@ fn draw_bottom_left_panel(app: &mut GenesisApp, ctx: &egui::Context, _canvas: Re
                                 ));
                             }
                         }
+                        app.minimap_cache_key = Some(cache_key);
+                    }
 
-                        let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(minimap_w as f32, minimap_h as f32),
-                            Sense::click_and_drag(),
-                        );
-                        if let Some(tex) = &app.minimap_tex {
-                            ui.painter().image(
-                                tex.id(),
-                                rect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        }
-                        ui.painter().rect_stroke(
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(minimap_w as f32, minimap_h as f32),
+                        Sense::click_and_drag(),
+                    );
+                    if let Some(tex) = &app.minimap_tex {
+                        ui.painter().image(
+                            tex.id(),
                             rect,
-                            CornerRadius::same(2),
-                            Stroke::new(1.0_f32, theme::BORDER),
-                            StrokeKind::Inside,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
                         );
+                    }
 
-                        // Pulsing gold pin overlay on the Minimap matching Chronicle jump!
-                        if let Some(pin) = &app.map_pin {
-                            let nx = (pin.tile.0 as f32 + 0.5) / (app.world.width.max(1) as f32);
-                            let ny = (pin.tile.1 as f32 + 0.5) / (app.world.height.max(1) as f32);
-                            let p_pos = Pos2::new(
-                                rect.min.x + nx * rect.width(),
-                                rect.min.y + ny * rect.height(),
-                            );
-                            let pulse = ((app.elapsed_secs() - pin.created_at) as f32 * 2.4).fract();
-                            let ring_r = 3.0 + pulse * 10.0;
-                            let alpha = ((1.0 - pulse) * 240.0) as u8;
-                            ui.painter().circle_stroke(
-                                p_pos,
-                                ring_r,
-                                Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(240, 202, 108, alpha)),
-                            );
-                            ui.painter().circle_filled(p_pos, 2.8, theme::GOLD_BRIGHT);
-                        }
+                    // Crisp 60 FPS camera viewport rectangle painted directly over cached minimap!
+                    let (vw, vh) = app.last_world_buf_size;
+                    let tile_px = (crate::app::TILE_BASE_PX * app.cam.zoom).max(0.001);
+                    let half_tiles_w = (vw as f32 * 0.5) / tile_px;
+                    let half_tiles_h = (vh as f32 * 0.5) / tile_px;
+                    let world_w = app.world.width.max(1) as f32;
+                    let world_h = app.world.height.max(1) as f32;
+                    let x0 = ((app.cam.center_x - half_tiles_w) / world_w).clamp(0.0, 1.0);
+                    let y0 = ((app.cam.center_y - half_tiles_h) / world_h).clamp(0.0, 1.0);
+                    let x1 = ((app.cam.center_x + half_tiles_w) / world_w).clamp(0.0, 1.0);
+                    let y1 = ((app.cam.center_y + half_tiles_h) / world_h).clamp(0.0, 1.0);
+                    let cam_rect = Rect::from_min_max(
+                        Pos2::new(rect.min.x + x0 * rect.width(), rect.min.y + y0 * rect.height()),
+                        Pos2::new(rect.min.x + x1 * rect.width(), rect.min.y + y1 * rect.height()),
+                    );
+                    ui.painter().rect_stroke(
+                        cam_rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.6_f32, theme::GOLD_BRIGHT),
+                        StrokeKind::Inside,
+                    );
 
-                        // Click or drag inside minimap to pan world camera directly
-                        if resp.clicked() || resp.dragged() {
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
-                                let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
-                                app.follow_person = None;
-                                app.cam.center_x = nx * app.world.width as f32;
-                                app.cam.center_y = ny * app.world.height as f32;
-                                app.clamp_camera();
-                            }
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(2),
+                        Stroke::new(1.0_f32, theme::BORDER),
+                        StrokeKind::Inside,
+                    );
+
+                    // Pulsing gold pin overlay on the Minimap matching Chronicle jump!
+                    if let Some(pin) = &app.map_pin {
+                        let nx = (pin.tile.0 as f32 + 0.5) / world_w;
+                        let ny = (pin.tile.1 as f32 + 0.5) / world_h;
+                        let p_pos = Pos2::new(
+                            rect.min.x + nx * rect.width(),
+                            rect.min.y + ny * rect.height(),
+                        );
+                        let pulse = ((app.elapsed_secs() - pin.created_at) as f32 * 2.4).fract();
+                        let ring_r = 3.0 + pulse * 10.0;
+                        let alpha = ((1.0 - pulse) * 240.0) as u8;
+                        ui.painter().circle_stroke(
+                            p_pos,
+                            ring_r,
+                            Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(240, 202, 108, alpha)),
+                        );
+                        ui.painter().circle_filled(p_pos, 2.8, theme::GOLD_BRIGHT);
+                    }
+
+                    // Click or drag inside minimap to pan world camera directly
+                    if resp.clicked() || resp.dragged() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                            let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+                            app.follow_person = None;
+                            app.cam.center_x = nx * app.world.width as f32;
+                            app.cam.center_y = ny * app.world.height as f32;
+                            app.clamp_camera();
                         }
                     }
-                });
+                }
             });
         });
 }
@@ -1188,6 +1227,9 @@ fn role_btn(
 }
 
 fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
+    if !app.map_hovered || ctx.is_pointer_over_area() {
+        return;
+    }
     let (Some((tx, ty)), Some(cursor)) = (app.opts.hovered_tile, app.hovered_screen_pos) else {
         return;
     };
@@ -1204,17 +1246,108 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
     if let Some(pid) = app.opts.hovered_person {
         if let Some(p) = app.world.person(pid) {
             let role = crate::inspector::format_social_role(&app.world, p);
+            let act = match &p.activity {
+                genesis_sim::ActivityMode::InTown { task } => task.describe().to_string(),
+                _ => crate::inspector::describe_activity(&app.world, p),
+            };
             let carry_str = match p.carrying {
                 genesis_sim::CarryKind::None => "",
-                genesis_sim::CarryKind::Timber => " | Carrying Timber",
-                genesis_sim::CarryKind::Stone => " | Carrying Stone",
-                genesis_sim::CarryKind::Grain => " | Carrying Grain",
-                genesis_sim::CarryKind::Scroll => " | Carrying Dispatch",
-                genesis_sim::CarryKind::Torch => " | Carrying Torch",
+                genesis_sim::CarryKind::Timber => " | Timber",
+                genesis_sim::CarryKind::Stone => " | Stone",
+                genesis_sim::CarryKind::Grain => " | Grain",
+                genesis_sim::CarryKind::Scroll => " | Dispatch",
+                genesis_sim::CarryKind::Torch => " | Torch",
             };
             heading = format!("{} (Age {})", app.world.full_name(pid), p.age);
-            subline = format!("{} | {}g | Stress {}/100{}", role, p.wealth, p.stress, carry_str);
+            subline = format!("{} | {} | {}g | Stress {}/100{}", role, act, p.wealth, p.stress, carry_str);
             accent = theme::GOLD_BRIGHT;
+        }
+    }
+
+    // 1b. Active Caravan
+    if heading.is_empty() {
+        if let Some(cidx) = app.pick_caravan_at(cursor) {
+            let c = &app.world.caravans[cidx];
+            let trader = c
+                .merchant_id
+                .map(|m| app.world.full_name(m))
+                .unwrap_or_else(|| "Merchant".to_string());
+            let origin = app.world.town(c.origin_town).map(|t| t.name.as_str()).unwrap_or("Origin");
+            let target = app.world.town(c.target_town).map(|t| t.name.as_str()).unwrap_or("Destination");
+            heading = format!("Trader {} - Caravan ({} -> {})", trader, origin, target);
+            subline = format!("Cargo: {} {} | Purse: {}g", c.amount, c.good.label(), c.gold_carried);
+            accent = theme::GOLD;
+        }
+    }
+
+    // 1c. Active Army
+    if heading.is_empty() {
+        if let Some(aidx) = app.pick_army_at(cursor) {
+            let a = &self_army_ref(&app.world, aidx);
+            let rname = app.world.title(a.realm_id).map(|t| t.name.as_str()).unwrap_or("Realm");
+            let cmdr = a
+                .commander
+                .map(|cid| app.world.full_name(cid))
+                .unwrap_or_else(|| "Captain".to_string());
+            heading = format!("{} Host ({} soldiers)", rname, a.soldiers.len());
+            subline = format!("Led by {} | {} | Morale {}%", cmdr, a.gear_tier.short_label(), a.morale);
+            accent = theme::BAD_RED;
+        }
+    }
+
+    // 1d. Active Ship
+    if heading.is_empty() {
+        if let Some(sidx) = app.pick_ship_at(cursor) {
+            let s = &app.world.ships[sidx];
+            let owner = s
+                .owner_town
+                .and_then(|tid| app.world.town(tid))
+                .map(|t| t.name.as_str())
+                .unwrap_or("Independent");
+            let cap = s
+                .captain_id
+                .map(|cid| app.world.full_name(cid))
+                .unwrap_or_else(|| "Skipper".to_string());
+            heading = format!("{:?} of {} (Hull {}%)", s.kind, owner, s.hull);
+            if let Some(g) = s.cargo_good {
+                subline = format!("Captain {} | Cargo: {} {}", cap, s.cargo_amount, g.label());
+            } else {
+                subline = format!("Captain {}", cap);
+            }
+            accent = theme::MYTHIC_CYAN;
+        }
+    }
+
+    // 1e. Active Landless Camp
+    if heading.is_empty() {
+        if let Some(cidx) = app.pick_camp_at(cursor) {
+            let camp = &app.world.camps[cidx];
+            heading = format!("{} ({:?})", camp.name, camp.kind);
+            subline = format!(
+                "Captain {} | {} members | Treasury {}g",
+                app.world.full_name(camp.leader_id),
+                camp.members.len(),
+                camp.treasury
+            );
+            accent = theme::WARN_AMBER;
+        }
+    }
+
+    // 1f. Active Scaffold (`progress < 100`)
+    if heading.is_empty() {
+        if let Some(sc) = app
+            .world
+            .scaffolds
+            .iter()
+            .find(|s| s.progress < 100 && s.tile == (tx, ty))
+        {
+            let tn = app.world.town(sc.town_id).map(|t| t.name.as_str()).unwrap_or("Town");
+            heading = format!("Building {} of {} ({}%)", sc.kind.label(), tn, sc.progress);
+            subline = format!(
+                "Timber {}/{} | Stone {}/{}",
+                sc.timber_delivered, sc.timber_needed, sc.stone_delivered, sc.stone_needed
+            );
+            accent = theme::WARN_AMBER;
         }
     }
 
@@ -1310,7 +1443,7 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
         }
     }
 
-    // 5. Wilderness Terrain fallback (only show when zoomed in or hovering notable land)
+    // 5. Wilderness Terrain fallback
     if heading.is_empty() {
         let region_name = app
             .world
@@ -1332,13 +1465,27 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
         accent = theme::TEXT_PRIMARY;
     }
 
-    // Anchor cleanly offset from cursor, strictly clamped away from Bottom Action Bar, Minimap & Right Inspector!
-    let tip_x = (cursor.x + 16.0).clamp(canvas.min.x + 244.0, (canvas.max.x - 320.0).max(canvas.min.x + 244.0));
-    let tip_y = (cursor.y - 14.0).clamp(canvas.min.y + 44.0, (canvas.max.y - 108.0).max(canvas.min.y + 44.0));
+    // Smart flipping placement: flip LEFT of cursor near right edge, ABOVE cursor near bottom edge
+    // so the tooltip NEVER clamps onto or jumps underneath the cursor!
+    let tip_w = 295.0_f32;
+    let tip_h = 58.0_f32;
+    let flip_left = cursor.x + 18.0 + tip_w > canvas.max.x - 8.0;
+    let flip_above = cursor.y + 18.0 + tip_h > canvas.max.y - 52.0;
+    let tip_x = if flip_left {
+        (cursor.x - tip_w - 14.0).max(canvas.min.x + 8.0)
+    } else {
+        cursor.x + 18.0
+    };
+    let tip_y = if flip_above {
+        (cursor.y - tip_h - 14.0).max(canvas.min.y + 42.0)
+    } else {
+        cursor.y + 16.0
+    };
 
     egui::Area::new(egui::Id::new("rich_tile_hover_tooltip"))
         .order(Order::Tooltip)
         .interactable(false)
+        .movable(false)
         .fixed_pos(Pos2::new(tip_x, tip_y))
         .show(ctx, |ui| {
             egui::Frame::NONE
@@ -1347,13 +1494,18 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
-                    ui.set_max_width(305.0);
+                    ui.set_width(tip_w);
                     ui.label(RichText::new(heading).color(accent).strong().size(11.5));
                     if !subline.is_empty() {
                         ui.label(RichText::new(subline).color(theme::TEXT_PRIMARY).size(10.5));
                     }
                 });
         });
+}
+
+#[inline]
+fn self_army_ref(world: &genesis_sim::SimWorld, idx: usize) -> &genesis_sim::Army {
+    &world.armies[idx]
 }
 
 fn draw_toasts(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {

@@ -5,8 +5,8 @@
 //! season-locked weather, minimap with yellow viewport box, and PNG export.
 
 use crate::palette::{
-    darken, day_phase_ambient, faith_palette_color, is_lit_phase, lerp_rgb, lighten,
-    mythic_site_glow, palette_color, rgb_to_rgba, tile_hash, SeasonPalette, HUD_BG_RGB,
+    continuous_day_ambient, continuous_light_intensity, darken, faith_palette_color, lerp_rgb,
+    lighten, mythic_site_glow, palette_color, rgb_to_rgba, tile_hash, SeasonPalette, HUD_BG_RGB,
     HUD_GOLD_RGB, OUTLINE_DARK, PALETTE_24,
 };
 use crate::sprites::{render_villager_atomic, SpriteAtlas};
@@ -162,8 +162,8 @@ pub fn render_world(
     let is_atlas = zoom < 1.0;
     let is_intimate = zoom >= 2.5;
     let season = world.clock.season;
-    let phase = world.clock.phase;
-    let lit = is_lit_phase(phase);
+    let light_scale = continuous_light_intensity(opts.day_time_01, opts.fast_forward_mode);
+    let lit = light_scale > 0.28;
     let water_frame = ((opts.anim_time_secs * 1.6).floor() as u32 & 1) as u8;
     let anim_frame = ((opts.anim_time_secs * 2.5).floor() as u32 & 1) as u8;
 
@@ -616,32 +616,64 @@ pub fn render_world(
     // PASS 4: Entities (Wildlife, Caravans, Camps, Ships, Sieges, Armies, Villagers)
     // ========================================================================
 
-    // 4a. Wildlife (Deer herds)
+    // Helper: smooth sub-tile world-space lerp (snaps cleanly on teleports > 3 tiles or unset prev)
+    let alpha = opts.subtick_alpha.clamp(0.0, 1.0);
+    let lerp_pos = |prev: (u16, u16), cur: (u16, u16)| -> (f32, f32, bool) {
+        let dx = (cur.0 as i32 - prev.0 as i32).abs();
+        let dy = (cur.1 as i32 - prev.1 as i32).abs();
+        if prev != (0, 0) && (dx > 0 || dy > 0) && dx <= 3 && dy <= 3 {
+            (
+                prev.0 as f32 + (cur.0 as f32 - prev.0 as f32) * alpha,
+                prev.1 as f32 + (cur.1 as f32 - prev.1 as f32) * alpha,
+                true,
+            )
+        } else {
+            (cur.0 as f32, cur.1 as f32, false)
+        }
+    };
+
+    // 4a. Wildlife (Deer herds) — smoothly interpolated
     if !is_atlas {
         for herd in &world.deer_herds {
-            let (tx, ty) = (herd.tile.0 as i32, herd.tile.1 as i32);
-            if tx >= min_tx && tx < max_tx && ty >= min_ty && ty < max_ty {
-                let sx0 = tile_screen_x(tx);
-                let sy0 = tile_screen_y(ty);
-                let sw = (tile_screen_x(tx + 1) - sx0).max(1);
-                let sh = (tile_screen_y(ty + 1) - sy0).max(1);
+            let (wx, wy, _) = lerp_pos(herd.prev_tile, herd.tile);
+            if (wx as i32) >= min_tx - 1 && (wx as i32) < max_tx + 1 && (wy as i32) >= min_ty - 1 && (wy as i32) < max_ty + 1 {
+                let sx0 = ((wx - cam.center_x) * tile_px + half_w).floor() as i32;
+                let sy0 = ((wy - cam.center_y) * tile_px + half_h).floor() as i32;
+                let sw = tile_px.round().max(1.0) as i32;
+                let sh = tile_px.round().max(1.0) as i32;
                 buf.blit_sprite_exact(&sprites.deer_herd, sx0, sy0, sw, sh);
             }
         }
     }
 
-    // 4b. Land Caravans
+    // 4b. Land Caravans — smoothly interpolated + visible tiny Trader driver figure!
     for caravan in &world.caravans {
         if !caravan.active {
             continue;
         }
-        let (tx, ty) = (caravan.tile.0 as i32, caravan.tile.1 as i32);
-        if tx >= min_tx && tx < max_tx && ty >= min_ty && ty < max_ty {
-            let sx0 = tile_screen_x(tx);
-            let sy0 = tile_screen_y(ty);
-            let sw = (tile_screen_x(tx + 1) - sx0).max(1);
-            let sh = (tile_screen_y(ty + 1) - sy0).max(1);
+        let (wx, wy, _) = lerp_pos(caravan.prev_tile, caravan.tile);
+        if (wx as i32) >= min_tx - 1 && (wx as i32) < max_tx + 1 && (wy as i32) >= min_ty - 1 && (wy as i32) < max_ty + 1 {
+            let sx0 = ((wx - cam.center_x) * tile_px + half_w).floor() as i32;
+            let sy0 = ((wy - cam.center_y) * tile_px + half_h).floor() as i32;
+            let sw = tile_px.round().max(1.0) as i32;
+            let sh = tile_px.round().max(1.0) as i32;
             buf.blit_sprite_exact(&sprites.caravan_wagon, sx0, sy0, sw, sh);
+
+            // Visible tiny Trader figure walking beside/leading the wagon
+            let tr_w = (sw / 2).max(4);
+            let tr_h = (sh * 2 / 3).max(5);
+            let tx_d = sx0 - (tr_w / 3);
+            let ty_d = sy0 + sh - tr_h - (sh / 8);
+            let trader_tunic = caravan
+                .merchant_id
+                .and_then(|pid| world.person(pid))
+                .map(|p| palette_color(p.appearance.tunic_color_idx))
+                .unwrap_or([186, 92, 68]);
+            // Cloak/tunic body + skin head + merchant travel hat
+            buf.fill_rect_blend(tx_d - 1, ty_d - 1, tr_w + 2, tr_h + 2, OUTLINE_DARK);
+            buf.fill_rect_blend(tx_d, ty_d + tr_h / 2, tr_w, tr_h - tr_h / 2, rgb_to_rgba(trader_tunic, 255));
+            buf.fill_rect_blend(tx_d, ty_d + 1, tr_w, (tr_h / 2).max(2), [232, 188, 152, 255]);
+            buf.fill_rect_blend(tx_d - 1, ty_d, tr_w + 2, (tr_h / 4).max(1), [154, 102, 54, 255]);
         }
     }
 
@@ -669,18 +701,18 @@ pub fn render_world(
         }
     }
 
-    // 4d. Persistent Ships (all 6 classes, gentle wave bob)
+    // 4d. Persistent Ships (all 6 classes, smoothly interpolated + gentle wave bob)
     for ship in &world.ships {
         if !ship.active {
             continue;
         }
-        let (tx, ty) = (ship.tile.0 as i32, ship.tile.1 as i32);
-        if tx >= min_tx && tx < max_tx && ty >= min_ty && ty < max_ty {
-            let sx0 = tile_screen_x(tx);
+        let (wx, wy, _) = lerp_pos(ship.prev_tile, ship.tile);
+        if (wx as i32) >= min_tx - 1 && (wx as i32) < max_tx + 1 && (wy as i32) >= min_ty - 1 && (wy as i32) < max_ty + 1 {
+            let sx0 = ((wx - cam.center_x) * tile_px + half_w).floor() as i32;
             let bob = ((opts.anim_time_secs * 2.6 + ship.id.0 as f32).sin() * zoom).round() as i32;
-            let sy0 = tile_screen_y(ty) + bob;
-            let sw = (tile_screen_x(tx + 1) - sx0).max(1);
-            let sh = (tile_screen_y(ty + 1) - tile_screen_y(ty)).max(1);
+            let sy0 = ((wy - cam.center_y) * tile_px + half_h).floor() as i32 + bob;
+            let sw = tile_px.round().max(1.0) as i32;
+            let sh = tile_px.round().max(1.0) as i32;
             buf.blit_sprite_exact(sprites.get_ship(ship.kind), sx0, sy0, sw, sh);
             if ship.blockading_town.is_some() {
                 // Highlight blockade chain right under warship if directly stationed
@@ -731,17 +763,17 @@ pub fn render_world(
         }
     }
 
-    // 4f. Field Armies (Banner tokens at Atlas zoom, camp tents/banners + soldiers at Regional/Intimate)
+    // 4f. Field Armies (smoothly interpolated; banner tokens at Atlas zoom, camp tents/banners at Regional/Intimate)
     for army in &world.armies {
         if !army.active || army.embarked_ship.is_some() {
             continue;
         }
-        let (tx, ty) = (army.tile.0 as i32, army.tile.1 as i32);
-        if tx >= min_tx && tx < max_tx && ty >= min_ty && ty < max_ty {
-            let sx0 = tile_screen_x(tx);
-            let sy0 = tile_screen_y(ty);
-            let sw = (tile_screen_x(tx + 1) - sx0).max(1);
-            let sh = (tile_screen_y(ty + 1) - sy0).max(1);
+        let (wx, wy, _) = lerp_pos(army.prev_tile, army.tile);
+        if (wx as i32) >= min_tx - 1 && (wx as i32) < max_tx + 1 && (wy as i32) >= min_ty - 1 && (wy as i32) < max_ty + 1 {
+            let sx0 = ((wx - cam.center_x) * tile_px + half_w).floor() as i32;
+            let sy0 = ((wy - cam.center_y) * tile_px + half_h).floor() as i32;
+            let sw = tile_px.round().max(1.0) as i32;
+            let sh = tile_px.round().max(1.0) as i32;
             let realm_rgb = world
                 .title(army.realm_id)
                 .map(|t| palette_color(t.color_idx))
@@ -958,17 +990,11 @@ pub fn render_world(
         apply_fog_of_war(&mut buf, world, ftid, cam, min_tx, max_tx, min_ty, max_ty, tile_px);
     }
 
-    let ambient = day_phase_ambient(phase);
+    let ambient = continuous_day_ambient(opts.day_time_01, opts.fast_forward_mode);
     apply_ambient_tint(&mut buf, ambient);
 
-    let phase_scale = match phase {
-        genesis_sim::DayPhase::Night => 1.0,
-        genesis_sim::DayPhase::Dusk => 0.55,
-        genesis_sim::DayPhase::Dawn => 0.35,
-        genesis_sim::DayPhase::Day => 0.25,
-    };
-    if !lights.is_empty() {
-        apply_lights_capped(&mut buf, &lights, phase_scale);
+    if !lights.is_empty() && light_scale > 0.01 {
+        apply_lights_capped(&mut buf, &lights, light_scale);
     }
 
     // ========================================================================
@@ -1000,13 +1026,11 @@ pub fn render_world(
     buf
 }
 
-/// Renders the full world minimap with the crisp yellow camera viewport rectangle.
-pub fn render_minimap(
+/// Renders the static minimap base (terrain, territory overlay, mythic sites, towns)
+/// WITHOUT the yellow camera viewport box so callers can cache the texture at 60 FPS.
+pub fn render_minimap_base(
     world: &SimWorld,
     map_mode: MapMode,
-    cam: &CameraView,
-    view_w: u32,
-    view_h: u32,
     out_w: u32,
     out_h: u32,
 ) -> RgbaBuffer {
@@ -1083,6 +1107,24 @@ pub fn render_minimap(
         };
         buf.fill_rect_blend(mx - 2, my - 2, 4, 4, OUTLINE_DARK);
         buf.fill_rect_blend(mx - 1, my - 1, 2, 2, rgb_to_rgba(dot_rgb, 255));
+    }
+
+    buf
+}
+
+/// Renders the full world minimap with the crisp yellow camera viewport rectangle.
+pub fn render_minimap(
+    world: &SimWorld,
+    map_mode: MapMode,
+    cam: &CameraView,
+    view_w: u32,
+    view_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> RgbaBuffer {
+    let mut buf = render_minimap_base(world, map_mode, out_w, out_h);
+    if out_w == 0 || out_h == 0 || world.width == 0 || world.height == 0 {
+        return buf;
     }
 
     // Crisp Yellow Camera Viewport Rectangle!

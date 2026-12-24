@@ -277,6 +277,7 @@ pub fn ensure_blockade_for_amphibious_siege(
         realm_id: Some(attacker_realm),
         captain_id: None,
         tile: sea_tile,
+        prev_tile: sea_tile,
         target_tile: sea_tile,
         path: Vec::new(),
         hull: 100,
@@ -413,6 +414,7 @@ pub fn try_embark_army_for_invasion(
             realm_id: Some(army_realm),
             captain_id: None,
             tile: start_sea,
+            prev_tile: start_sea,
             target_tile: goal_sea,
             path,
             hull: 100,
@@ -571,6 +573,7 @@ pub fn step_phase_ships(world: &mut SimWorld) {
         }
 
         // Advance along cached/computed navigable-sea path!
+        world.ships[si].prev_tile = cur_tile;
         for _ in 0..steps {
             if world.ships[si].path.is_empty() {
                 break;
@@ -593,6 +596,7 @@ pub fn step_phase_ships(world: &mut SimWorld) {
                 .is_some_and(|a| a.active && a.embarked_ship == Some(ship_id));
             if army_embarked {
                 let soldiers = if let Some(a) = world.armies.get_mut(army_id.index()) {
+                    a.prev_tile = a.tile;
                     a.tile = cur_tile;
                     a.soldiers.clone()
                 } else {
@@ -601,6 +605,7 @@ pub fn step_phase_ships(world: &mut SimWorld) {
                 for pid in soldiers {
                     if let Some(p) = world.person_mut(pid) {
                         if p.alive {
+                            p.prev_tile = p.tile;
                             p.tile = cur_tile;
                             p.activity = ActivityMode::AtSea { ship_id };
                         }
@@ -614,6 +619,7 @@ pub fn step_phase_ships(world: &mut SimWorld) {
         for pid in settlers_copy {
             if let Some(p) = world.person_mut(pid) {
                 if p.alive {
+                    p.prev_tile = p.tile;
                     p.tile = cur_tile;
                     p.activity = ActivityMode::AtSea { ship_id };
                 }
@@ -1581,6 +1587,7 @@ pub fn step_season_maritime(world: &mut SimWorld) {
                 realm_id: None,
                 captain_id: None,
                 tile: spawn_sea,
+                prev_tile: spawn_sea,
                 target_tile: target_sea,
                 path: Vec::new(),
                 hull: 85,
@@ -1622,6 +1629,7 @@ fn commission_ship(
         realm_id,
         captain_id: None,
         tile: port_sea,
+        prev_tile: port_sea,
         target_tile: port_sea,
         path: Vec::new(),
         hull: 100,

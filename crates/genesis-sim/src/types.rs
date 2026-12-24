@@ -1950,7 +1950,42 @@ pub enum TownTask {
     Preaching,
     Socializing,
     Foraging,
+    Playing,
+    Exploring,
+    ChoppingWood,
+    Hauling,
+    Fishing,
+    Patrolling,
+    Inspecting,
+    Trading,
     Idle,
+}
+
+impl TownTask {
+    /// Crisp human-readable phrase for tooltips and Character Inspector.
+    pub const fn describe(&self) -> &'static str {
+        match self {
+            Self::Sleeping => "Resting indoors",
+            Self::Working(_) => "Working a building",
+            Self::Governing => "Governing the realm",
+            Self::InspectingEstate(_) => "Inspecting estate holdings",
+            Self::TrainingAtArms => "Training at arms",
+            Self::Studying => "Studying lore and scrolls",
+            Self::Feasting => "Feasting at the hall",
+            Self::Preaching => "Preaching to the faithful",
+            Self::Socializing => "Socializing at the hearth",
+            Self::Foraging => "Foraging the wilds",
+            Self::Playing => "Playing around camp",
+            Self::Exploring => "Scouting the surrounding lands",
+            Self::ChoppingWood => "Chopping timber",
+            Self::Hauling => "Hauling supplies",
+            Self::Fishing => "Fishing nearby waters",
+            Self::Patrolling => "Patrolling the perimeter",
+            Self::Inspecting => "Inspecting local works",
+            Self::Trading => "Trading at the market",
+            Self::Idle => "Lingering about town",
+        }
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -3248,6 +3283,8 @@ pub struct Army {
     pub gear_tier: GearTier,
     pub has_siege_engines: bool,
     pub tile: (u16, u16),
+    #[serde(default)]
+    pub prev_tile: (u16, u16),
     pub target_tile: (u16, u16),
     pub target_town: Option<TownId>,
     pub path: Vec<(u16, u16)>,
@@ -3292,6 +3329,8 @@ pub struct Ship {
     pub realm_id: Option<TitleId>,
     pub captain_id: Option<PersonId>,
     pub tile: (u16, u16),
+    #[serde(default)]
+    pub prev_tile: (u16, u16),
     pub target_tile: (u16, u16),
     pub path: Vec<(u16, u16)>,
     pub hull: u8, // 0..=100
@@ -3312,6 +3351,8 @@ pub struct Caravan {
     pub target_town: TownId,
     pub merchant_id: Option<PersonId>,
     pub tile: (u16, u16),
+    #[serde(default)]
+    pub prev_tile: (u16, u16),
     pub path: Vec<(u16, u16)>,
     pub good: GoodKind,
     pub amount: u16,
@@ -3830,6 +3871,8 @@ pub enum WatchPin {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeerHerd {
     pub tile: (u16, u16),
+    #[serde(default)]
+    pub prev_tile: (u16, u16),
     pub count: u8,
 }
 

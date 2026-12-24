@@ -112,6 +112,10 @@ pub struct RenderOptions {
     pub anim_time_secs: f32,
     /// Smooth sub-tile walking interpolation factor in `[0.0, 1.0]` (defaults to `1.0`).
     pub subtick_alpha: f32,
+    /// Continuous day-cycle position in `[0.0, 1.0)` (`0.0` Dawn, `0.33` Day, `0.62` Dusk, `0.85` Night).
+    pub day_time_01: f32,
+    /// When `true` (`10x`/`100x`), disables dynamic day/night tinting & torchlight to prevent strobing.
+    pub fast_forward_mode: bool,
 }
 
 impl Default for RenderOptions {
@@ -126,6 +130,8 @@ impl Default for RenderOptions {
             inhabited_person: None,
             anim_time_secs: 0.0,
             subtick_alpha: 1.0,
+            day_time_01: 0.35,
+            fast_forward_mode: false,
         }
     }
 }
@@ -172,6 +178,18 @@ impl ArtEngine {
         out_h: u32,
     ) -> RgbaBuffer {
         renderer::render_minimap(world, map_mode, cam, view_w, view_h, out_w, out_h)
+    }
+
+    /// Renders the static minimap base (terrain, territory overlay, mythic sites, towns)
+    /// WITHOUT the yellow camera viewport box so the UI can cache it and draw the camera box at 60 FPS.
+    pub fn render_minimap_base(
+        &self,
+        world: &SimWorld,
+        map_mode: MapMode,
+        out_w: u32,
+        out_h: u32,
+    ) -> RgbaBuffer {
+        renderer::render_minimap_base(world, map_mode, out_w, out_h)
     }
 
     pub fn render_portrait(&self, world: &SimWorld, person: PersonId) -> RgbaBuffer {
@@ -864,6 +882,7 @@ mod tests {
             climate: ClimateState::default(),
             deer_herds: vec![DeerHerd {
                 tile: (10, 22),
+                prev_tile: (10, 22),
                 count: 3,
             }],
             titles,
@@ -980,6 +999,7 @@ mod tests {
                     realm_id: Some(TitleId::new(0)),
                     captain_id: None,
                     tile: (4, 18),
+                    prev_tile: (4, 18),
                     target_tile: (4, 18),
                     path: Vec::new(),
                     hull: 100,
@@ -999,6 +1019,7 @@ mod tests {
                     realm_id: Some(TitleId::new(0)),
                     captain_id: None,
                     tile: (3, 15),
+                    prev_tile: (3, 15),
                     target_tile: (6, 18),
                     path: Vec::new(),
                     hull: 100,

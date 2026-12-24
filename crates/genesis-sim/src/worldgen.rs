@@ -1073,52 +1073,8 @@ fn spawn_starting_civilizations(world: &mut SimWorld) {
             }
         }
     }
-
-    // Mutually reveal immediate same-landmass neighbors within <= 36 tiles (strictly respecting fog!).
-    let tcount = world.towns.len();
-    for i in 0..tcount {
-        for j in (i + 1)..tcount {
-            let (ci, li) = (world.towns[i].center, world.towns[i].landmass_id);
-            let (cj, lj) = (world.towns[j].center, world.towns[j].landmass_id);
-            let dx = ci.0.abs_diff(cj.0) as u32;
-            let dy = ci.1.abs_diff(cj.1) as u32;
-            if li != 0 && li == lj && dx * dx + dy * dy <= 36 * 36 {
-                let ti = world.towns[i].id;
-                let tj = world.towns[j].id;
-                let bi_title = world.towns[i].barony_title;
-                let bj_title = world.towns[j].barony_title;
-                let bi_holder = world.title(bi_title).and_then(|t| t.holder);
-                let bj_holder = world.title(bj_title).and_then(|t| t.holder);
-
-                world.towns[i].known_towns.insert(tj);
-                world.towns[i].intel.insert(
-                    tj,
-                    IntelRecord {
-                        target_town: tj,
-                        last_updated_year: 1,
-                        last_known_ruler: bj_holder,
-                        last_known_realm: Some(bj_title),
-                        last_known_at_war: false,
-                        last_known_plague: false,
-                        is_rumor_only: false,
-                    },
-                );
-                world.towns[j].known_towns.insert(ti);
-                world.towns[j].intel.insert(
-                    ti,
-                    IntelRecord {
-                        target_town: ti,
-                        last_updated_year: 1,
-                        last_known_ruler: bi_holder,
-                        last_known_realm: Some(bi_title),
-                        last_known_at_war: false,
-                        last_known_plague: false,
-                        is_rumor_only: false,
-                    },
-                );
-            }
-        }
-    }
+    // Note: starting camps intentionally begin with empty `known_towns` and `intel`
+    // so visible land explorers must organically discover neighboring settlements before trade!
 }
 
 fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16, u16)> {
@@ -1766,6 +1722,45 @@ fn spawn_founding_person(
     let (mind, traits) = generate_mind_and_traits(&mut world.rng);
     let appearance = random_appearance(&mut world.rng);
     let center = world.town(town_id).map(|t| t.center).unwrap_or((10, 10));
+    let slot_idx = world.town(town_id).map(|t| t.residents.len()).unwrap_or(0);
+    // Spread starting wanderers organically across walkable ring tiles (r=1..3) so nobody stacks on 1 block!
+    const RING_OFFSETS: [(i32, i32); 12] = [
+        (1, 0), (-1, 0), (0, 1), (0, -1),
+        (2, -1), (-2, 1), (1, 2), (-1, -2),
+        (2, 2), (-2, -2), (3, 0), (-3, 0),
+    ];
+    let mut start_tile = center;
+    for attempt in 0..RING_OFFSETS.len() {
+        let (dx, dy) = RING_OFFSETS[(slot_idx + attempt) % RING_OFFSETS.len()];
+        let nx = center.0 as i32 + dx;
+        let ny = center.1 as i32 + dy;
+        if world.in_bounds(nx, ny) {
+            let (ux, uy) = (nx as u16, ny as u16);
+            if crate::topology::is_passable_on_foot(world, ux, uy)
+                && !world.people.iter().any(|p| p.alive && p.home_town == town_id && p.tile == (ux, uy))
+            {
+                start_tile = (ux, uy);
+                break;
+            }
+        }
+    }
+    // Give each wanderer a distinct initial scouting/foraging walk_target (r=3..6)
+    const SCOUT_OFFSETS: [(i32, i32); 8] = [
+        (4, -2), (-4, 2), (2, 4), (-2, -4),
+        (5, 2), (-5, -2), (0, 5), (0, -5),
+    ];
+    let mut initial_target = None;
+    let (sdx, sdy) = SCOUT_OFFSETS[slot_idx % SCOUT_OFFSETS.len()];
+    for step in 0i32..3 {
+        let scale_dx = sdx - sdx.signum() * step;
+        let scale_dy = sdy - sdy.signum() * step;
+        let nx = center.0 as i32 + scale_dx;
+        let ny = center.1 as i32 + scale_dy;
+        if world.in_bounds(nx, ny) && crate::topology::is_passable_on_foot(world, nx as u16, ny as u16) {
+            initial_target = Some((nx as u16, ny as u16));
+            break;
+        }
+    }
 
     let skills = Skills {
         combat: world.rng.gen_range_u32(15, 55) as u8,
@@ -1783,6 +1778,24 @@ fn spawn_founding_person(
     world.economy_ledger.total_minted_gold += starting_wealth as u64;
 
     let effective_role = if age < 16 { SocialRole::Child } else { role };
+    let initial_task = match effective_role {
+        SocialRole::Child => TownTask::Playing,
+        SocialRole::Ruler { .. } => TownTask::Inspecting,
+        SocialRole::Commoner {
+            work: CommonerWork::Woodcutter,
+        } => TownTask::ChoppingWood,
+        SocialRole::Commoner {
+            work: CommonerWork::Fisher,
+        } => TownTask::Fishing,
+        SocialRole::Burgher { .. } => TownTask::Foraging,
+        _ => {
+            if slot_idx % 2 == 0 {
+                TownTask::Exploring
+            } else {
+                TownTask::Foraging
+            }
+        }
+    };
     let person = Person {
         id: pid,
         first_name,
@@ -1793,9 +1806,9 @@ fn spawn_founding_person(
         alive: true,
         appearance,
         home_town: town_id,
-        tile: center,
-        prev_tile: center,
-        walk_target: None,
+        tile: start_tile,
+        prev_tile: start_tile,
+        walk_target: initial_target,
         walk_path: Vec::new(),
         carrying: CarryKind::None,
         culture_id,
@@ -1803,9 +1816,7 @@ fn spawn_founding_person(
         role: effective_role,
         occupation_locked: false,
         daily_order: DailyOrder::WorkFocus,
-        activity: ActivityMode::InTown {
-            task: TownTask::Idle,
-        },
+        activity: ActivityMode::InTown { task: initial_task },
         health: world.rng.gen_range_u32(82, 100) as u8,
         hunger: 90,
         thirst: 95,
@@ -2087,6 +2098,7 @@ fn spawn_deer_herds(world: &mut SimWorld) {
             let count = world.rng.gen_range_u32(3, 9) as u8;
             world.deer_herds.push(DeerHerd {
                 tile: (x, y),
+                prev_tile: (x, y),
                 count,
             });
         }

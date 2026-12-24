@@ -311,6 +311,7 @@ impl SimWorld {
     /// Never called at `10x–100x` and NEVER perturbs `SimRng`, guaranteeing bit-exact `1x` vs `100x` determinism.
     pub fn step_subtick_visual(&mut self) {
         crate::people::step_subtick_walking(self);
+        crate::trade::step_subtick_caravans(self);
         for scene in &mut self.active_scenes {
             scene.ttl_subticks = scene.ttl_subticks.saturating_sub(1);
         }

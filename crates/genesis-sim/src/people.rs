@@ -173,28 +173,137 @@ pub fn record_terrain_discovery(world: &mut SimWorld, person_id: PersonId, cente
     }
 }
 
+/// Deterministic, RNG-free ring offset for spreading sleepers, kids, watchmen, and scouts.
+#[inline]
+fn ring_offset(slot: usize) -> (i32, i32) {
+    const RING: [(i32, i32); 16] = [
+        (2, 0), (0, 2), (-2, 0), (0, -2),
+        (2, 1), (-1, 2), (-2, -1), (1, -2),
+        (1, 1), (-1, 1), (-1, -1), (1, -1),
+        (3, 0), (0, 3), (-3, 0), (0, -3),
+    ];
+    RING[slot % RING.len()]
+}
+
+/// Deterministic, RNG-free walkable probe around `origin` starting at `seed_slot`.
+fn pick_walkable_ring_tile(
+    world: &SimWorld,
+    origin: (u16, u16),
+    radius: i32,
+    seed_slot: usize,
+) -> Option<(u16, u16)> {
+    const DIRS: [(i32, i32); 12] = [
+        (1, 0), (-1, 0), (0, 1), (0, -1),
+        (1, 1), (-1, 1), (1, -1), (-1, -1),
+        (2, 1), (-2, -1), (1, -2), (-1, 2),
+    ];
+    let r = radius.max(1);
+    for i in 0..DIRS.len() {
+        let (dx, dy) = DIRS[(seed_slot + i) % DIRS.len()];
+        let nx = origin.0 as i32 + (dx * r) / if dx.abs() == 2 || dy.abs() == 2 { 2 } else { 1 };
+        let ny = origin.1 as i32 + (dy * r) / if dx.abs() == 2 || dy.abs() == 2 { 2 } else { 1 };
+        if world.in_bounds(nx, ny) {
+            let ux = nx as u16;
+            let uy = ny as u16;
+            if is_walkable_villager_tile(world, ux, uy) {
+                return Some((ux, uy));
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic RNG-free next errand tile when a villager arrives at `walk_target` during
+/// `Dawn`/`Day`/`Dusk` so towns visibly bustle continuously at `1x–5x`.
+fn next_subtick_errand_tile(
+    world: &SimWorld,
+    pid: PersonId,
+    role: SocialRole,
+    task: TownTask,
+    cur_tile: (u16, u16),
+    town_center: (u16, u16),
+    salt: usize,
+) -> Option<(u16, u16)> {
+    match task {
+        TownTask::Playing => {
+            let radius = 2 + ((salt + pid.0 as usize) % 5) as i32; // r=2..6 meadow roaming
+            pick_walkable_ring_tile(world, town_center, radius, salt + pid.0 as usize * 3)
+        }
+        TownTask::Exploring | TownTask::Foraging | TownTask::ChoppingWood => {
+            let radius = 4 + ((salt + pid.0 as usize) % 6) as i32; // r=4..9 wilderness
+            pick_walkable_ring_tile(world, town_center, radius, salt + pid.0 as usize * 5)
+        }
+        TownTask::Patrolling => {
+            // Pace around town perimeter / wall corners
+            let slot = (salt + pid.0 as usize) % 4;
+            let corners: [(i32, i32); 4] = [(4, 4), (-4, 4), (-4, -4), (4, -4)];
+            let (ox, oy) = corners[slot];
+            let nx = (town_center.0 as i32 + ox).clamp(0, world.width as i32 - 1) as u16;
+            let ny = (town_center.1 as i32 + oy).clamp(0, world.height as i32 - 1) as u16;
+            if is_walkable_villager_tile(world, nx, ny) {
+                Some((nx, ny))
+            } else {
+                pick_walkable_ring_tile(world, town_center, 4, slot * 3)
+            }
+        }
+        TownTask::Hauling => {
+            // Shuttle between town center / forest and an active scaffold
+            if cur_tile.0.abs_diff(town_center.0) + cur_tile.1.abs_diff(town_center.1) <= 2 {
+                world.scaffolds.iter().find(|s| {
+                    s.town_id == world.person(pid).map(|p| p.home_town).unwrap_or(s.town_id)
+                        && is_walkable_villager_tile(world, s.tile.0, s.tile.1)
+                }).map(|s| s.tile)
+            } else {
+                pick_walkable_ring_tile(world, town_center, 2, salt + pid.0 as usize)
+            }
+        }
+        TownTask::Inspecting | TownTask::InspectingEstate(_) | TownTask::Trading => {
+            let radius = 2 + ((salt + pid.0 as usize) % 4) as i32;
+            pick_walkable_ring_tile(world, town_center, radius, salt + pid.0 as usize * 7)
+        }
+        TownTask::Working(_) => {
+            // Step across adjacent plot tile so farmers/crafters visibly work
+            if matches!(role, SocialRole::Commoner { .. }) {
+                pick_walkable_ring_tile(world, cur_tile, 1, salt + pid.0 as usize)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Visual-only subtick walking step invoked from `SimWorld::step_subtick_visual()` at `1x–5x`.
 /// Strictly deterministic, NEVER touches `world.rng`, enforces `is_walkable_villager_tile`
-/// (zero water/river/wall standing!), and records `prev_tile` for smooth sprite interpolation.
+/// (zero water/river/wall standing!), records `prev_tile` for smooth sprite interpolation,
+/// and assigns continuous RNG-free local errands on arrival during `Dawn`/`Day`/`Dusk`.
 pub fn step_subtick_walking(world: &mut SimWorld) {
     let people_len = world.people.len();
     let total_tiles = (world.width as usize) * (world.height as usize);
+    let phase = world.clock.phase;
+    let salt = (world.clock.total_phases as usize).wrapping_add(world.clock.total_days as usize * 3);
+
     for idx in 0..people_len {
-        let (alive, cur_tile, has_path, target_opt, home_town, in_town_or_field) = {
+        let (alive, pid, role, cur_tile, has_path, target_opt, home_town, town_task_opt, is_field) = {
             let p = &world.people[idx];
+            let task_opt = match p.activity {
+                ActivityMode::InTown { task } => Some(task),
+                _ => None,
+            };
+            let in_field = matches!(p.activity, ActivityMode::InFieldMission { .. });
             (
                 p.alive,
+                p.id,
+                p.role,
                 p.tile,
                 !p.walk_path.is_empty(),
                 p.walk_target,
                 p.home_town,
-                matches!(
-                    p.activity,
-                    ActivityMode::InTown { .. } | ActivityMode::InFieldMission { .. }
-                ),
+                task_opt,
+                in_field,
             )
         };
-        if !alive || !in_town_or_field {
+        if !alive || (town_task_opt.is_none() && !is_field) {
             continue;
         }
         world.people[idx].prev_tile = cur_tile;
@@ -206,17 +315,44 @@ pub fn step_subtick_walking(world: &mut SimWorld) {
 
         if !has_path {
             if let Some(goal) = target_opt {
-                if goal == cur_tile {
+                if goal != cur_tile {
+                    let path = compute_local_walk_path(world, cur_tile, goal, 24);
+                    if !path.is_empty() {
+                        world.people[idx].walk_path = path;
+                    } else {
+                        world.people[idx].walk_target = None;
+                        continue;
+                    }
+                } else {
                     world.people[idx].walk_target = None;
-                    continue;
                 }
-                let path = compute_local_walk_path(world, cur_tile, goal, 24);
-                if path.is_empty() {
-                    world.people[idx].walk_target = None;
-                    continue;
+            }
+            // Assign next continuous local errand during active hours (`Dawn`/`Day`/`Dusk`)
+            if world.people[idx].walk_path.is_empty() && !under_siege && phase != DayPhase::Night {
+                if let Some(task) = town_task_opt {
+                    let stagger = (pid.0 as usize + salt) % 3 == 0;
+                    if stagger {
+                        if let Some(next_goal) = next_subtick_errand_tile(
+                            world,
+                            pid,
+                            role,
+                            task,
+                            cur_tile,
+                            town_center,
+                            salt,
+                        ) {
+                            if next_goal != cur_tile {
+                                world.people[idx].walk_target = Some(next_goal);
+                                let path = compute_local_walk_path(world, cur_tile, next_goal, 20);
+                                if !path.is_empty() {
+                                    world.people[idx].walk_path = path;
+                                }
+                            }
+                        }
+                    }
                 }
-                world.people[idx].walk_path = path;
-            } else {
+            }
+            if world.people[idx].walk_path.is_empty() {
                 continue;
             }
         }
@@ -367,74 +503,15 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
         let is_early_camp = world.towns[t_idx].stage == SettlementStage::Camp
             && world.towns[t_idx].buildings.len() <= 3;
 
-        // Fast path for DayPhase::Day on established towns: villagers are already at their Dawn
-        // work tiles, so only tick vitals & rare skill gain with zero heap allocations!
-        if phase == DayPhase::Day && !is_early_camp && !do_discovery {
-            for r_i in 0..res_len {
-                let pid = world.towns[t_idx].residents[r_i];
-                let skill_tick = world.rng.chance_bp(140);
-                if let Some(p) = world.people.get_mut(pid.index()) {
-                    if !p.alive || !matches!(p.activity, ActivityMode::InTown { .. }) {
-                        continue;
-                    }
-                    p.energy = p.energy.saturating_sub(8).max(20);
-                    if !under_siege {
-                        p.hunger = p.hunger.saturating_add(4).min(100);
-                        p.thirst = p.thirst.saturating_add(5).min(100);
-                    }
-                    if skill_tick {
-                        match p.role {
-                            SocialRole::Ruler { .. } => {
-                                p.skills.leadership = p.skills.leadership.saturating_add(1).min(100);
-                                p.skills.diplomacy = p.skills.diplomacy.saturating_add(1).min(100);
-                            }
-                            SocialRole::Clergy { .. } => {
-                                p.skills.scholarship = p.skills.scholarship.saturating_add(1).min(100);
-                            }
-                            SocialRole::LandedNoble { .. } => {
-                                p.skills.combat = p.skills.combat.saturating_add(1).min(100);
-                                p.skills.leadership = p.skills.leadership.saturating_add(1).min(100);
-                            }
-                            SocialRole::Burgher { craft, .. } => match craft {
-                                CraftKind::Merchant => {
-                                    p.skills.trading = p.skills.trading.saturating_add(1).min(100);
-                                }
-                                CraftKind::Scholar | CraftKind::Apothecary => {
-                                    p.skills.scholarship = p.skills.scholarship.saturating_add(1).min(100);
-                                }
-                                _ => {
-                                    p.skills.crafting = p.skills.crafting.saturating_add(1).min(100);
-                                }
-                            },
-                            SocialRole::Commoner { work } => match work {
-                                CommonerWork::Watchman => {
-                                    p.skills.combat = p.skills.combat.saturating_add(1).min(100);
-                                }
-                                CommonerWork::Sailor | CommonerWork::Fisher => {
-                                    p.skills.exploration = p.skills.exploration.saturating_add(1).min(100);
-                                }
-                                _ => {
-                                    p.skills.farming = p.skills.farming.saturating_add(1).min(100);
-                                }
-                            },
-                            SocialRole::Child => {
-                                p.skills.scholarship = p.skills.scholarship.saturating_add(1).min(60);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
-        // Pre-index distinct town building anchors without cloning `town.buildings`!
+        // Genuine 4-phase Daily Schedule (`Dawn -> Day -> Dusk -> Night`) across ALL towns!
+        // Pre-index distinct town building anchors without cloning `town.buildings`.
         let mut town_hall_b = None;
         let mut temple_b = None;
         let mut tavern_b = None;
         let mut well_b = None;
         let mut market_b = None;
         let mut library_b = None;
+        let mut guardhouse_b = None;
         let mut dock_b = None;
         let mut dwellings: Vec<(crate::id::BuildingId, (u16, u16))> = Vec::new();
         let mut farms: Vec<(crate::id::BuildingId, (u16, u16))> = Vec::new();
@@ -448,6 +525,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                     BuildingKind::Well => well_b = Some((bid, b.tile)),
                     BuildingKind::Market => market_b = Some((bid, b.tile)),
                     BuildingKind::Library => library_b = Some((bid, b.tile)),
+                    BuildingKind::Guardhouse => guardhouse_b = Some((bid, b.tile)),
                     BuildingKind::Dock => dock_b = Some((bid, b.tile)),
                     BuildingKind::Dwelling => dwellings.push((bid, b.tile)),
                     BuildingKind::FarmPlot | BuildingKind::Pasture => farms.push((bid, b.tile)),
@@ -471,13 +549,16 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
             Vec::new()
         };
 
-        // Fast 12-direction probe for nearby walkable forest edges (O(1))
+        // Fast probes for nearby walkable forest, ore/hill, and fishing riverbank/coast tiles (O(1))
         let mut forest_edges: Vec<(u16, u16)> = Vec::new();
+        let mut ore_edges: Vec<(u16, u16)> = Vec::new();
+        let mut fish_edges: Vec<(u16, u16)> = Vec::new();
         if !under_siege && matches!(phase, DayPhase::Dawn | DayPhase::Day) {
-            const PROBES: [(i32, i32); 12] = [
-                (4, 0), (-4, 0), (0, 4), (0, -4),
+            const PROBES: [(i32, i32); 16] = [
+                (3, 0), (-3, 0), (0, 3), (0, -3),
+                (5, 0), (-5, 0), (0, 5), (0, -5),
                 (4, 4), (-4, 4), (4, -4), (-4, -4),
-                (6, 2), (-6, -2), (2, 6), (-2, -6),
+                (7, 2), (-7, -2), (2, 7), (-2, -7),
             ];
             for (dx, dy) in PROBES {
                 let nx = center.0 as i32 + dx;
@@ -485,11 +566,16 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                 if world.in_bounds(nx, ny) {
                     let ux = nx as u16;
                     let uy = ny as u16;
+                    if !is_walkable_villager_tile(world, ux, uy) {
+                        continue;
+                    }
                     let t = world.tile(ux, uy).terrain;
-                    if matches!(t, TerrainKind::Forest | TerrainKind::DenseDeepwoods)
-                        && is_walkable_villager_tile(world, ux, uy)
-                    {
+                    if matches!(t, TerrainKind::Forest | TerrainKind::DenseDeepwoods) {
                         forest_edges.push((ux, uy));
+                    } else if matches!(t, TerrainKind::Hills | TerrainKind::MountainPass) {
+                        ore_edges.push((ux, uy));
+                    } else if matches!(t, TerrainKind::BeachSand) {
+                        fish_edges.push((ux, uy));
                     }
                 }
             }
@@ -537,14 +623,21 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                 continue;
             }
 
-            // Individual home tile (`home_property` or deterministic distinct dwelling)
+            // Individual home tile (`home_property`, distinct dwelling, OR distinct ring tile r=1..2 around campfire!)
             let home_tile = home_prop
                 .and_then(|pr_id| world.properties.get(pr_id.index()))
                 .and_then(|pr| world.buildings.get(pr.building_id.index()))
                 .map(|b| b.tile)
                 .or_else(|| {
                     if dwellings.is_empty() {
-                        None
+                        let (ox, oy) = ring_offset(pid.0 as usize);
+                        let sx = (center.0 as i32 + ox).clamp(0, world.width as i32 - 1) as u16;
+                        let sy = (center.1 as i32 + oy).clamp(0, world.height as i32 - 1) as u16;
+                        if is_walkable_villager_tile(world, sx, sy) {
+                            Some((sx, sy))
+                        } else {
+                            pick_walkable_ring_tile(world, center, 2, pid.0 as usize)
+                        }
                     } else {
                         Some(dwellings[(pid.0 as usize) % dwellings.len()].1)
                     }
@@ -561,41 +654,112 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
             } else {
                 Some(workshops[(pid.0 as usize) % workshops.len()])
             };
-            let social_tile = match (pid.0 % 2, tavern_b, well_b) {
+            let social_tile = match (pid.0 % 3, tavern_b, well_b) {
                 (0, Some((_, t)), _) => t,
-                (_, _, Some((_, w))) => w,
+                (1, _, Some((_, w))) => w,
                 (_, Some((_, t)), None) => t,
-                _ => center,
+                _ => {
+                    let (ox, oy) = ring_offset(pid.0 as usize + 4);
+                    let sx = (center.0 as i32 + ox).clamp(0, world.width as i32 - 1) as u16;
+                    let sy = (center.1 as i32 + oy).clamp(0, world.height as i32 - 1) as u16;
+                    if is_walkable_villager_tile(world, sx, sy) {
+                        (sx, sy)
+                    } else {
+                        center
+                    }
+                }
             };
+            let day_salt = world.clock.total_days as usize + pid.0 as usize;
 
             let mut carry = CarryKind::None;
             let (new_task, mut dest_tile) = match phase {
                 DayPhase::Night => {
                     if matches!(
                         role,
-                        SocialRole::Ruler { .. }
-                            | SocialRole::LandedNoble { .. }
-                            | SocialRole::Commoner {
-                                work: CommonerWork::Watchman
-                            }
+                        SocialRole::Commoner {
+                            work: CommonerWork::Watchman
+                        }
                     ) {
                         carry = CarryKind::Torch;
+                        let patrol_tile = pick_walkable_ring_tile(world, center, 4, day_salt)
+                            .unwrap_or(home_tile);
+                        (TownTask::Patrolling, patrol_tile)
+                    } else {
+                        if matches!(role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. }) {
+                            carry = CarryKind::Torch;
+                        }
+                        (TownTask::Sleeping, home_tile)
                     }
-                    (TownTask::Sleeping, home_tile)
                 }
-                DayPhase::Dawn | DayPhase::Day => {
+                DayPhase::Dawn => {
+                    if occ_locked {
+                        match daily_order {
+                            DailyOrder::RestRecover => (TownTask::Sleeping, home_tile),
+                            DailyOrder::TendHearth => (TownTask::Idle, home_tile),
+                            DailyOrder::SocializeTavern => (TownTask::Socializing, social_tile),
+                            DailyOrder::MarketTrade => {
+                                carry = CarryKind::Scroll;
+                                (TownTask::Trading, market_b.or(dock_b).map(|x| x.1).unwrap_or(social_tile))
+                            }
+                            DailyOrder::TrainCraft => {
+                                (TownTask::TrainingAtArms, guardhouse_b.or(town_hall_b).map(|x| x.1).unwrap_or(center))
+                            }
+                            DailyOrder::WorkFocus => pick_role_work_task(
+                                role,
+                                under_siege,
+                                center,
+                                town_hall_b,
+                                temple_b,
+                                market_b,
+                                library_b,
+                                farm_b,
+                                smithy_b,
+                                dock_b,
+                            ),
+                        }
+                    } else if !under_siege && !active_scaffolds.is_empty() && (matches!(role, SocialRole::Burgher { craft: CraftKind::MasonBuilder, .. }) || (matches!(role, SocialRole::Commoner { .. }) && pid.0 % 3 == 0)) {
+                        let (sc_tile, needs_stone) =
+                            active_scaffolds[(pid.0 as usize) % active_scaffolds.len()];
+                        carry = if needs_stone {
+                            CarryKind::Stone
+                        } else {
+                            CarryKind::Timber
+                        };
+                        (TownTask::Hauling, sc_tile)
+                    } else if matches!(role, SocialRole::Commoner { work: CommonerWork::Woodcutter }) && !forest_edges.is_empty() {
+                        carry = CarryKind::Timber;
+                        (TownTask::ChoppingWood, forest_edges[day_salt % forest_edges.len()])
+                    } else if let Some((_, wt)) = well_b {
+                        if pid.0 % 2 == 0 {
+                            (TownTask::Foraging, wt)
+                        } else {
+                            (
+                                TownTask::Foraging,
+                                pick_walkable_ring_tile(world, center, 4 + (day_salt % 4) as i32, day_salt)
+                                    .unwrap_or(wt),
+                            )
+                        }
+                    } else {
+                        (
+                            TownTask::Foraging,
+                            pick_walkable_ring_tile(world, center, 3 + (day_salt % 5) as i32, day_salt)
+                                .unwrap_or(home_tile),
+                        )
+                    }
+                }
+                DayPhase::Day => {
                     if occ_locked {
                         match daily_order {
                             DailyOrder::RestRecover => (TownTask::Sleeping, home_tile),
                             DailyOrder::TrainCraft => {
-                                (TownTask::TrainingAtArms, town_hall_b.map(|x| x.1).unwrap_or(center))
+                                (TownTask::TrainingAtArms, guardhouse_b.or(town_hall_b).map(|x| x.1).unwrap_or(center))
                             }
                             DailyOrder::MarketTrade => {
                                 carry = CarryKind::Scroll;
-                                if let Some((bid, tile)) = market_b.or(dock_b) {
-                                    (TownTask::Working(bid), tile)
+                                if let Some((_, tile)) = market_b.or(dock_b) {
+                                    (TownTask::Trading, tile)
                                 } else {
-                                    (TownTask::Socializing, social_tile)
+                                    (TownTask::Trading, social_tile)
                                 }
                             }
                             DailyOrder::SocializeTavern => (TownTask::Socializing, social_tile),
@@ -613,6 +777,37 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                                 dock_b,
                             ),
                         }
+                    } else if matches!(role, SocialRole::Child) {
+                        if let Some((_, lib_t)) = library_b {
+                            if day_salt % 3 == 0 {
+                                (TownTask::Studying, lib_t)
+                            } else {
+                                (
+                                    TownTask::Playing,
+                                    pick_walkable_ring_tile(world, center, 2 + (day_salt % 5) as i32, day_salt)
+                                        .unwrap_or(home_tile),
+                                )
+                            }
+                        } else {
+                            (
+                                TownTask::Playing,
+                                pick_walkable_ring_tile(world, center, 2 + (day_salt % 5) as i32, day_salt)
+                                    .unwrap_or(home_tile),
+                            )
+                        }
+                    } else if is_early_camp && !under_siege {
+                        // Early Camp adults fan out r=4..11 exploring/foraging/chopping
+                        let rad = 4 + (day_salt % 8) as i32;
+                        let target = pick_walkable_ring_tile(world, center, rad, day_salt)
+                            .unwrap_or(home_tile);
+                        if pid.0 % 3 == 0 {
+                            carry = CarryKind::Timber;
+                            (TownTask::ChoppingWood, target)
+                        } else if pid.0 % 3 == 1 {
+                            (TownTask::Exploring, target)
+                        } else {
+                            (TownTask::Foraging, target)
+                        }
                     } else {
                         let (mut tsk, mut dt) = pick_role_work_task(
                             role,
@@ -626,7 +821,6 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                             smithy_b,
                             dock_b,
                         );
-                        // Assign active Scaffold hauling for builders & available laborers
                         if !under_siege && !active_scaffolds.is_empty() {
                             let is_builder = matches!(
                                 role,
@@ -640,6 +834,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                                 let (sc_tile, needs_stone) =
                                     active_scaffolds[(pid.0 as usize) % active_scaffolds.len()];
                                 dt = sc_tile;
+                                tsk = TownTask::Hauling;
                                 carry = if needs_stone {
                                     CarryKind::Stone
                                 } else {
@@ -647,61 +842,68 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                                 };
                             }
                         }
-                        // Woodcutters walk to distinct nearby forest edges carrying Timber
-                        if !under_siege
-                            && matches!(
-                                role,
-                                SocialRole::Commoner {
-                                    work: CommonerWork::Woodcutter
+                        match role {
+                            SocialRole::Commoner { work: CommonerWork::Woodcutter } if !under_siege => {
+                                dt = if !forest_edges.is_empty() {
+                                    forest_edges[day_salt % forest_edges.len()]
+                                } else {
+                                    pick_walkable_ring_tile(world, center, 5 + (day_salt % 5) as i32, day_salt)
+                                        .unwrap_or(dt)
+                                };
+                                carry = CarryKind::Timber;
+                                tsk = TownTask::ChoppingWood;
+                            }
+                            SocialRole::Commoner { work: CommonerWork::Miner } if !under_siege => {
+                                dt = if !ore_edges.is_empty() {
+                                    ore_edges[day_salt % ore_edges.len()]
+                                } else {
+                                    pick_walkable_ring_tile(world, center, 5 + (day_salt % 5) as i32, day_salt)
+                                        .unwrap_or(dt)
+                                };
+                                carry = CarryKind::Stone;
+                                tsk = TownTask::Hauling;
+                            }
+                            SocialRole::Commoner { work: CommonerWork::Fisher | CommonerWork::Sailor } if !under_siege => {
+                                if let Some((_, d_t)) = dock_b {
+                                    dt = d_t;
+                                } else if !fish_edges.is_empty() {
+                                    dt = fish_edges[day_salt % fish_edges.len()];
                                 }
-                            )
-                            && !forest_edges.is_empty()
-                        {
-                            dt = forest_edges[(pid.0 as usize) % forest_edges.len()];
-                            carry = CarryKind::Timber;
-                            tsk = TownTask::Foraging;
-                        }
-                        // Farmers carry Grain in Summer/Autumn
-                        if matches!(
-                            role,
-                            SocialRole::Commoner {
-                                work: CommonerWork::FreeholderFarmer | CommonerWork::TenantFarmer
+                                tsk = TownTask::Fishing;
                             }
-                        ) && matches!(season, Season::Summer | Season::Autumn)
-                        {
-                            carry = CarryKind::Grain;
-                        }
-                        // Merchants & Scholars carry Scrolls
-                        if matches!(
-                            role,
-                            SocialRole::Burgher {
-                                craft: CraftKind::Merchant | CraftKind::Scholar,
-                                ..
-                            } | SocialRole::Clergy { .. }
-                        ) {
-                            carry = CarryKind::Scroll;
-                        }
-                        // Year-1 Camp wanderers fan out into nearby wilderness tiles to scout!
-                        if is_early_camp && !under_siege && phase == DayPhase::Day && !matches!(role, SocialRole::Child) {
-                            let angle = ((pid.0 as i32 + world.clock.total_days as i32) % 8).abs();
-                            let offsets: [(i32, i32); 8] = [
-                                (4, 0),
-                                (-4, 0),
-                                (0, 4),
-                                (0, -4),
-                                (3, 3),
-                                (-3, 3),
-                                (3, -3),
-                                (-3, -3),
-                            ];
-                            let (ox, oy) = offsets[angle as usize];
-                            let sx = center.0 as i32 + ox;
-                            let sy = center.1 as i32 + oy;
-                            if world.in_bounds(sx, sy)
-                                && is_walkable_villager_tile(world, sx as u16, sy as u16)
-                            {
-                                dt = (sx as u16, sy as u16);
+                            SocialRole::Commoner { work: CommonerWork::Watchman } => {
+                                dt = if !under_siege {
+                                    pick_walkable_ring_tile(world, center, 4 + (day_salt % 3) as i32, day_salt)
+                                        .unwrap_or(dt)
+                                } else {
+                                    guardhouse_b.map(|x| x.1).unwrap_or(center)
+                                };
+                                tsk = TownTask::Patrolling;
                             }
+                            SocialRole::Commoner { work: CommonerWork::FreeholderFarmer | CommonerWork::TenantFarmer } => {
+                                if matches!(season, Season::Summer | Season::Autumn) {
+                                    carry = CarryKind::Grain;
+                                }
+                            }
+                            SocialRole::Burgher { craft: CraftKind::Merchant, .. } => {
+                                carry = CarryKind::Scroll;
+                                tsk = TownTask::Trading;
+                            }
+                            SocialRole::Burgher { craft: CraftKind::Scholar, .. } | SocialRole::Clergy { .. } => {
+                                carry = CarryKind::Scroll;
+                            }
+                            SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. } => {
+                                if !under_siege && day_salt % 2 == 0 {
+                                    if let Some((_, ft)) = farm_b.or(town_hall_b) {
+                                        dt = ft;
+                                        tsk = TownTask::Inspecting;
+                                    } else {
+                                        dt = pick_walkable_ring_tile(world, center, 5, day_salt).unwrap_or(dt);
+                                        tsk = TownTask::Exploring;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         (tsk, dt)
                     }
@@ -709,12 +911,15 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                 DayPhase::Dusk => {
                     if matches!(role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. }) {
                         carry = CarryKind::Torch;
-                        (TownTask::Feasting, town_hall_b.map(|x| x.1).unwrap_or(center))
+                        (TownTask::Feasting, town_hall_b.map(|x| x.1).unwrap_or(home_tile))
                     } else if matches!(role, SocialRole::Clergy { .. }) {
                         carry = CarryKind::Scroll;
-                        (TownTask::Studying, temple_b.or(library_b).map(|x| x.1).unwrap_or(center))
+                        (TownTask::Studying, temple_b.or(library_b).map(|x| x.1).unwrap_or(home_tile))
                     } else if matches!(role, SocialRole::Child) {
-                        (TownTask::Studying, library_b.map(|x| x.1).unwrap_or(home_tile))
+                        (
+                            TownTask::Playing,
+                            pick_walkable_ring_tile(world, center, 2, day_salt).unwrap_or(home_tile),
+                        )
                     } else {
                         (TownTask::Socializing, social_tile)
                     }
@@ -735,7 +940,9 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                 cur_tile
             };
 
-            // Zero-allocation O(1) greedy step per phase (smooth BFS runs lazily in step_subtick_walking at 1x-5x!)
+            // Zero-allocation O(1) greedy step per phase: NEVER teleport over a wall/obstacle!
+            // If blocked, stay at last walkable tile and set `walk_target = Some(safe_tile)` so
+            // `step_subtick_walking`'s BFS routes cleanly through Gatehouses.
             let new_tile = if cur_tile == safe_tile {
                 safe_tile
             } else {
@@ -753,7 +960,6 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                     } else if dy != 0 && is_walkable_villager_tile(world, cand_y.0, cand_y.1) {
                         pos = cand_y;
                     } else {
-                        pos = safe_tile;
                         break;
                     }
                 }

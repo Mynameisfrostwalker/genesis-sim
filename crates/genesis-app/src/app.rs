@@ -182,6 +182,7 @@ pub struct GenesisApp {
     pub ticker_expanded: bool,
     pub map_pin: Option<PulsingPin>,
     pub hovered_screen_pos: Option<Pos2>,
+    pub map_hovered: bool,
     pub selection: Selection,
     pub town_tab: TownTab,
     pub char_tab: CharTab,
@@ -209,6 +210,7 @@ pub struct GenesisApp {
     // Cached GPU textures
     pub world_tex: Option<TextureHandle>,
     pub minimap_tex: Option<TextureHandle>,
+    pub minimap_cache_key: Option<(ArtMapMode, u8, u32, u32, usize)>,
     pub portrait_cache: BTreeMap<PersonId, (u32, TextureHandle)>,
     pub world_canvas_rect: Rect,
     pub last_world_buf_size: (u32, u32),
@@ -272,6 +274,7 @@ impl GenesisApp {
             ticker_expanded: false,
             map_pin: None,
             hovered_screen_pos: None,
+            map_hovered: false,
             selection: Selection::None,
             town_tab: TownTab::Overview,
             char_tab: CharTab::Sheet,
@@ -295,6 +298,7 @@ impl GenesisApp {
             target_picker_state: TargetPickerState::default(),
             world_tex: None,
             minimap_tex: None,
+            minimap_cache_key: None,
             portrait_cache: BTreeMap::new(),
             world_canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0)),
             last_world_buf_size: (1280, 760),
@@ -357,6 +361,7 @@ impl GenesisApp {
             self.pending_walk_click = false;
             self.active_modal = ActiveModal::None;
             self.portrait_cache.clear();
+            self.minimap_cache_key = None;
             let (cx, cy) = initial_camera_focus(&self.world);
             self.cam.center_x = cx;
             self.cam.center_y = cy;
@@ -737,9 +742,36 @@ impl GenesisApp {
         self.opts.inhabited_person = self.world.inhabited_person;
         self.opts.anim_time_secs = self.elapsed_secs() as f32;
         self.opts.subtick_alpha = self.subtick_alpha;
+        let ff = matches!(self.speed, SimSpeed::X10 | SimSpeed::X100);
+        self.opts.fast_forward_mode = ff;
+        self.opts.day_time_01 = if ff || self.speed == SimSpeed::Paused {
+            0.5
+        } else {
+            let phase_idx = self.world.clock.phase as u8 as f32;
+            let phase_progress = (self.phase_accum + self.subtick_alpha as f64 * 0.25).clamp(0.0, 1.0) as f32;
+            ((phase_idx + phase_progress) / 4.0).fract()
+        };
     }
 
-    /// Finds the closest living person within a generous screen-space click/hover radius.
+    /// Interpolates a moving entity's world coordinate between `prev_tile` and `tile`.
+    /// Snaps cleanly when distance > 3 tiles (teleports, embarks, fresh loads).
+    #[inline]
+    pub fn interp_tile_pos(&self, prev: (u16, u16), cur: (u16, u16)) -> (f32, f32) {
+        let dx = (cur.0 as i32 - prev.0 as i32).abs();
+        let dy = (cur.1 as i32 - prev.1 as i32).abs();
+        if dx > 3 || dy > 3 {
+            (cur.0 as f32 + 0.5, cur.1 as f32 + 0.5)
+        } else {
+            let a = self.subtick_alpha.clamp(0.0, 1.0);
+            (
+                prev.0 as f32 + (cur.0 as f32 - prev.0 as f32) * a + 0.5,
+                prev.1 as f32 + (cur.1 as f32 - prev.1 as f32) * a + 0.5,
+            )
+        }
+    }
+
+    /// Finds the closest living person within a generous screen-space click/hover radius,
+    /// using interpolated `(prev_tile -> tile, subtick_alpha)` positions.
     fn pick_person_at(&self, screen_pos: Pos2) -> Option<PersonId> {
         if self.cam.zoom < 0.80 {
             return None;
@@ -752,7 +784,8 @@ impl GenesisApp {
             if !p.alive || matches!(p.activity, ActivityMode::Dead { .. }) {
                 continue;
             }
-            let sp = self.world_to_screen(p.tile.0 as f32 + 0.5, p.tile.1 as f32 + 0.5);
+            let (wx, wy) = self.interp_tile_pos(p.prev_tile, p.tile);
+            let sp = self.world_to_screen(wx, wy);
             if !self.world_canvas_rect.expand(32.0).contains(sp) {
                 continue;
             }
@@ -762,6 +795,71 @@ impl GenesisApp {
             }
         }
         best.map(|(id, _)| id)
+    }
+
+    pub fn pick_caravan_at(&self, screen_pos: Pos2) -> Option<usize> {
+        if self.cam.zoom < 0.55 {
+            return None;
+        }
+        let max_r = (14.0 * self.cam.zoom).clamp(16.0, 28.0);
+        for (idx, c) in self.world.caravans.iter().enumerate() {
+            if !c.active {
+                continue;
+            }
+            let (wx, wy) = self.interp_tile_pos(c.prev_tile, c.tile);
+            let sp = self.world_to_screen(wx, wy);
+            if sp.distance(screen_pos) <= max_r {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn pick_ship_at(&self, screen_pos: Pos2) -> Option<usize> {
+        if self.cam.zoom < 0.50 {
+            return None;
+        }
+        let max_r = (15.0 * self.cam.zoom).clamp(16.0, 30.0);
+        for (idx, s) in self.world.ships.iter().enumerate() {
+            if !s.active {
+                continue;
+            }
+            let (wx, wy) = self.interp_tile_pos(s.prev_tile, s.tile);
+            let sp = self.world_to_screen(wx, wy);
+            if sp.distance(screen_pos) <= max_r {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn pick_army_at(&self, screen_pos: Pos2) -> Option<usize> {
+        let max_r = (16.0 * self.cam.zoom).clamp(18.0, 30.0);
+        for (idx, a) in self.world.armies.iter().enumerate() {
+            if !a.active {
+                continue;
+            }
+            let (wx, wy) = self.interp_tile_pos(a.prev_tile, a.tile);
+            let sp = self.world_to_screen(wx, wy);
+            if sp.distance(screen_pos) <= max_r {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn pick_camp_at(&self, screen_pos: Pos2) -> Option<usize> {
+        let max_r = (15.0 * self.cam.zoom).clamp(18.0, 28.0);
+        for (idx, camp) in self.world.camps.iter().enumerate() {
+            if !camp.active {
+                continue;
+            }
+            let sp = self.world_to_screen(camp.tile.0 as f32 + 0.5, camp.tile.1 as f32 + 0.5);
+            if sp.distance(screen_pos) <= max_r {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     /// Finds a town whose center/footprint or owned buildings/walls contain `(tx, ty)`.
@@ -842,27 +940,34 @@ impl GenesisApp {
         }
 
         // Hover tracking (tile, region name, villager hover ring, cursor screen pos)
+        self.map_hovered = response.hovered() && !ctx.is_pointer_over_area();
         if let Some(pos) = response.hover_pos() {
-            self.hovered_screen_pos = Some(pos);
-            let (wx, wy) = self.screen_to_world(pos);
-            let ix = wx.floor() as i32;
-            let iy = wy.floor() as i32;
-            if self.world.in_bounds(ix, iy) {
-                let tx = ix as u16;
-                let ty = iy as u16;
-                self.opts.hovered_tile = Some((tx, ty));
-                let rid = self.world.tile(tx, ty).region_id;
-                self.hovered_region_name = self
-                    .world
-                    .regions
-                    .get(rid.index())
-                    .map(|r| r.name.clone())
-                    .filter(|n| !n.is_empty());
+            if self.map_hovered {
+                self.hovered_screen_pos = Some(pos);
+                let (wx, wy) = self.screen_to_world(pos);
+                let ix = wx.floor() as i32;
+                let iy = wy.floor() as i32;
+                if self.world.in_bounds(ix, iy) {
+                    let tx = ix as u16;
+                    let ty = iy as u16;
+                    self.opts.hovered_tile = Some((tx, ty));
+                    let rid = self.world.tile(tx, ty).region_id;
+                    self.hovered_region_name = self
+                        .world
+                        .regions
+                        .get(rid.index())
+                        .map(|r| r.name.clone())
+                        .filter(|n| !n.is_empty());
+                } else {
+                    self.opts.hovered_tile = None;
+                    self.hovered_region_name = None;
+                }
+                self.opts.hovered_person = self.pick_person_at(pos);
             } else {
+                self.hovered_screen_pos = None;
                 self.opts.hovered_tile = None;
-                self.hovered_region_name = None;
+                self.opts.hovered_person = None;
             }
-            self.opts.hovered_person = self.pick_person_at(pos);
         } else {
             self.hovered_screen_pos = None;
             self.opts.hovered_tile = None;
@@ -912,40 +1017,63 @@ impl GenesisApp {
                     return;
                 }
 
-                // 3. Click living villager (generous radius)
+                // 3. Click living villager (generous interpolated radius)
                 if let Some(pid) = self.pick_person_at(pos) {
                     self.select_person(pid, false);
                     return;
                 }
 
-                // 4. Click active army -> select commander or capital
-                for army in &self.world.armies {
-                    if !army.active {
-                        continue;
+                // 3b. Click active Caravan -> select merchant_id or origin town
+                if let Some(cidx) = self.pick_caravan_at(pos) {
+                    let (merchant_id, origin_town) = {
+                        let c = &self.world.caravans[cidx];
+                        (c.merchant_id, c.origin_town)
+                    };
+                    if let Some(mid) = merchant_id {
+                        self.select_person(mid, false);
+                    } else {
+                        self.select_town(origin_town, false);
                     }
-                    let ap = self.world_to_screen(army.tile.0 as f32 + 0.5, army.tile.1 as f32 + 0.5);
-                    if ap.distance(pos) <= 22.0 {
-                        if let Some(cmdr) = army.commander {
-                            self.select_person(cmdr, false);
-                            return;
-                        }
-                        if let Some(cap) = self.world.title(army.realm_id).and_then(|t| t.capital_town) {
-                            self.select_town(cap, false);
-                            return;
-                        }
+                    return;
+                }
+
+                // 4. Click active army -> select commander or capital
+                if let Some(aidx) = self.pick_army_at(pos) {
+                    let (cmdr, realm_id) = {
+                        let a = &self.world.armies[aidx];
+                        (a.commander, a.realm_id)
+                    };
+                    if let Some(cid) = cmdr {
+                        self.select_person(cid, false);
+                        return;
+                    }
+                    if let Some(cap) = self.world.title(realm_id).and_then(|t| t.capital_town) {
+                        self.select_town(cap, false);
+                        return;
+                    }
+                }
+
+                // 4b. Click active Ship -> select captain_id or owner town
+                if let Some(sidx) = self.pick_ship_at(pos) {
+                    let (captain_id, owner_town) = {
+                        let s = &self.world.ships[sidx];
+                        (s.captain_id, s.owner_town)
+                    };
+                    if let Some(cid) = captain_id {
+                        self.select_person(cid, false);
+                        return;
+                    }
+                    if let Some(tid) = owner_town {
+                        self.select_town(tid, false);
+                        return;
                     }
                 }
 
                 // 5. Click Landless Camp -> select leader
-                for camp in &self.world.camps {
-                    if !camp.active {
-                        continue;
-                    }
-                    let cp = self.world_to_screen(camp.tile.0 as f32 + 0.5, camp.tile.1 as f32 + 0.5);
-                    if cp.distance(pos) <= 20.0 {
-                        self.select_person(camp.leader_id, false);
-                        return;
-                    }
+                if let Some(cidx) = self.pick_camp_at(pos) {
+                    let leader_id = self.world.camps[cidx].leader_id;
+                    self.select_person(leader_id, false);
+                    return;
                 }
 
                 // 6. Click Mythic Site

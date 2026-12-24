@@ -383,7 +383,19 @@ pub fn render_villager_atomic(
                 TownTask::Studying => Some([118, 206, 250]),
                 TownTask::Feasting => Some([244, 152, 204]),
                 TownTask::Preaching => Some([250, 224, 108]),
-                _ => None,
+                TownTask::Playing => Some([168, 238, 132]),
+                TownTask::Exploring => Some([116, 226, 182]),
+                TownTask::ChoppingWood => Some([196, 142, 82]),
+                TownTask::Hauling => Some([216, 168, 96]),
+                TownTask::Fishing => Some([102, 198, 242]),
+                TownTask::Patrolling => Some([238, 118, 92]),
+                TownTask::Inspecting => Some([212, 174, 248]),
+                TownTask::Trading => Some([246, 208, 76]),
+                TownTask::Governing
+                | TownTask::InspectingEstate(_)
+                | TownTask::Socializing
+                | TownTask::Foraging
+                | TownTask::Idle => None,
             },
             ActivityMode::InFieldMission { mission } => match mission.kind {
                 FieldMissionKind::TradeCaravan => Some([246, 208, 76]),

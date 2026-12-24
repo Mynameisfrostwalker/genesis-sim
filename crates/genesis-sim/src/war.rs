@@ -820,6 +820,7 @@ pub fn muster_realm_army(
         gear_tier: army_gear,
         has_siege_engines,
         tile: rally_tile,
+        prev_tile: rally_tile,
         target_tile,
         target_town,
         path: Vec::new(),
@@ -1025,6 +1026,7 @@ pub fn step_phase_armies(world: &mut SimWorld) {
         // Same landmass -> march overland (`1.25x` speed on Roads!)! Different landmass -> embark at port!
         if my_lm == 0 || goal_lm == 0 || my_lm == goal_lm {
             world.armies[ai].target_tile = goal_center;
+            world.armies[ai].prev_tile = cur_tile;
             let on_road = world.tile(cur_tile.0, cur_tile.1).road != RoadTier::None;
             let march_steps = if on_road && world.rng.chance_pct(25) { 2 } else { 1 };
             for _ in 0..march_steps {
@@ -1039,6 +1041,7 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                     let soldiers = world.armies[ai].soldiers.clone();
                     for pid in soldiers {
                         if let Some(p) = world.person_mut(pid) {
+                            p.prev_tile = p.tile;
                             p.tile = cur_tile;
                         }
                     }
@@ -2758,15 +2761,11 @@ pub fn reconcile_war_truce_and_prisoner_factions(world: &mut SimWorld) {
             let mut out: Vec<TitleId> = Vec::with_capacity(members.len());
             for &tid in members {
                 let top = crate::titles::top_liege(world, tid);
-                let resolved = if top != tid {
-                    if opposing.contains(&top) {
-                        continue;
-                    }
-                    top
-                } else {
-                    tid
-                };
-                if !existing_other.contains(&resolved) && !out.contains(&resolved) {
+                let resolved = if top != tid { top } else { tid };
+                if !opposing.contains(&resolved)
+                    && !existing_other.contains(&resolved)
+                    && !out.contains(&resolved)
+                {
                     out.push(resolved);
                 }
             }
@@ -2853,4 +2852,29 @@ pub fn reconcile_war_truce_and_prisoner_factions(world: &mut SimWorld) {
         }
     }
     crate::politics::scrub_invalid_faction_members(world);
+
+    // 4. Drop diplomatic pacts whose current living capitals no longer know each other
+    //    (e.g. after conquest/succession shifts a realm's capital to an isolated island town).
+    {
+        let titles = &world.titles;
+        let towns = &world.towns;
+        world.pacts.retain(|pact| {
+            let cap_a = titles
+                .get(pact.realm_a.index())
+                .and_then(|t| t.capital_town);
+            let cap_b = titles
+                .get(pact.realm_b.index())
+                .and_then(|t| t.capital_town);
+            if let (Some(ta), Some(tb)) = (cap_a, cap_b) {
+                if ta != tb {
+                    if let (Some(a), Some(b)) = (towns.get(ta.index()), towns.get(tb.index())) {
+                        if a.alive && b.alive && !a.known_towns.contains(&tb) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        });
+    }
 }
