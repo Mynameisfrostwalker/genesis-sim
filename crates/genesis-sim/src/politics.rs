@@ -1,16 +1,1556 @@
-//! Internal Politics: Unified Independence, Claimant, Liberty Charter, and Regency Coup Factions;
-//! 16-Axis Personality-Driven Macro AI; Council Appointments; Guilds, Holy Orders & Landless Camps;
-//! Administrative Decadence & Traitor Revocation.
+//! Internal Politics: 4 Unified Factions (Independence, Claimant, Liberty Charter, Regency Coup),
+//! 5-Seat Working Councils, Feudal Contracts, Regencies, Vassal Border Wars (`Low` Crown Authority),
+//! Zero-Tyranny AI Traitor Revocation, and Non-State Actors (Guilds, Holy Orders, Mercenary/Adventurer/Outlaw Camps).
 //! Owned in Wave 2B by `sim-politics`.
 
+use crate::id::{CampId, FactionId, GuildId, OrderId, PersonId, TitleId, TownId};
+use crate::types::{
+    text, ActivityMode, AuthorityLevel, CampKind, ChronicleCategory, ContractKind, CouncilSeat,
+    Doctrine, Faction, FactionKind, GovernmentForm, Guild, GuildKind, HolyOrder, LandlessCamp,
+    ObligationLevel, OrderKind, OutcastKind, SocialRole, SpecialRight, TechId, TitleTier, Trait,
+    VisualScene, VisualSceneKind, WarType,
+};
 use crate::world::SimWorld;
+use std::collections::BTreeSet;
 
-/// Amortized daily politics bucket (`town_idx % 8 == bucket`).
-pub fn step_day_bucket(world: &mut SimWorld, bucket: usize) {
-    let _ = (world, bucket);
+// ============================================================================
+// Powerful Vassal Classifier & Council Management
+// ============================================================================
+
+/// Returns `true` if `person_id` is one of the top 2-3 most powerful vassals of `realm_id`
+/// (incurring the `-25`/`-30 Wants seat on council` opinion penalty if snubbed).
+pub fn is_powerful_vassal(world: &SimWorld, realm_id: TitleId, person_id: PersonId) -> bool {
+    let top = crate::titles::top_liege(world, realm_id);
+    if world.title(top).and_then(|t| t.holder) == Some(person_id) {
+        return false;
+    }
+    let vassal_titles = crate::titles::realm_vassal_titles(world, top);
+    let mut scores_by_person: std::collections::BTreeMap<PersonId, u32> =
+        std::collections::BTreeMap::new();
+    for vt in vassal_titles {
+        let Some(vh) = world.title(vt).and_then(|t| t.holder) else {
+            continue;
+        };
+        if !world.person(vh).is_some_and(|p| p.alive && p.age >= 16) {
+            continue;
+        }
+        let towns = crate::titles::subordinate_towns(world, vt);
+        let power: u32 = towns
+            .iter()
+            .filter_map(|&tid| world.town(tid))
+            .map(|tw| 100 + tw.garrison_strength as u32 + (tw.treasury / 12))
+            .sum();
+        *scores_by_person.entry(vh).or_insert(0) += power.max(50);
+    }
+    if !scores_by_person.contains_key(&person_id) {
+        return false;
+    }
+    let mut ranked: Vec<(u32, PersonId)> = scores_by_person
+        .into_iter()
+        .map(|(pid, sc)| (sc, pid))
+        .collect();
+    ranked.sort_by_key(|&(sc, pid)| (std::cmp::Reverse(sc), pid.0));
+    let cap = if ranked.len() <= 4 { 2 } else { 3 };
+    ranked.iter().take(cap).any(|&(_, pid)| pid == person_id)
 }
 
-/// Seasonal faction power evaluation, ultimatum delivery, council tasks, guilds, orders, and camps.
+/// Evaluates and staffs the 5-Seat Working Council for `realm_id` (Marshal, Steward, Spymaster,
+/// Court Chaplain, Chancellor), honoring `SpecialRight::GuaranteedCouncilSeat` and Powerful Vassals.
+pub fn refresh_realm_council(world: &mut SimWorld, realm_id: TitleId) {
+    let Some((holder_id, current_council, faith_opt)) = world.title(realm_id).map(|t| {
+        let f = t.holder.and_then(|h| world.person(h)).and_then(|p| p.faith_id);
+        (t.holder, t.council.clone(), f)
+    }) else {
+        return;
+    };
+    let Some(sovereign) = holder_id else {
+        return;
+    };
+    if world.inhabited_person == Some(sovereign) {
+        // Only clear dead/imprisoned seats for player-inhabited ruler; let player choose replacements
+        for seat in CouncilSeat::ALL {
+            if let Some(cid) = current_council.get(seat) {
+                let valid = world.person(cid).is_some_and(|p| {
+                    p.alive && p.age >= 16 && !crate::people::is_imprisoned(world, cid)
+                });
+                if !valid {
+                    if let Some(t) = world.title_mut(realm_id) {
+                        t.council.set(seat, None);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Collect eligible living adult candidates in the realm
+    let mut candidates: BTreeSet<PersonId> = BTreeSet::new();
+    for vt in crate::titles::realm_vassal_titles(world, realm_id) {
+        if let Some(vh) = world.title(vt).and_then(|t| t.holder) {
+            if vh != sovereign
+                && world.person(vh).is_some_and(|p| {
+                    p.alive && p.age >= 16 && !crate::people::is_imprisoned(world, vh)
+                })
+            {
+                candidates.insert(vh);
+            }
+        }
+    }
+    if let Some(cap) = crate::titles::realm_capital_town(world, realm_id) {
+        if let Some(tw) = world.town(cap) {
+            for &pid in &tw.residents {
+                if pid != sovereign
+                    && world.person(pid).is_some_and(|p| {
+                        p.alive && p.age >= 16 && !crate::people::is_imprisoned(world, pid)
+                    })
+                {
+                    candidates.insert(pid);
+                }
+            }
+        }
+    }
+
+    let mut assigned: BTreeSet<PersonId> = BTreeSet::new();
+    let mut next_council = current_council;
+
+    // Validate existing holders first
+    for seat in CouncilSeat::ALL {
+        if let Some(cid) = next_council.get(seat) {
+            let valid = cid != sovereign
+                && world.person(cid).is_some_and(|p| {
+                    p.alive
+                        && p.age >= 16
+                        && !p.traitor_revocation_cause
+                        && !crate::people::is_imprisoned(world, cid)
+                })
+                && assigned.insert(cid);
+            if !valid {
+                next_council.set(seat, None);
+            }
+        }
+    }
+
+    // Fill vacant seats deterministically weighing GuaranteedCouncilSeat, Powerful Vassals, and skill
+    for seat in CouncilSeat::ALL {
+        if next_council.get(seat).is_some() {
+            continue;
+        }
+        let best = candidates
+            .iter()
+            .copied()
+            .filter(|cid| !assigned.contains(cid))
+            .max_by_key(|&cid| {
+                let p = world.person(cid).unwrap();
+                let skill: i32 = match seat {
+                    CouncilSeat::Marshal => (p.skills.combat as i32) + (p.skills.leadership as i32),
+                    CouncilSeat::Steward => (p.skills.trading as i32) + (p.skills.farming as i32),
+                    CouncilSeat::Spymaster => (p.skills.intrigue as i32) * 2,
+                    CouncilSeat::CourtChaplain => {
+                        (p.skills.scholarship as i32) * 2
+                            + if matches!(p.role, SocialRole::Clergy { .. }) {
+                                45
+                            } else {
+                                0
+                            }
+                            + if p.faith_id == faith_opt && faith_opt.is_some() {
+                                25
+                            } else {
+                                0
+                            }
+                    }
+                    CouncilSeat::Chancellor => {
+                        (p.skills.diplomacy as i32) * 2 + (p.skills.leadership as i32) / 2
+                    }
+                };
+                let guaranteed = crate::titles::primary_title(world, cid)
+                    .and_then(|pt| world.title(pt))
+                    .and_then(|t| t.vassal_contract.as_ref())
+                    .is_some_and(|c| c.rights.contains(&SpecialRight::GuaranteedCouncilSeat));
+                let pv_bonus = if guaranteed {
+                    120
+                } else if is_powerful_vassal(world, realm_id, cid) {
+                    55
+                } else {
+                    0
+                };
+                let op = crate::people::compute_opinion_breakdown(world, cid, sovereign).total as i32;
+                let loyalty = if seat == CouncilSeat::Spymaster {
+                    op.clamp(-50, 50)
+                } else {
+                    op / 3
+                };
+                (skill + pv_bonus + loyalty, std::cmp::Reverse(cid.0))
+            });
+        if let Some(pick) = best {
+            next_council.set(seat, Some(pick));
+            assigned.insert(pick);
+        }
+    }
+
+    if let Some(t) = world.title_mut(realm_id) {
+        t.council = next_council;
+    }
+}
+
+// ============================================================================
+// Amortized Daily Politics Bucket (`town_idx % 8 == bucket`)
+// ============================================================================
+
+/// Amortized daily politics bucket (`town_idx % 8 == bucket`):
+/// - Staffs 5-seat Councils,
+/// - Executes Zero-Tyranny AI Traitor Title Revocations & loyal replacements,
+/// - Keeps internal town riots strictly internal (never bypassing `TownLockLedger`!).
+/// Fast scrub of any dead, imprisoned, child, dissolved, Crown Domain, truced, or locked
+/// faction leaders/members so `war_score_desync_truce_overlap_or_revolt_12yr == 0` holds at all ticks!
+pub fn scrub_invalid_faction_members(world: &mut SimWorld) {
+    let year = world.clock.year;
+    let mut claimed: BTreeSet<TitleId> = BTreeSet::new();
+    for f_idx in 0..world.factions.len() {
+        if !world.factions[f_idx].active {
+            continue;
+        }
+        let target_realm = world.factions[f_idx].target_realm;
+        let kind = world.factions[f_idx].kind;
+        let target_ok = world.title(target_realm).is_some_and(|t| {
+            t.dissolved_year.is_none() && t.de_facto_liege.is_none() && t.holder.is_some()
+        });
+        if !target_ok {
+            world.factions[f_idx].active = false;
+            world.factions[f_idx].member_titles.clear();
+            continue;
+        }
+        let target_holder = world.title(target_realm).and_then(|t| t.holder);
+        let old_members: Vec<TitleId> = world.factions[f_idx]
+            .member_titles
+            .iter()
+            .copied()
+            .collect();
+        let mut valid_members = BTreeSet::new();
+        for mt in old_members {
+            if is_vassal_eligible_for_faction(world, mt, target_realm, target_holder, kind, year)
+                && claimed.insert(mt)
+            {
+                valid_members.insert(mt);
+            }
+        }
+        world.factions[f_idx].member_titles = valid_members;
+        if world.factions[f_idx].member_titles.is_empty() {
+            world.factions[f_idx].active = false;
+            continue;
+        }
+        let cur_leader = world.factions[f_idx].leader_id;
+        let leader_ok = world.person(cur_leader).is_some_and(|p| {
+            p.alive && p.age >= 16 && !crate::people::is_imprisoned(world, cur_leader)
+        }) && world.factions[f_idx]
+            .member_titles
+            .iter()
+            .any(|&mt| world.title(mt).and_then(|t| t.holder) == Some(cur_leader));
+        if !leader_ok {
+            if let Some(new_l) = world.factions[f_idx]
+                .member_titles
+                .iter()
+                .find_map(|&mt| world.title(mt).and_then(|t| t.holder))
+            {
+                world.factions[f_idx].leader_id = new_l;
+            } else {
+                world.factions[f_idx].active = false;
+            }
+        }
+    }
+}
+
+pub fn step_day_bucket(world: &mut SimWorld, bucket: usize) {
+    if bucket == 0 {
+        scrub_invalid_faction_members(world);
+    }
+    let town_count = world.towns.len();
+    for t_idx in (bucket..town_count).step_by(8) {
+        if !world.towns[t_idx].alive {
+            continue;
+        }
+        let town_id = world.towns[t_idx].id;
+
+        // Internal unrest / bread-riot check: strictly internal riot, NEVER flips realm_id!
+        let (unrest, in_riot, under_siege, tax_high) = {
+            let tw = &world.towns[t_idx];
+            let top = crate::titles::top_liege(world, tw.barony_title);
+            let th = world
+                .title(top)
+                .is_some_and(|t| t.tax_law == ObligationLevel::High);
+            (tw.unrest, tw.in_riot, tw.under_siege.is_some(), th)
+        };
+        if unrest >= 84 && !in_riot {
+            world.towns[t_idx].in_riot = true;
+            if let Some(tw) = world.town_mut(town_id) {
+                tw.treasury = tw.treasury.saturating_sub(15);
+            }
+        } else if in_riot && unrest <= 42 && !under_siege {
+            world.towns[t_idx].in_riot = false;
+        }
+        if !under_siege && !tax_high && world.towns[t_idx].unrest > 0 && world.rng.chance_pct(15) {
+            world.towns[t_idx].unrest = world.towns[t_idx].unrest.saturating_sub(1);
+        }
+
+        // Only run realm-level maintenance once per realm (when visiting its capital town)
+        let Some(top_realm) = crate::titles::town_top_realm(world, town_id) else {
+            continue;
+        };
+        if crate::titles::realm_capital_town(world, top_realm) != Some(town_id) {
+            continue;
+        }
+
+        refresh_realm_council(world, top_realm);
+
+        // Zero-Tyranny AI Traitor Title Revocation
+        let sovereign_opt = world.title(top_realm).and_then(|t| t.holder);
+        let Some(sovereign) = sovereign_opt else {
+            continue;
+        };
+        if world.inhabited_person == Some(sovereign)
+            || !world
+                .person(sovereign)
+                .is_some_and(|p| p.alive && p.age >= 16 && !crate::people::is_imprisoned(world, sovereign))
+        {
+            continue;
+        }
+
+        let vassals = crate::titles::realm_vassal_titles(world, top_realm);
+        for vt in vassals {
+            let Some(vh) = world.title(vt).and_then(|t| t.holder) else {
+                continue;
+            };
+            let is_traitor = world
+                .person(vh)
+                .is_some_and(|p| p.alive && p.traitor_revocation_cause);
+            if !is_traitor {
+                continue;
+            }
+            if crate::titles::revoke_title(world, vt, sovereign).is_ok() {
+                world.counters.ai_traitor_revocations =
+                    world.counters.ai_traitor_revocations.saturating_add(1);
+                // Immediately install a loyal replacement if over domain limit or to secure the fief
+                let over_limit = crate::titles::domain_baronies(world, sovereign).len()
+                    > crate::titles::domain_limit(world, sovereign);
+                let is_higher = world
+                    .title(vt)
+                    .is_some_and(|t| t.tier > TitleTier::Barony);
+                if over_limit || is_higher {
+                    let pref_town = world.title(vt).and_then(|t| t.town_id.or(t.capital_town));
+                    if let Some(loyal) =
+                        crate::titles::pick_loyal_recipient(world, sovereign, top_realm, pref_town)
+                    {
+                        if crate::titles::grant_title(world, vt, loyal).is_ok() {
+                            let year = world.clock.year;
+                            if let Some(t) = world.title_mut(vt) {
+                                t.fealty_sworn_year = Some(year);
+                            }
+                            if let Some(tid) = pref_town {
+                                world.town_locks.stamp_fealty_lock(
+                                    tid,
+                                    top_realm,
+                                    year,
+                                    crate::types::TOWN_FEALTY_LOCK_YEARS,
+                                );
+                            }
+                        }
+                    }
+                }
+                break; // One revocation per bucket tick to keep transitions smooth
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Seasonal Politics: 4 Unified Factions, Contracts, Border Wars & Non-State Actors
+// ============================================================================
+
+/// Seasonal faction power evaluation, ultimatum delivery, vassal border wars under `Low`
+/// Crown Authority, feudal contracts, Guilds, Holy Orders, and Landless Camps.
 pub fn step_season_politics(world: &mut SimWorld) {
-    let _ = world;
+    world.town_locks.prune_expired(world.clock.year);
+
+    sanitize_and_update_factions(world);
+    step_senate_and_parliament_votes(world);
+    step_vassal_border_wars(world);
+    step_feudal_contracts(world);
+    step_guilds(world);
+    step_holy_orders(world);
+    step_landless_camps(world);
+}
+
+/// Evaluates all 4 unified faction types strictly enforcing:
+/// - At most 1 active faction per vassal (`multi_faction_members == 0`),
+/// - Zero Crown Domain titles in any faction (`crown_domain_in_faction == 0`),
+/// - Zero imprisoned/child/dead leaders or members (`prisoner_started_faction_or_war == 0`),
+/// - Full `TownLockLedger` compliance (`illegal_town_independence == 0`).
+fn sanitize_and_update_factions(world: &mut SimWorld) {
+    let year = world.clock.year;
+    let mut claimed_titles: BTreeSet<TitleId> = BTreeSet::new();
+
+    // 1. Sanitize existing active factions
+    for f_idx in 0..world.factions.len() {
+        if !world.factions[f_idx].active {
+            continue;
+        }
+        let target_realm = world.factions[f_idx].target_realm;
+        let kind = world.factions[f_idx].kind;
+        let target_ok = world.title(target_realm).is_some_and(|t| {
+            t.dissolved_year.is_none() && t.de_facto_liege.is_none() && t.holder.is_some()
+        });
+        if !target_ok {
+            world.factions[f_idx].active = false;
+            world.factions[f_idx].member_titles.clear();
+            continue;
+        }
+        if kind == FactionKind::Claimant {
+            let claimant_ok = world.factions[f_idx]
+                .claimant_id
+                .is_some_and(|cid| {
+                    world.person(cid).is_some_and(|p| {
+                        p.alive
+                            && p.age >= 16
+                            && !p.traitor_revocation_cause
+                            && !crate::people::is_imprisoned(world, cid)
+                    })
+                });
+            if !claimant_ok {
+                world.factions[f_idx].active = false;
+                world.factions[f_idx].member_titles.clear();
+                continue;
+            }
+        }
+        if kind == FactionKind::RegencyCoup {
+            let has_regent = world
+                .title(target_realm)
+                .is_some_and(|t| t.regent.is_some());
+            if !has_regent {
+                world.factions[f_idx].active = false;
+                world.factions[f_idx].member_titles.clear();
+                continue;
+            }
+        }
+
+        let target_holder = world.title(target_realm).and_then(|t| t.holder);
+        let old_members: Vec<TitleId> = world.factions[f_idx]
+            .member_titles
+            .iter()
+            .copied()
+            .collect();
+        let mut valid_members = BTreeSet::new();
+        for mt in old_members {
+            if !is_vassal_eligible_for_faction(world, mt, target_realm, target_holder, kind, year) {
+                continue;
+            }
+            // Global 1-faction-per-vassal lock
+            if claimed_titles.insert(mt) {
+                valid_members.insert(mt);
+            }
+        }
+
+        world.factions[f_idx].member_titles = valid_members;
+        if world.factions[f_idx].member_titles.is_empty() {
+            world.factions[f_idx].active = false;
+            continue;
+        }
+
+        // Ensure leader is alive, free, adult, and holds a member title
+        let cur_leader = world.factions[f_idx].leader_id;
+        let leader_valid = world.person(cur_leader).is_some_and(|p| {
+            p.alive && p.age >= 16 && !crate::people::is_imprisoned(world, cur_leader)
+        }) && world.factions[f_idx]
+            .member_titles
+            .iter()
+            .any(|&mt| world.title(mt).and_then(|t| t.holder) == Some(cur_leader));
+        if !leader_valid {
+            if let Some(new_l) = world.factions[f_idx]
+                .member_titles
+                .iter()
+                .find_map(|&mt| world.title(mt).and_then(|t| t.holder))
+            {
+                world.factions[f_idx].leader_id = new_l;
+            } else {
+                world.factions[f_idx].active = false;
+            }
+        }
+    }
+
+    // 2. Evaluate unaffiliated vassals to join or form unified factions
+    let ind_realms: Vec<TitleId> = world
+        .titles
+        .iter()
+        .filter(|t| t.dissolved_year.is_none() && t.de_facto_liege.is_none() && t.holder.is_some())
+        .map(|t| t.id)
+        .collect();
+
+    for realm_id in ind_realms {
+        let target_holder = world.title(realm_id).and_then(|t| t.holder);
+        let Some(liege_pid) = target_holder else {
+            continue;
+        };
+        let realm_auth = world
+            .title(realm_id)
+            .map(|t| t.crown_authority)
+            .unwrap_or(AuthorityLevel::Medium);
+        let realm_tax = world
+            .title(realm_id)
+            .map(|t| t.tax_law)
+            .unwrap_or(ObligationLevel::Normal);
+        let has_entrenched_regent = world
+            .title(realm_id)
+            .and_then(|t| t.regent.as_ref())
+            .is_some_and(|r| r.entrenchment >= 55);
+
+        let vassals = crate::titles::direct_vassal_titles(world, realm_id);
+        for vt in vassals {
+            if claimed_titles.contains(&vt) {
+                continue;
+            }
+            let Some(vh) = world.title(vt).and_then(|t| t.holder) else {
+                continue;
+            };
+            if world.inhabited_person == Some(vh) {
+                continue;
+            }
+            let desire = crate::titles::independence_desire(world, vt);
+            let opinion = crate::people::compute_opinion_breakdown(world, vh, liege_pid).total;
+
+            let chosen_kind_and_claimant: Option<(FactionKind, Option<PersonId>)> =
+                if has_entrenched_regent
+                    && opinion < 10
+                    && is_vassal_eligible_for_faction(
+                        world,
+                        vt,
+                        realm_id,
+                        target_holder,
+                        FactionKind::RegencyCoup,
+                        year,
+                    )
+                {
+                    Some((FactionKind::RegencyCoup, None))
+                } else if desire >= 48
+                    && is_vassal_eligible_for_faction(
+                        world,
+                        vt,
+                        realm_id,
+                        target_holder,
+                        FactionKind::Independence,
+                        year,
+                    )
+                {
+                    Some((FactionKind::Independence, None))
+                } else if opinion <= -20
+                    && is_vassal_eligible_for_faction(
+                        world,
+                        vt,
+                        realm_id,
+                        target_holder,
+                        FactionKind::Claimant,
+                        year,
+                    )
+                {
+                    find_valid_claimant(world, realm_id, liege_pid)
+                        .map(|cid| (FactionKind::Claimant, Some(cid)))
+                } else if (realm_auth == AuthorityLevel::High || realm_tax == ObligationLevel::High)
+                    && opinion <= 0
+                    && is_vassal_eligible_for_faction(
+                        world,
+                        vt,
+                        realm_id,
+                        target_holder,
+                        FactionKind::LibertyCharter,
+                        year,
+                    )
+                {
+                    Some((FactionKind::LibertyCharter, None))
+                } else {
+                    None
+                };
+
+            if let Some((kind, claimant_id)) = chosen_kind_and_claimant {
+                // Join existing unified faction for `(realm_id, kind)` if one exists!
+                if let Some(existing) = world
+                    .factions
+                    .iter_mut()
+                    .find(|f| f.active && f.target_realm == realm_id && f.kind == kind)
+                {
+                    existing.member_titles.insert(vt);
+                    claimed_titles.insert(vt);
+                } else {
+                    let fid = FactionId(world.factions.len() as u32);
+                    let r_name = world
+                        .title(realm_id)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_else(|| "the Realm".to_string());
+                    let mut members = BTreeSet::new();
+                    members.insert(vt);
+                    world.factions.push(Faction {
+                        id: fid,
+                        name: format!("{} of {}", kind.label(), r_name),
+                        target_realm: realm_id,
+                        kind,
+                        leader_id: vh,
+                        claimant_id,
+                        member_titles: members,
+                        discontent: 20,
+                        power_pct_of_crown: 0,
+                        created_year: year,
+                        active: true,
+                    });
+                    claimed_titles.insert(vt);
+                    if let Some(ftown) = crate::titles::realm_capital_town(world, vt) {
+                        if let Some(tw) = world.town(ftown) {
+                            let color = world.title(realm_id).map(|t| t.color_idx).unwrap_or(3);
+                            world.push_visual_scene(VisualScene {
+                                kind: VisualSceneKind::TavernFaction,
+                                tile: tw.center,
+                                secondary_tile: None,
+                                realm_color: color,
+                                participants: vec![vh],
+                                ttl_subticks: 16,
+                                label: format!("{} plotting in {}", kind.label(), tw.name),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Recompute faction power & deliver ultimatums
+    let fac_count = world.factions.len();
+    for f_idx in 0..fac_count {
+        if !world.factions[f_idx].active {
+            continue;
+        }
+        let target_realm = world.factions[f_idx].target_realm;
+        let kind = world.factions[f_idx].kind;
+        let members: Vec<TitleId> = world.factions[f_idx]
+            .member_titles
+            .iter()
+            .copied()
+            .collect();
+        let claimant_id = world.factions[f_idx].claimant_id;
+        let leader_id = world.factions[f_idx].leader_id;
+
+        let fac_towns: BTreeSet<TownId> = members
+            .iter()
+            .flat_map(|&mt| crate::titles::subordinate_towns(world, mt))
+            .collect();
+        let fac_power: u32 = fac_towns
+            .iter()
+            .filter_map(|&tid| world.town(tid))
+            .map(|tw| tw.garrison_strength as u32 + 12)
+            .sum();
+
+        let all_realm_towns = crate::titles::realm_towns(world, target_realm);
+        let crown_power: u32 = all_realm_towns
+            .iter()
+            .filter(|tid| !fac_towns.contains(tid))
+            .filter_map(|&tid| world.town(tid))
+            .map(|tw| tw.garrison_strength as u32 + 15)
+            .sum::<u32>()
+            .max(15);
+
+        let pct = ((fac_power * 100) / crown_power).min(500) as u16;
+        world.factions[f_idx].power_pct_of_crown = pct;
+        if pct >= 65 {
+            let gain = if pct >= 100 { 24 } else { 14 };
+            world.factions[f_idx].discontent =
+                world.factions[f_idx].discontent.saturating_add(gain).min(100);
+        } else {
+            world.factions[f_idx].discontent = world.factions[f_idx].discontent.saturating_sub(8);
+        }
+
+        // Ultimatum fires when discontent >= 85 and faction has real strength
+        if world.factions[f_idx].discontent >= 85 && pct >= 70 {
+            let Some(&lead_title) = members.first() else {
+                continue;
+            };
+            let liege_pid = world.title(target_realm).and_then(|t| t.holder);
+
+            // Peaceful concession path for LibertyCharter against Cautious/overmatched liege
+            let liege_cautious = liege_pid.is_some_and(|lp| {
+                world
+                    .person(lp)
+                    .is_some_and(|p| p.mind.brave_vs_cautious < -15 || p.traits.contains(&Trait::Cautious))
+            });
+            if kind == FactionKind::LibertyCharter && pct >= 115 && liege_cautious {
+                if let Some(rt) = world.title_mut(target_realm) {
+                    rt.crown_authority = match rt.crown_authority {
+                        AuthorityLevel::High => AuthorityLevel::Medium,
+                        _ => AuthorityLevel::Low,
+                    };
+                    rt.tax_law = ObligationLevel::Low;
+                }
+                for &mt in &members {
+                    if let Some(t) = world.title_mut(mt) {
+                        if let Some(ref mut c) = t.vassal_contract {
+                            if c.rights.len() < 2 {
+                                c.rights.insert(SpecialRight::CoinageTradeRights);
+                            }
+                        }
+                    }
+                }
+                world.factions[f_idx].active = false;
+                let r_name = world
+                    .title(target_realm)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                let cap = crate::titles::realm_capital_town(world, target_realm);
+                let tile = cap.and_then(|tid| world.town(tid).map(|t| t.center));
+                let member_names: Vec<String> = members
+                    .iter()
+                    .take(4)
+                    .filter_map(|&mt| world.title(mt).map(|t| t.name.clone()))
+                    .collect();
+                crate::chronicle::log_chronicle(
+                    world,
+                    ChronicleCategory::Politics,
+                    true,
+                    format!(
+                        "Crown conceded Liberty Charter in {} (backed by {})",
+                        r_name,
+                        member_names.join(", ")
+                    ),
+                    format!(
+                        "{} yielded to {} to avert civil war.",
+                        liege_pid
+                            .map(|id| world.full_name(id))
+                            .unwrap_or_else(|| "The Crown".to_string()),
+                        text::plural(members.len(), "vassal", "vassals")
+                    ),
+                    cap,
+                    tile,
+                    vec![leader_id],
+                    None,
+                );
+                continue;
+            }
+
+            let war_type = match kind {
+                FactionKind::Independence => WarType::Independence,
+                FactionKind::Claimant => WarType::Claimant,
+                FactionKind::LibertyCharter => WarType::LibertyCharter,
+                FactionKind::RegencyCoup => WarType::RegencyCoup,
+            };
+
+            // Double-check TownLockLedger & war gate right before declaring civil war
+            let locked_out = kind == FactionKind::Independence
+                && fac_towns.iter().any(|&tid| {
+                    world
+                        .town_locks
+                        .can_town_secede_or_rebel(tid, target_realm, year, false)
+                        .is_err()
+                });
+            if locked_out {
+                world.factions[f_idx].active = false;
+                continue;
+            }
+
+            let target_town = crate::titles::realm_capital_town(world, target_realm);
+            if crate::war::can_start_or_join_war(world, lead_title, target_realm, war_type).is_ok()
+            {
+                if let Ok(war_id) = crate::war::declare_war(
+                    world,
+                    lead_title,
+                    target_realm,
+                    war_type,
+                    target_town,
+                    claimant_id,
+                ) {
+                    // Attach ALL co-conspirator faction vassals into this single Unified Civil War!
+                    if let Some(war) = world.active_wars.iter_mut().find(|w| w.id == war_id) {
+                        for &mt in &members {
+                            if !war.attackers.contains(&mt) {
+                                war.attackers.push(mt);
+                                if let Some(mname) = world.titles.get(mt.index()).map(|t| t.name.clone()) {
+                                    war.attacker_names_snapshot.push(mname);
+                                }
+                            }
+                        }
+                    }
+                    world.factions[f_idx].active = false;
+                }
+            }
+        }
+    }
+}
+
+/// Checks ALL structural invariants for a vassal title joining or staying in a faction.
+fn is_vassal_eligible_for_faction(
+    world: &SimWorld,
+    vassal_title: TitleId,
+    target_realm: TitleId,
+    target_holder: Option<PersonId>,
+    kind: FactionKind,
+    year: u32,
+) -> bool {
+    let Some(t) = world.title(vassal_title) else {
+        return false;
+    };
+    if t.dissolved_year.is_some()
+        || vassal_title == target_realm
+        || crate::titles::top_liege(world, vassal_title) != target_realm
+    {
+        return false;
+    }
+    // Crown Domain NEVER joins a faction!
+    if t.holder.is_none() || t.holder == target_holder {
+        return false;
+    }
+    if let Some(town_id) = t.town_id {
+        if crate::titles::is_crown_domain(world, town_id) {
+            return false;
+        }
+    }
+    let holder_id = t.holder.unwrap();
+    // Dead, child, or imprisoned vassals NEVER join a faction!
+    if !world.person(holder_id).is_some_and(|p| {
+        p.alive && p.age >= 16 && !crate::people::is_imprisoned(world, holder_id)
+    }) {
+        return false;
+    }
+    // Crushed rebellion lockdown & active truce blocks ALL factions
+    if t.crushed_rebellion_until_year.is_some_and(|u| year < u) {
+        return false;
+    }
+    if crate::war::have_active_truce(world, vassal_title, target_realm)
+        || crate::war::are_realms_at_war(world, vassal_title, target_realm)
+    {
+        return false;
+    }
+    // Voluntary fealty 5-year peace guarantee + TownLockLedger enforcement!
+    if t.fealty_sworn_year
+        .is_some_and(|fy| year < fy.saturating_add(5))
+    {
+        return false;
+    }
+    let sub_towns = crate::titles::subordinate_towns(world, vassal_title);
+    if sub_towns.is_empty() {
+        return false;
+    }
+    if kind == FactionKind::Independence {
+        for &tid in &sub_towns {
+            if world
+                .town_locks
+                .can_town_secede_or_rebel(tid, target_realm, year, false)
+                .is_err()
+            {
+                return false;
+            }
+        }
+    } else {
+        for &tid in &sub_towns {
+            if world.town_locks.is_rebellion_crushed(tid, year) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn find_valid_claimant(
+    world: &SimWorld,
+    realm_id: TitleId,
+    current_holder: PersonId,
+) -> Option<PersonId> {
+    world
+        .people
+        .iter()
+        .find(|p| {
+            p.alive
+                && p.age >= 16
+                && p.id != current_holder
+                && !p.traitor_revocation_cause
+                && !crate::people::is_imprisoned(world, p.id)
+                && p.claims.iter().any(|c| c.title_id == realm_id)
+        })
+        .map(|p| p.id)
+}
+
+/// Conducts real individual Senate / Parliament votes in Republics and Era V-VI
+/// `Parliamentarism` / `Constitutionalism` towns, recording concrete vote tallies on
+/// `Town::senate_last_vote` and in the Chronicle!
+fn step_senate_and_parliament_votes(world: &mut SimWorld) {
+    let town_ids: Vec<TownId> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive)
+        .map(|t| t.id)
+        .collect();
+
+    for tid in town_ids {
+        let Some(top_realm) = crate::titles::town_top_realm(world, tid) else {
+            continue;
+        };
+        if crate::titles::realm_capital_town(world, top_realm) != Some(tid) {
+            continue;
+        }
+        let (gov, tax_law, auth, ruler_opt) = match world.title(top_realm) {
+            Some(t) => (t.government, t.tax_law, t.crown_authority, t.holder),
+            None => continue,
+        };
+        let (tname, has_parl, has_const, tile, residents) = match world.town(tid) {
+            Some(tw) => (
+                tw.name.clone(),
+                tw.known_techs.contains(&TechId::Parliamentarism),
+                tw.known_techs.contains(&TechId::Constitutionalism),
+                tw.center,
+                tw.residents.clone(),
+            ),
+            None => continue,
+        };
+        let has_assembly = matches!(
+            gov,
+            GovernmentForm::MaritimeRepublic | GovernmentForm::FreeCharteredCity
+        ) || has_parl
+            || has_const;
+        if !has_assembly || !world.rng.chance_pct(24) {
+            continue;
+        }
+
+        // Gather 5..=9 voting senators/burgesses from the town
+        let voters: Vec<PersonId> = residents
+            .into_iter()
+            .filter(|&pid| {
+                world.person(pid).is_some_and(|p| {
+                    p.alive
+                        && p.age >= 18
+                        && !crate::people::is_imprisoned(world, pid)
+                        && Some(pid) != ruler_opt
+                        && matches!(
+                            p.role,
+                            SocialRole::Burgher { .. }
+                                | SocialRole::LandedNoble { .. }
+                                | SocialRole::Clergy { .. }
+                        )
+                })
+            })
+            .take(9)
+            .collect();
+        if voters.len() < 3 {
+            continue;
+        }
+
+        let chamber = if has_parl || has_const {
+            "Parliament"
+        } else {
+            "Senate"
+        };
+        let (bill, is_tax_bill, is_const_bill) = if tax_law == ObligationLevel::High {
+            ("higher taxes", true, false)
+        } else if has_const && auth == AuthorityLevel::High {
+            ("constitutional charter reform", false, true)
+        } else {
+            ("civic infrastructure levies", false, false)
+        };
+
+        let mut yea = 0usize;
+        let mut nay = 0usize;
+        for vid in &voters {
+            let Some(vp) = world.person(*vid) else {
+                continue;
+            };
+            let op = ruler_opt
+                .map(|r| crate::people::compute_opinion_breakdown(world, *vid, r).total)
+                .unwrap_or(0);
+            let support = if is_tax_bill {
+                op + (vp.mind.generous_vs_greedy as i16 / 2) - 25
+            } else if is_const_bill {
+                (vp.mind.just_vs_arbitrary as i16) + 15
+            } else {
+                op + (vp.mind.just_vs_arbitrary as i16 / 2) + 5
+            };
+            if support >= 10 {
+                yea += 1;
+            } else {
+                nay += 1;
+            }
+        }
+
+        let passed = yea > nay;
+        let verb = if passed { "passed" } else { "blocked" };
+        let summary = format!(
+            "The {} of {} {} {} ({} yea, {} nay)",
+            chamber, tname, verb, bill, yea, nay
+        );
+        if let Some(tw) = world.town_mut(tid) {
+            tw.senate_last_vote = Some(summary.clone());
+            if is_const_bill && passed {
+                tw.unrest = tw.unrest.saturating_sub(12);
+            }
+        }
+        if is_tax_bill && !passed {
+            if let Some(rt) = world.title_mut(top_realm) {
+                rt.tax_law = ObligationLevel::Normal;
+            }
+        } else if is_const_bill && passed {
+            if let Some(rt) = world.title_mut(top_realm) {
+                rt.crown_authority = AuthorityLevel::Medium;
+                rt.legitimacy = (rt.legitimacy + 8).min(100);
+            }
+        }
+
+        if world.rng.chance_pct(40) || is_const_bill || (is_tax_bill && !passed) {
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Politics,
+                is_const_bill && passed,
+                summary,
+                format!("Assembly debate shaped crown policy in {}.", tname),
+                Some(tid),
+                Some(tile),
+                ruler_opt.into_iter().collect(),
+                None,
+            );
+        }
+    }
+}
+
+/// Allows internal Vassal-on-Vassal Border Wars strictly under `Low` Crown Authority
+/// within the SAME top realm (NEVER against foreign realms -> `vassal_foreign_war_drift == 0`!).
+fn step_vassal_border_wars(world: &mut SimWorld) {
+    let low_auth_realms: Vec<TitleId> = world
+        .titles
+        .iter()
+        .filter(|t| {
+            t.dissolved_year.is_none()
+                && t.de_facto_liege.is_none()
+                && t.crown_authority == AuthorityLevel::Low
+        })
+        .map(|t| t.id)
+        .collect();
+
+    for realm_id in low_auth_realms {
+        let vassals = crate::titles::direct_vassal_titles(world, realm_id);
+        if vassals.len() < 2 {
+            continue;
+        }
+        if !world.rng.chance_pct(10) {
+            continue;
+        }
+        'outer: for &va in &vassals {
+            let Some(ha) = world.title(va).and_then(|t| t.holder) else {
+                continue;
+            };
+            if world.inhabited_person == Some(ha)
+                || !world.person(ha).is_some_and(|p| {
+                    p.alive
+                        && p.age >= 16
+                        && !crate::people::is_imprisoned(world, ha)
+                        && (p.mind.ambitious_vs_content > 20 || p.mind.brave_vs_cautious > 25)
+                })
+            {
+                continue;
+            }
+            let Some(ta) = crate::titles::realm_capital_town(world, va) else {
+                continue;
+            };
+            for &vb in &vassals {
+                if va == vb {
+                    continue;
+                }
+                let Some(hb) = world.title(vb).and_then(|t| t.holder) else {
+                    continue;
+                };
+                if ha == hb {
+                    continue;
+                }
+                let Some(tb) = crate::titles::realm_capital_town(world, vb) else {
+                    continue;
+                };
+                if !crate::diplomacy::can_towns_interact(world, ta, tb, false, true) {
+                    continue;
+                }
+                let op = crate::people::compute_opinion_breakdown(world, ha, hb).total;
+                if op <= -25
+                    && crate::war::can_start_or_join_war(world, va, vb, WarType::BorderRaid).is_ok()
+                {
+                    let _ = crate::war::declare_war(
+                        world,
+                        va,
+                        vb,
+                        WarType::BorderRaid,
+                        Some(tb),
+                        None,
+                    );
+                    break 'outer;
+                }
+            }
+        }
+    }
+}
+
+/// Seasonal feudal contract adjustments (hooks & up to 2 Special Rights).
+fn step_feudal_contracts(world: &mut SimWorld) {
+    let hook_pairs: Vec<(crate::id::HookId, PersonId, PersonId)> = world
+        .hooks
+        .iter()
+        .filter(|h| !h.spent && h.expires_year.is_none_or(|e| e > world.clock.year))
+        .map(|h| (h.id, h.holder_id, h.target_id))
+        .collect();
+
+    for (hid, holder, target) in hook_pairs {
+        if world.inhabited_person == Some(holder) {
+            continue;
+        }
+        let Some(vt) = crate::titles::primary_title(world, holder) else {
+            continue;
+        };
+        let top = crate::titles::top_liege(world, vt);
+        if vt == top || world.title(top).and_then(|t| t.holder) != Some(target) {
+            continue;
+        }
+        // Vassal spends Hook on liege to improve FeudalContract (lower tax or gain Special Right)
+        let mut improved = false;
+        if let Some(t) = world.title_mut(vt) {
+            if let Some(ref mut c) = t.vassal_contract {
+                if c.tax == ObligationLevel::High {
+                    c.tax = ObligationLevel::Normal;
+                    improved = true;
+                } else if c.rights.len() < 2 {
+                    if !c.rights.contains(&SpecialRight::TitleRevocationProtection) {
+                        c.rights.insert(SpecialRight::TitleRevocationProtection);
+                        improved = true;
+                    } else if !c.rights.contains(&SpecialRight::GuaranteedCouncilSeat) {
+                        c.rights.insert(SpecialRight::GuaranteedCouncilSeat);
+                        improved = true;
+                    }
+                }
+            }
+        }
+        if improved {
+            if let Some(h) = world.hooks.get_mut(hid.index()) {
+                h.spent = true;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Non-State Actors: Guilds (+ Strikes), Monastic/Holy Orders, Landless Camps
+// ============================================================================
+
+fn step_guilds(world: &mut SimWorld) {
+    // 1. Organically spawn Guilds in developed/chartered towns (capped at 8 world guilds)
+    if world.guilds.len() < 8 {
+        let candidate_town = world
+            .towns
+            .iter()
+            .find(|tw| {
+                tw.alive
+                    && (tw.known_techs.contains(&TechId::GuildCharters) || tw.development >= 28)
+                    && !world.guilds.iter().any(|g| g.chapters.contains(&tw.id))
+            })
+            .map(|tw| (tw.id, tw.name.clone(), tw.has_ocean_access));
+        if let Some((tid, tname, is_coastal)) = candidate_town {
+            let kind = if is_coastal && world.rng.chance_pct(40) {
+                GuildKind::Shipwrights
+            } else {
+                match world.guilds.len() % 3 {
+                    0 => GuildKind::Merchants,
+                    1 => GuildKind::SmithsAndMasons,
+                    _ => GuildKind::WeaversAndArtisans,
+                }
+            };
+            let gname = match kind {
+                GuildKind::Merchants => format!("{} Merchant Company", tname),
+                GuildKind::SmithsAndMasons => format!("{} Iron & Stone Guild", tname),
+                GuildKind::WeaversAndArtisans => format!("{} Artisans' Guild", tname),
+                GuildKind::Shipwrights => format!("{} Shipwrights' League", tname),
+            };
+            let master = world.town(tid).and_then(|tw| {
+                tw.residents
+                    .iter()
+                    .copied()
+                    .find(|&pid| {
+                        world
+                            .person(pid)
+                            .is_some_and(|p| p.alive && matches!(p.role, SocialRole::Burgher { .. }))
+                    })
+            });
+            let mut chapters = BTreeSet::new();
+            chapters.insert(tid);
+            let mut members = BTreeSet::new();
+            if let Some(m) = master {
+                members.insert(m);
+            }
+            let gid = GuildId(world.guilds.len() as u32);
+            world.guilds.push(Guild {
+                id: gid,
+                name: gname,
+                kind,
+                guildmaster: master,
+                chapters,
+                members,
+                treasury: 40,
+                power: 25,
+                striking_towns: BTreeSet::new(),
+            });
+        }
+    }
+
+    // 2. Guild chapter upkeep, recruitment & Guild Strikes against harsh taxation
+    let guild_count = world.guilds.len();
+    for g_idx in 0..guild_count {
+        let chapters: Vec<TownId> = world.guilds[g_idx].chapters.iter().copied().collect();
+        for tid in chapters {
+            let Some((tw_alive, barony_title, residents)) = world
+                .town(tid)
+                .map(|tw| (tw.alive, tw.barony_title, tw.residents.clone()))
+            else {
+                continue;
+            };
+            if !tw_alive {
+                world.guilds[g_idx].chapters.remove(&tid);
+                world.guilds[g_idx].striking_towns.remove(&tid);
+                continue;
+            }
+            // Recruit local burghers
+            let burghers: Vec<PersonId> = residents
+                .into_iter()
+                .filter(|&pid| {
+                    world
+                        .person(pid)
+                        .is_some_and(|p| p.alive && matches!(p.role, SocialRole::Burgher { .. }))
+                })
+                .take(8)
+                .collect();
+            for b in burghers {
+                world.guilds[g_idx].members.insert(b);
+            }
+            if world.guilds[g_idx].guildmaster.is_none() {
+                world.guilds[g_idx].guildmaster = world.guilds[g_idx].members.iter().next().copied();
+            }
+
+            // Guild Strike check when taxes are High without CoinageTradeRights
+            let top = crate::titles::top_liege(world, barony_title);
+            let high_tax = world
+                .title(top)
+                .is_some_and(|t| t.tax_law == ObligationLevel::High);
+            let chartered = world
+                .title(barony_title)
+                .and_then(|t| t.vassal_contract.as_ref())
+                .is_some_and(|c| c.rights.contains(&SpecialRight::CoinageTradeRights));
+            if high_tax && !chartered && world.guilds[g_idx].power >= 30 {
+                if world.guilds[g_idx].striking_towns.insert(tid) {
+                    if let Some(mt) = world.town_mut(tid) {
+                        mt.guild_strike_active = true;
+                        mt.unrest = mt.unrest.saturating_add(10).min(100);
+                    }
+                    let gname = world.guilds[g_idx].name.clone();
+                    let tname = world.town(tid).map(|t| t.name.clone()).unwrap_or_default();
+                    let tile = world.town(tid).map(|t| t.center);
+                    crate::chronicle::log_chronicle(
+                        world,
+                        ChronicleCategory::Economy,
+                        false,
+                        format!("{} declared a Guild Strike in {}", gname, tname),
+                        "Protested harsh crown taxation without chartered trade rights.".to_string(),
+                        Some(tid),
+                        tile,
+                        world.guilds[g_idx].guildmaster.into_iter().collect(),
+                        None,
+                    );
+                }
+            } else if world.guilds[g_idx].striking_towns.remove(&tid) {
+                if let Some(mt) = world.town_mut(tid) {
+                    mt.guild_strike_active = false;
+                }
+            }
+        }
+        let m_cnt = world.guilds[g_idx].members.len() as u8;
+        world.guilds[g_idx].power = (20 + m_cnt.saturating_mul(4)).min(95);
+    }
+}
+
+fn step_holy_orders(world: &mut SimWorld) {
+    // Organically found a Monastic or Holy Order for any living faith with >= 2 towns
+    let faith_ids: Vec<crate::id::FaithId> = world.faiths.iter().map(|f| f.id).collect();
+    for fid in faith_ids {
+        if world.orders.iter().any(|o| o.faith_id == fid) {
+            continue;
+        }
+        let faith_towns: Vec<TownId> = world
+            .towns
+            .iter()
+            .filter(|t| t.alive && t.faith_id == Some(fid))
+            .map(|t| t.id)
+            .collect();
+        if faith_towns.len() < 2 {
+            continue;
+        }
+        let Some(f) = world.faith(fid).cloned() else {
+            continue;
+        };
+        let cmd_town = f
+            .holy_site_town
+            .filter(|&tid| world.town(tid).is_some_and(|t| t.alive))
+            .unwrap_or(faith_towns[0]);
+        let kind = if f.doctrines.contains(&Doctrine::WarriorClergy) {
+            OrderKind::HolyKnights
+        } else {
+            OrderKind::MonasticScholars
+        };
+        let order_name = match kind {
+            OrderKind::HolyKnights => format!("Knights of {}", f.name),
+            OrderKind::MonasticScholars => format!("Abbey Order of {}", f.name),
+        };
+        let gm = world.town(cmd_town).and_then(|tw| {
+            tw.residents.iter().copied().find(|&pid| {
+                world.person(pid).is_some_and(|p| {
+                    p.alive && p.age >= 18 && p.faith_id == Some(fid) && !crate::titles::is_sitting_ruler(world, pid)
+                })
+            })
+        });
+        let mut members = BTreeSet::new();
+        if let Some(g) = gm {
+            members.insert(g);
+            crate::people::promote_to_ruler_or_noble(
+                world,
+                g,
+                SocialRole::Clergy {
+                    faith: fid,
+                    is_head: false,
+                },
+            );
+        }
+        let oid = OrderId(world.orders.len() as u32);
+        world.orders.push(HolyOrder {
+            id: oid,
+            name: order_name.clone(),
+            kind,
+            faith_id: fid,
+            grandmaster: gm,
+            commandery_town: cmd_town,
+            members,
+            troops: if kind == OrderKind::HolyKnights { 35 } else { 15 },
+            treasury: 60,
+        });
+        let tile = world.town(cmd_town).map(|t| t.center);
+        crate::chronicle::log_chronicle(
+            world,
+            ChronicleCategory::Faith,
+            false,
+            format!("{} was established", order_name),
+            format!("Founded to serve {} across {}.", f.name, text::plural(faith_towns.len(), "town", "towns")),
+            Some(cmd_town),
+            tile,
+            gm.into_iter().collect(),
+            None,
+        );
+    }
+
+    // Seasonal Holy Order troop/plague-relief upkeep
+    for o_idx in 0..world.orders.len() {
+        let cmd = world.orders[o_idx].commandery_town;
+        let kind = world.orders[o_idx].kind;
+        if let Some(tw) = world.town_mut(cmd) {
+            if tw.alive {
+                if kind == OrderKind::MonasticScholars && tw.plague_severity > 0 {
+                    tw.plague_severity = tw.plague_severity.saturating_sub(6);
+                }
+                world.orders[o_idx].troops = world.orders[o_idx].troops.saturating_add(3).min(120);
+            }
+        }
+    }
+}
+
+fn step_landless_camps(world: &mut SimWorld) {
+    // 1. Cap active LandlessCamps cleanly (<= 8 Grand / <= 6 Standard) and scan local town residents
+    //    instead of scanning O(all_ever_born_people) across 500 years!
+    let max_active = if world.rules.map_size == crate::types::WorldSize::Grand {
+        8
+    } else {
+        6
+    };
+    let active_camps = world.camps.iter().filter(|c| c.active).count();
+    if active_camps < max_active && world.camps.len() < 48 && world.clock.year >= 8 && world.rng.chance_pct(16) {
+        let living_towns: Vec<TownId> = world
+            .towns
+            .iter()
+            .filter(|t| t.alive && t.residents.len() >= 14)
+            .map(|t| t.id)
+            .collect();
+        let candidate = if let Some(&pick_town) = world.rng.choose(&living_towns) {
+            world.town(pick_town).and_then(|tw| {
+                tw.residents.iter().copied().find_map(|pid| {
+                    let p = world.person(pid)?;
+                    if p.alive
+                        && p.age >= 18
+                        && p.age <= 45
+                        && !p.occupation_locked
+                        && !crate::titles::is_sitting_ruler(world, pid)
+                        && !crate::people::is_imprisoned(world, pid)
+                        && matches!(
+                            p.role,
+                            SocialRole::ImpoverishedGentry { .. }
+                                | SocialRole::Outcast { .. }
+                                | SocialRole::Commoner { .. }
+                        )
+                        && p.skills.combat >= 32
+                        && !world.camps.iter().any(|c| c.active && c.members.contains(&pid))
+                    {
+                        Some((pid, p.home_town, p.tile))
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
+        };
+
+        if let Some((leader_id, home_town, mut tile)) = candidate {
+            if !crate::topology::is_passable_on_foot(world, tile.0, tile.1) {
+                tile = world.town(home_town).map(|t| t.center).unwrap_or((1, 1));
+            }
+            if crate::topology::is_passable_on_foot(world, tile.0, tile.1) {
+                let kind = match world.camps.len() % 3 {
+                    0 => CampKind::MercenaryCompany,
+                    1 => CampKind::AdventurerBand,
+                    _ => CampKind::OutlawBand,
+                };
+                let camp_names = [
+                    "Free Company of the Red Spear",
+                    "Ironbound Sellswords",
+                    "Wayfarer Band of the North",
+                    "Ashen Wolves",
+                    "Silver Lance Company",
+                    "Golden Banner Adventurers",
+                ];
+                let name = camp_names[world.camps.len() % camp_names.len()].to_string();
+                let cid = CampId(world.camps.len() as u32);
+                let outcast_kind = match kind {
+                    CampKind::MercenaryCompany => OutcastKind::Mercenary,
+                    CampKind::AdventurerBand => OutcastKind::Adventurer,
+                    CampKind::OutlawBand => OutcastKind::Outlaw,
+                };
+                if let Some(p) = world.person_mut(leader_id) {
+                    p.role = SocialRole::Outcast { kind: outcast_kind };
+                    p.tile = tile;
+                    p.activity = ActivityMode::InFieldMission {
+                        mission: crate::types::FieldMission {
+                            kind: crate::types::FieldMissionKind::CampMarch(cid),
+                            origin_town: home_town,
+                            target_tile: tile,
+                            rations_days: 20,
+                            camped_tonight: false,
+                            sponsor_id: None,
+                        },
+                    };
+                }
+                world.camps.push(LandlessCamp {
+                    id: cid,
+                    name,
+                    kind,
+                    leader_id,
+                    members: vec![leader_id],
+                    tile,
+                    target_tile: tile,
+                    treasury: 30,
+                    rations_days: 20,
+                    hired_by: None,
+                    unpaid_seasons: 0,
+                    active_contract: None,
+                    active: true,
+                });
+            }
+        }
+    }
+
+    // 2. Mercenary contract hire, upkeep payment & Mercenary Mutiny if unpaid!
+    let camp_count = world.camps.len();
+    for c_idx in 0..camp_count {
+        if !world.camps[c_idx].active {
+            continue;
+        }
+        // Keep camp tile strictly walkable
+        let c_tile = world.camps[c_idx].tile;
+        if !crate::topology::is_passable_on_foot(world, c_tile.0, c_tile.1) {
+            if let Some(tw) = world.towns.iter().find(|t| t.alive) {
+                world.camps[c_idx].tile = tw.center;
+            }
+        }
+        world.camps[c_idx].rations_days = world.camps[c_idx].rations_days.max(12);
+
+        if world.camps[c_idx].kind != CampKind::MercenaryCompany {
+            continue;
+        }
+        if let Some(employer) = world.camps[c_idx].hired_by {
+            let cap = crate::titles::realm_capital_town(world, employer);
+            let still_at_war = world.active_wars.iter().any(|w| w.involves(employer));
+            if !still_at_war {
+                world.camps[c_idx].hired_by = None;
+                world.camps[c_idx].active_contract = None;
+                world.camps[c_idx].unpaid_seasons = 0;
+                continue;
+            }
+            let wage = 18u32;
+            let paid = cap.is_some_and(|cid| {
+                if let Some(tw) = world.town_mut(cid) {
+                    if tw.treasury >= wage {
+                        tw.treasury -= wage;
+                        world.economy_ledger.total_wages_paid =
+                            world.economy_ledger.total_wages_paid.saturating_add(wage as u64);
+                        return true;
+                    }
+                }
+                false
+            });
+            if paid {
+                world.camps[c_idx].treasury = world.camps[c_idx].treasury.saturating_add(wage);
+                world.camps[c_idx].unpaid_seasons = 0;
+            } else {
+                world.camps[c_idx].unpaid_seasons =
+                    world.camps[c_idx].unpaid_seasons.saturating_add(1);
+                if world.camps[c_idx].unpaid_seasons >= 2 {
+                    // Mercenary Mutiny!
+                    let cname = world.camps[c_idx].name.clone();
+                    let leader = world.camps[c_idx].leader_id;
+                    world.camps[c_idx].hired_by = None;
+                    world.camps[c_idx].active_contract = None;
+                    world.camps[c_idx].unpaid_seasons = 0;
+                    if let Some(cid) = cap {
+                        if let Some(tw) = world.town_mut(cid) {
+                            tw.unrest = tw.unrest.saturating_add(18).min(100);
+                            tw.garrison_strength = tw.garrison_strength.saturating_sub(4);
+                        }
+                        let tname = world.town(cid).map(|t| t.name.clone()).unwrap_or_default();
+                        let tile = world.town(cid).map(|t| t.center);
+                        crate::chronicle::log_chronicle(
+                            world,
+                            ChronicleCategory::War,
+                            true,
+                            format!("{} mutinied over unpaid wages in {}!", cname, tname),
+                            "Crown treasury failed to pay mercenary upkeep for two seasons."
+                                .to_string(),
+                            Some(cid),
+                            tile,
+                            vec![leader],
+                            None,
+                        );
+                    }
+                }
+            }
+        } else if let Some(war) = world.active_wars.first() {
+            // Seek military hire from a solvent warring realm
+            let candidate_employer = war
+                .attackers
+                .first()
+                .copied()
+                .or_else(|| war.defenders.first().copied());
+            if let Some(emp) = candidate_employer {
+                let solvent = crate::titles::realm_capital_town(world, emp)
+                    .and_then(|cid| world.town(cid))
+                    .is_some_and(|tw| tw.treasury >= 60);
+                if solvent {
+                    let wid = war.id;
+                    world.camps[c_idx].hired_by = Some(emp);
+                    world.camps[c_idx].active_contract = Some(ContractKind::MilitaryHire(wid));
+                }
+            }
+        }
+    }
 }

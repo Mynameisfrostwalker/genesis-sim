@@ -7,18 +7,47 @@ use crate::id::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Deterministic JSON + bincode serializer for tuple-keyed `BTreeMap`s (JSON object keys
+/// must be strings, so tuple-keyed maps serialize as sorted `[(K, V), ...]` arrays).
+mod btree_as_vec {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<K, V, S>(map: &BTreeMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        K: Serialize,
+        V: Serialize,
+        S: Serializer,
+    {
+        let entries: Vec<(&K, &V)> = map.iter().collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, K, V, D>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        K: Ord + Deserialize<'de>,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<(K, V)>::deserialize(deserializer)?;
+        Ok(entries.into_iter().collect())
+    }
+}
+
 // ============================================================================
 // Constants & Formatting Helpers
 // ============================================================================
 
-pub const DEFAULT_MAP_WIDTH: u16 = 160;
-pub const DEFAULT_MAP_HEIGHT: u16 = 112;
+pub const DEFAULT_MAP_WIDTH: u16 = 224;
+pub const DEFAULT_MAP_HEIGHT: u16 = 160;
 pub const DAYS_PER_SEASON: u8 = 8;
 pub const SEASONS_PER_YEAR: u8 = 4;
 pub const DAYS_PER_YEAR: u32 = (DAYS_PER_SEASON as u32) * (SEASONS_PER_YEAR as u32); // 32 days/yr
 pub const PHASES_PER_DAY: u8 = 4;
 pub const MIN_TOWN_SPACING: u16 = 23;
 pub const TRUCE_DURATION_YEARS: u32 = 12;
+pub const TOWN_TRUCE_YEARS: u32 = 12;
+pub const TOWN_FEALTY_LOCK_YEARS: u32 = 10;
 pub const DE_JURE_DRIFT_YEARS: u16 = 35;
 pub const EMPIRE_CEMENT_YEARS: u16 = 20;
 pub const EMPIRE_CEMENT_MIN_TOWNS: usize = 5;
@@ -73,8 +102,256 @@ pub mod text {
 }
 
 // ============================================================================
-// 1. World Geography Presets, Terrain & Topology
+// 1. World Geography Presets, Size, Mysticism Rules, Town Locks & Topology
 // ============================================================================
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum WorldSize {
+    Small,
+    Standard,
+    Grand,
+}
+
+impl Default for WorldSize {
+    fn default() -> Self {
+        Self::Grand
+    }
+}
+
+impl WorldSize {
+    pub const ALL: [WorldSize; 3] = [Self::Small, Self::Standard, Self::Grand];
+
+    #[inline]
+    pub const fn dimensions(self) -> (u16, u16) {
+        match self {
+            Self::Small => (128, 96),
+            Self::Standard => (160, 112),
+            Self::Grand => (224, 160),
+        }
+    }
+
+    #[inline]
+    pub const fn width(self) -> u16 {
+        self.dimensions().0
+    }
+
+    #[inline]
+    pub const fn height(self) -> u16 {
+        self.dimensions().1
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small (128x96)",
+            Self::Standard => "Standard (160x112)",
+            Self::Grand => "Grand (224x160)",
+        }
+    }
+
+    pub const fn default_starting_camps(self) -> u8 {
+        match self {
+            Self::Small => 4,
+            Self::Standard => 5,
+            Self::Grand => 6,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum MysticismMode {
+    Historical,
+    Grounded,
+    HighMythic,
+}
+
+impl Default for MysticismMode {
+    fn default() -> Self {
+        Self::Grounded
+    }
+}
+
+impl MysticismMode {
+    pub const ALL: [MysticismMode; 3] = [Self::Historical, Self::Grounded, Self::HighMythic];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Historical => "Historical",
+            Self::Grounded => "Grounded",
+            Self::HighMythic => "High Mythic",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Historical => {
+                "Pure grounded medieval history with zero Mythic Sites, Mythic Artifacts, Omens, or Prophecies."
+            }
+            Self::Grounded => {
+                "Rare biome-matched Mythic Sites, consequential artifacts, and occasional world omens (default)."
+            }
+            Self::HighMythic => {
+                "Abundant Mythic Sites, frequent delving expeditions, and dramatic omens & bloodlines."
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn allows_mythic(self) -> bool {
+        !matches!(self, Self::Historical)
+    }
+
+    #[inline]
+    pub const fn target_site_count(self) -> (usize, usize) {
+        match self {
+            Self::Historical => (0, 0),
+            Self::Grounded => (6, 8),
+            Self::HighMythic => (9, 12),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+pub struct WorldRules {
+    pub map_size: WorldSize,
+    pub mysticism: MysticismMode,
+    pub starting_camps: Option<u8>,
+}
+
+impl Default for WorldRules {
+    fn default() -> Self {
+        Self {
+            map_size: WorldSize::Grand,
+            mysticism: MysticismMode::Grounded,
+            starting_camps: None,
+        }
+    }
+}
+
+impl WorldRules {
+    #[inline]
+    pub const fn resolved_starting_camps(self) -> u8 {
+        match self.starting_camps {
+            Some(c) if c < 1 => 1,
+            Some(c) if c > 12 => 12,
+            Some(c) => c,
+            None => self.map_size.default_starting_camps(),
+        }
+    }
+}
+
+/// Canonical Single-Source-of-Truth Town-Level Independence, Truce & Fealty Lock Ledger.
+/// Strictly deterministic (`BTreeMap` only) and lossless-serializable.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TownLockLedger {
+    /// `(town_id, liege_title_id) -> expires_year` (12-year truce, absolute).
+    #[serde(default, with = "btree_as_vec")]
+    pub town_truce_until: BTreeMap<(TownId, TitleId), u32>,
+    /// `(town_id, liege_title_id) -> expires_year` (10-year fealty lock, waived ONLY on explicit contract breach).
+    #[serde(default, with = "btree_as_vec")]
+    pub town_fealty_lock_until: BTreeMap<(TownId, TitleId), u32>,
+    /// `town_id -> expires_year` (12-year post-crushed-rebellion garrison lockdown).
+    #[serde(default)]
+    pub crushed_rebellion_until: BTreeMap<TownId, u32>,
+}
+
+impl TownLockLedger {
+    #[inline]
+    pub fn is_truce_active(&self, town: TownId, liege: TitleId, current_year: u32) -> bool {
+        self.town_truce_until
+            .get(&(town, liege))
+            .is_some_and(|&until| until > current_year)
+    }
+
+    #[inline]
+    pub fn is_fealty_locked(&self, town: TownId, liege: TitleId, current_year: u32) -> bool {
+        self.town_fealty_lock_until
+            .get(&(town, liege))
+            .is_some_and(|&until| until > current_year)
+    }
+
+    #[inline]
+    pub fn is_rebellion_crushed(&self, town: TownId, current_year: u32) -> bool {
+        self.crushed_rebellion_until
+            .get(&town)
+            .is_some_and(|&until| until > current_year)
+    }
+
+    pub fn stamp_truce(
+        &mut self,
+        town: TownId,
+        liege: TitleId,
+        current_year: u32,
+        duration_years: u32,
+    ) {
+        let expires = current_year.saturating_add(duration_years);
+        self.town_truce_until
+            .entry((town, liege))
+            .and_modify(|e| *e = (*e).max(expires))
+            .or_insert(expires);
+    }
+
+    pub fn stamp_fealty_lock(
+        &mut self,
+        town: TownId,
+        liege: TitleId,
+        current_year: u32,
+        duration_years: u32,
+    ) {
+        let expires = current_year.saturating_add(duration_years);
+        self.town_fealty_lock_until
+            .entry((town, liege))
+            .and_modify(|e| *e = (*e).max(expires))
+            .or_insert(expires);
+    }
+
+    pub fn stamp_crushed_rebellion(
+        &mut self,
+        town: TownId,
+        current_year: u32,
+        duration_years: u32,
+    ) {
+        let expires = current_year.saturating_add(duration_years);
+        self.crushed_rebellion_until
+            .entry(town)
+            .and_modify(|e| *e = (*e).max(expires))
+            .or_insert(expires);
+    }
+
+    /// Waives the 10-year voluntary fealty lock ONLY when the liege explicitly breaches
+    /// that town's feudal contract (does NOT waive active truces or crushed-rebellion lockdowns).
+    pub fn waive_fealty_lock(&mut self, town: TownId, liege: TitleId) {
+        self.town_fealty_lock_until.remove(&(town, liege));
+    }
+
+    /// Authoritative gate checked before ANY town may secede or join an Independence rebellion.
+    pub fn can_town_secede_or_rebel(
+        &self,
+        town: TownId,
+        liege: TitleId,
+        current_year: u32,
+        contract_breached: bool,
+    ) -> Result<(), &'static str> {
+        if self.is_truce_active(town, liege, current_year) {
+            return Err("Town is bound by an active 12-year truce with its liege.");
+        }
+        if self.is_rebellion_crushed(town, current_year) {
+            return Err("Town is under post-rebellion garrison lockdown.");
+        }
+        if !contract_breached && self.is_fealty_locked(town, liege, current_year) {
+            return Err("Town is bound by an active 10-year fealty lock.");
+        }
+        Ok(())
+    }
+
+    pub fn prune_expired(&mut self, current_year: u32) {
+        self.town_truce_until
+            .retain(|_, &mut until| until > current_year);
+        self.town_fealty_lock_until
+            .retain(|_, &mut until| until > current_year);
+        self.crushed_rebellion_until
+            .retain(|_, &mut until| until > current_year);
+    }
+}
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
 pub enum WorldPreset {
@@ -365,10 +642,13 @@ pub struct SeaGraph {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RouteCache {
     /// Cached sea waypoints between town pairs `(min(a,b), max(a,b))`.
+    #[serde(default, with = "btree_as_vec")]
     pub sea_routes: BTreeMap<(TownId, TownId), Vec<(u16, u16)>>,
     /// Cached land waypoints between town pairs `(min(a,b), max(a,b))`.
+    #[serde(default, with = "btree_as_vec")]
     pub land_routes: BTreeMap<(TownId, TownId), Vec<(u16, u16)>>,
     /// Precomputed outside-wall coastal landing beachheads per coastal town.
+    #[serde(default)]
     pub outer_beachheads: BTreeMap<TownId, Vec<(u16, u16)>>,
     pub total_searches: u64,
     pub failed_searches: u64,
@@ -812,6 +1092,14 @@ impl BuildingKind {
     }
 }
 
+fn default_soil_health() -> u8 {
+    100
+}
+
+fn default_food_price_bp() -> u16 {
+    100
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Building {
     pub id: BuildingId,
@@ -821,6 +1109,14 @@ pub struct Building {
     pub tile: (u16, u16),
     pub condition: u8, // 0..=100
     pub property_id: Option<PropertyId>,
+    #[serde(default)]
+    pub crop_growth: u8,
+    #[serde(default = "default_soil_health")]
+    pub soil_health: u8,
+    #[serde(default)]
+    pub abandoned_years: u8,
+    #[serde(default)]
+    pub great_work: Option<GreatWorkKind>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1087,6 +1383,8 @@ pub struct Town {
     pub stockpiles: [u32; GoodKind::COUNT],
     pub market_prices: [u32; GoodKind::COUNT],
     pub granary_food: u32,
+    #[serde(default = "default_food_price_bp")]
+    pub food_price_bp: u16, // 100..=500 (100 = 1.00x base food price)
     pub carrying_capacity: u16,
     pub development: u16, // 0..=100+
     pub unrest: u8,       // 0..=100
@@ -1096,6 +1394,8 @@ pub struct Town {
     pub estate_share_bp: u16, // 0..=10000 (% noble estates vs freehold)
     pub trade_trips_this_year: u16,
     pub economy: EconomyBreakdown,
+    #[serde(default)]
+    pub senate_last_vote: Option<String>,
     pub weather: WeatherKind,
     pub plague_id: Option<PlagueId>,
     pub plague_severity: u8, // 0..=100
@@ -1945,6 +2245,17 @@ pub struct CharacterAppearance {
     pub tunic_color_idx: u8,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum CarryKind {
+    #[default]
+    None,
+    Timber,
+    Stone,
+    Grain,
+    Scroll,
+    Torch,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Person {
     pub id: PersonId,
@@ -1958,6 +2269,14 @@ pub struct Person {
 
     pub home_town: TownId,
     pub tile: (u16, u16),
+    #[serde(default)]
+    pub prev_tile: (u16, u16),
+    #[serde(default)]
+    pub walk_target: Option<(u16, u16)>,
+    #[serde(default)]
+    pub walk_path: Vec<(u16, u16)>,
+    #[serde(default)]
+    pub carrying: CarryKind,
     pub culture_id: CultureId,
     pub faith_id: Option<FaithId>,
 
@@ -2292,7 +2611,7 @@ pub struct Relic {
 }
 
 // ============================================================================
-// 6. 27 Technologies & 4 Historical Eras
+// 6. 41 Technologies & 6 Historical Eras (Year 1 -> Year 1000+)
 // ============================================================================
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
@@ -2301,24 +2620,77 @@ pub enum Era {
     Era2 = 2,
     Era3 = 3,
     Era4 = 4,
+    Era5 = 5,
+    Era6 = 6,
 }
 
 impl Era {
-    pub fn roman(self) -> &'static str {
+    pub const ALL: [Era; 6] = [
+        Self::Era1,
+        Self::Era2,
+        Self::Era3,
+        Self::Era4,
+        Self::Era5,
+        Self::Era6,
+    ];
+
+    #[inline]
+    pub const fn era_number(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn roman(self) -> &'static str {
         match self {
             Self::Era1 => "Era I",
             Self::Era2 => "Era II",
             Self::Era3 => "Era III",
             Self::Era4 => "Era IV",
+            Self::Era5 => "Era V",
+            Self::Era6 => "Era VI",
         }
     }
 
-    pub fn title(self) -> &'static str {
+    pub const fn title(self) -> &'static str {
         match self {
             Self::Era1 => "Frontier and Timber",
             Self::Era2 => "Feudal Consolidation",
             Self::Era3 => "High Medieval and Guilds",
-            Self::Era4 => "Late Imperial and Upheaval",
+            Self::Era4 => "Renaissance and Exploration",
+            Self::Era5 => "Gunpowder and Absolutism",
+            Self::Era6 => "Enlightenment and Grand Empires",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Era1 => "Era I — Frontier & Timber",
+            Self::Era2 => "Era II — Feudal Consolidation",
+            Self::Era3 => "Era III — High Medieval & Guilds",
+            Self::Era4 => "Era IV — Renaissance & Exploration",
+            Self::Era5 => "Era V — Gunpowder & Absolutism",
+            Self::Era6 => "Era VI — Enlightenment & Grand Empires",
+        }
+    }
+
+    pub const fn target_year_hint(self) -> &'static str {
+        match self {
+            Self::Era1 => "~Y1–50",
+            Self::Era2 => "~Y50–130",
+            Self::Era3 => "~Y130–230",
+            Self::Era4 => "~Y230–360",
+            Self::Era5 => "~Y360–520",
+            Self::Era6 => "~Y520–1000+",
+        }
+    }
+
+    pub const fn next(self) -> Option<Self> {
+        match self {
+            Self::Era1 => Some(Self::Era2),
+            Self::Era2 => Some(Self::Era3),
+            Self::Era3 => Some(Self::Era4),
+            Self::Era4 => Some(Self::Era5),
+            Self::Era5 => Some(Self::Era6),
+            Self::Era6 => None,
         }
     }
 }
@@ -2356,10 +2728,26 @@ pub enum TechId {
     GrandArchitecture,
     BankingCredit,
     PrintingLore,
+    // Era V (7) — Gunpowder & Absolutism
+    Blackpowder,
+    PikeAndShot,
+    StarFortifications,
+    Galleons,
+    CharteredCompanies,
+    Universities,
+    Parliamentarism,
+    // Era VI (7) — Enlightenment & Grand Empires
+    FieldArtillery,
+    StandingRegiments,
+    Broadsheets,
+    PublicHospitals,
+    GrandCanals,
+    Constitutionalism,
+    EnlightenmentThought,
 }
 
 impl TechId {
-    pub const ALL: [TechId; 27] = [
+    pub const ALL: [TechId; 41] = [
         Self::Agriculture,
         Self::AnimalHusbandry,
         Self::Pottery,
@@ -2387,9 +2775,23 @@ impl TechId {
         Self::GrandArchitecture,
         Self::BankingCredit,
         Self::PrintingLore,
+        Self::Blackpowder,
+        Self::PikeAndShot,
+        Self::StarFortifications,
+        Self::Galleons,
+        Self::CharteredCompanies,
+        Self::Universities,
+        Self::Parliamentarism,
+        Self::FieldArtillery,
+        Self::StandingRegiments,
+        Self::Broadsheets,
+        Self::PublicHospitals,
+        Self::GrandCanals,
+        Self::Constitutionalism,
+        Self::EnlightenmentThought,
     ];
 
-    pub fn era(self) -> Era {
+    pub const fn era(self) -> Era {
         match self {
             Self::Agriculture
             | Self::AnimalHusbandry
@@ -2418,10 +2820,35 @@ impl TechId {
             | Self::GrandArchitecture
             | Self::BankingCredit
             | Self::PrintingLore => Era::Era4,
+            Self::Blackpowder
+            | Self::PikeAndShot
+            | Self::StarFortifications
+            | Self::Galleons
+            | Self::CharteredCompanies
+            | Self::Universities
+            | Self::Parliamentarism => Era::Era5,
+            Self::FieldArtillery
+            | Self::StandingRegiments
+            | Self::Broadsheets
+            | Self::PublicHospitals
+            | Self::GrandCanals
+            | Self::Constitutionalism
+            | Self::EnlightenmentThought => Era::Era6,
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub const fn cost(self) -> u16 {
+        match self.era() {
+            Era::Era1 => 1000,
+            Era::Era2 => 1400,
+            Era::Era3 => 1900,
+            Era::Era4 => 2500,
+            Era::Era5 => 3200,
+            Era::Era6 => 4000,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Agriculture => "Agriculture",
             Self::AnimalHusbandry => "Animal Husbandry",
@@ -2450,10 +2877,24 @@ impl TechId {
             Self::GrandArchitecture => "Grand Architecture",
             Self::BankingCredit => "Banking & Credit",
             Self::PrintingLore => "Printing & Lore",
+            Self::Blackpowder => "Blackpowder",
+            Self::PikeAndShot => "Pike & Shot",
+            Self::StarFortifications => "Star Fortifications",
+            Self::Galleons => "Galleons",
+            Self::CharteredCompanies => "Chartered Companies",
+            Self::Universities => "Universities",
+            Self::Parliamentarism => "Parliamentarism",
+            Self::FieldArtillery => "Field Artillery",
+            Self::StandingRegiments => "Standing Regiments",
+            Self::Broadsheets => "Broadsheets",
+            Self::PublicHospitals => "Public Hospitals",
+            Self::GrandCanals => "Grand Canals",
+            Self::Constitutionalism => "Constitutionalism",
+            Self::EnlightenmentThought => "Enlightenment Thought",
         }
     }
 
-    pub fn effect_summary(self) -> &'static str {
+    pub const fn effect_summary(self) -> &'static str {
         match self {
             Self::Agriculture => "Unlocks Farm Plots (+25% grain yield)",
             Self::AnimalHusbandry => "Unlocks Pastures (wool, livestock & horses)",
@@ -2482,6 +2923,20 @@ impl TechId {
             Self::GrandArchitecture => "Unlocks Grand Cathedrals & Imperial Citadels",
             Self::BankingCredit => "Expands Sovereign Debt markets & Maritime Republic loans",
             Self::PrintingLore => "Doubles tech diffusion & spreads rumors/reformations rapidly",
+            Self::Blackpowder => "Unlocks early bombards, mines & +25% siege breach speed",
+            Self::PikeAndShot => "Unlocks Tier 4 Pike & Shot formations (2.25x army gear)",
+            Self::StarFortifications => "Trace italienne bastions resisting gunpowder sieges (+35% wall defense)",
+            Self::Galleons => "Ocean-going armed galleons (+30% naval combat & colonial trade capacity)",
+            Self::CharteredCompanies => "Overseas trading monopolies boosting colonial gold & ship traffic",
+            Self::Universities => "+35% scholarly research speed & cross-realm academic diffusion",
+            Self::Parliamentarism => "Establishes Estates/Senate assemblies stabilizing large multi-town realms",
+            Self::FieldArtillery => "Unlocks Tier 5 Royal Artillery batteries (2.60x army gear & breach shock)",
+            Self::StandingRegiments => "Professional drilled regiments with rapid rally & high morale",
+            Self::Broadsheets => "Realm-wide civic press accelerating culture, reforms & intel",
+            Self::PublicHospitals => "Civic infirmaries cutting urban plague mortality by 50%",
+            Self::GrandCanals => "Great inland waterways boosting carrying capacity & regional trade",
+            Self::Constitutionalism => "Codified charters slashing separatist unrest & decadence in empires",
+            Self::EnlightenmentThought => "Peak civic scholarship, religious toleration & administrative mastery",
         }
     }
 }
@@ -2534,36 +2989,84 @@ pub enum GearTier {
     Tier1 = 1,
     Tier2 = 2,
     Tier3 = 3,
+    T4PikeAndShot = 4,
+    T5RoyalArtillery = 5,
 }
 
 impl GearTier {
+    pub const ALL: [GearTier; 6] = [
+        Self::Tier0,
+        Self::Tier1,
+        Self::Tier2,
+        Self::Tier3,
+        Self::T4PikeAndShot,
+        Self::T5RoyalArtillery,
+    ];
+
+    #[inline]
+    pub const fn tier_index(self) -> u8 {
+        self as u8
+    }
+
     /// Unified display label across Town Overview, Politics, and Last Battle (fixes QA Bug 2.10!).
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Tier0 => "Tier 0 - Levy Rabble (1.00x)",
             Self::Tier1 => "Tier 1 - Spears & Leather (1.25x)",
             Self::Tier2 => "Tier 2 - Iron Mail & Blades (1.55x)",
             Self::Tier3 => "Tier 3 - Steel Plate & Masterwork Arms (1.95x)",
+            Self::T4PikeAndShot => "Tier 4 - Pike & Shot Formations (2.25x)",
+            Self::T5RoyalArtillery => "Tier 5 - Royal Artillery & Regiments (2.60x)",
         }
     }
 
-    pub fn short_label(self) -> &'static str {
+    pub const fn short_label(self) -> &'static str {
         match self {
             Self::Tier0 => "T0 Levy Rabble 1.00x",
             Self::Tier1 => "T1 Spears & Leather 1.25x",
             Self::Tier2 => "T2 Iron Mail 1.55x",
             Self::Tier3 => "T3 Steel Plate 1.95x",
+            Self::T4PikeAndShot => "T4 Pike & Shot 2.25x",
+            Self::T5RoyalArtillery => "T5 Royal Artillery 2.60x",
         }
     }
 
-    pub fn multiplier(self) -> f32 {
+    pub const fn multiplier(self) -> f32 {
         match self {
             Self::Tier0 => 1.00,
             Self::Tier1 => 1.25,
             Self::Tier2 => 1.55,
             Self::Tier3 => 1.95,
+            Self::T4PikeAndShot => 2.25,
+            Self::T5RoyalArtillery => 2.60,
         }
     }
+}
+
+/// Ephemeral visual-only battle/civic/ceremony scene rendered at 1x–5x (excluded from `state_hash()`).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum VisualSceneKind {
+    FieldClash,
+    RiotMob,
+    RiotCrackdown,
+    SiegeAssault,
+    HonorDuel,
+    TavernFaction,
+    PublicExile,
+    Coronation,
+    StateFuneral,
+    MiracleRing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualScene {
+    pub kind: VisualSceneKind,
+    pub tile: (u16, u16),
+    pub secondary_tile: Option<(u16, u16)>,
+    pub realm_color: u8,
+    pub participants: Vec<PersonId>,
+    pub ttl_subticks: u8,
+    pub label: String,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -2645,6 +3148,10 @@ pub struct War {
     pub war_type: WarType,
     pub attackers: Vec<TitleId>,
     pub defenders: Vec<TitleId>,
+    #[serde(default)]
+    pub allies_atk: Vec<TitleId>,
+    #[serde(default)]
+    pub allies_def: Vec<TitleId>,
     pub attacker_names_snapshot: Vec<String>,
     pub defender_names_snapshot: Vec<String>,
     pub target_town: Option<TownId>,
@@ -2657,6 +3164,8 @@ pub struct War {
     pub blockade_score: i16,
     pub prisoner_score: i16,
     pub occupied_towns: BTreeSet<TownId>,
+    #[serde(default)]
+    pub occupied_by: BTreeMap<TownId, TitleId>,
     pub battles: Vec<BattleRecord>,
     pub war_exhaustion_atk: u8,
     pub war_exhaustion_def: u8,
@@ -2665,6 +3174,16 @@ pub struct War {
 }
 
 impl War {
+    #[inline]
+    pub fn is_attacker_side(&self, realm: TitleId) -> bool {
+        self.attackers.contains(&realm) || self.allies_atk.contains(&realm)
+    }
+
+    #[inline]
+    pub fn is_defender_side(&self, realm: TitleId) -> bool {
+        self.defenders.contains(&realm) || self.allies_def.contains(&realm)
+    }
+
     /// Single pure integer war score function (`-100..=100`, zero float `-0`, zero desync!).
     pub fn score_for(&self, realm: TitleId) -> i32 {
         let raw = (self.war_goal_score as i32
@@ -2673,9 +3192,9 @@ impl War {
             + self.blockade_score as i32
             + self.prisoner_score as i32)
             .clamp(-100, 100);
-        if self.attackers.contains(&realm) {
+        if self.is_attacker_side(realm) {
             raw
-        } else if self.defenders.contains(&realm) {
+        } else if self.is_defender_side(realm) {
             -raw
         } else {
             0
@@ -2683,12 +3202,12 @@ impl War {
     }
 
     pub fn involves(&self, realm: TitleId) -> bool {
-        self.attackers.contains(&realm) || self.defenders.contains(&realm)
+        self.is_attacker_side(realm) || self.is_defender_side(realm)
     }
 
     pub fn is_opposing(&self, a: TitleId, b: TitleId) -> bool {
-        (self.attackers.contains(&a) && self.defenders.contains(&b))
-            || (self.defenders.contains(&a) && self.attackers.contains(&b))
+        (self.is_attacker_side(a) && self.is_defender_side(b))
+            || (self.is_defender_side(a) && self.is_attacker_side(b))
     }
 }
 
@@ -3321,6 +3840,15 @@ pub enum PlayerCommand {
         preset: WorldPreset,
         starting_camps: u8,
     },
+    NewWorldWithRules {
+        seed: u64,
+        preset: WorldPreset,
+        rules: WorldRules,
+    },
+    WalkToTile {
+        x: u16,
+        y: u16,
+    },
     SetAutoSlow {
         enabled: bool,
         filter: AutoSlowFilter,
@@ -3516,6 +4044,15 @@ pub struct SimDiagnostics {
     pub zero_convert_chronicle_spam: u32,
     pub uninitialized_year1_zero_pop_towns: u32,
 
+    // --- 7 Critical pp. 43-80 Forbidden Counters (ALL MUST == 0!) ---
+    pub illegal_town_independence: u32,
+    pub war_score_100_snapback: u32,
+    pub siege_without_active_war: u32,
+    pub adult_under_child_regent: u32,
+    pub traitor_remains_heir: u32,
+    pub peace_driver_while_at_war: u32,
+    pub vassal_foreign_war_drift: u32,
+
     // --- Organic Liveness & Richness Metrics ---
     pub living_population: u32,
     pub living_towns: u32,
@@ -3552,6 +4089,17 @@ pub struct SimDiagnostics {
     pub higher_gear_battles: u32,
     pub higher_gear_wins: u32,
     pub route_failure_rate_pct: u8,
+    // Wave A Grand-Empire & Alliance Liveness Metrics
+    pub alliance_calls_honoured: u32,
+    pub allied_armies_fought: u32,
+    pub allied_siege_reliefs: u32,
+    pub intra_realm_relief_shipments: u32,
+    pub crown_infra_grants: u32,
+    pub new_world_intra_colony_trades: u32,
+    pub archipelago_colonies_by_y100: u32,
+    pub higher_power_battles: u32,
+    pub higher_power_wins: u32,
+    pub higher_power_win_rate: f32,
 }
 
 impl SimDiagnostics {
@@ -3598,5 +4146,12 @@ impl SimDiagnostics {
             + self.bloodless_battle_logs
             + self.zero_convert_chronicle_spam
             + self.uninitialized_year1_zero_pop_towns
+            + self.illegal_town_independence
+            + self.war_score_100_snapback
+            + self.siege_without_active_war
+            + self.adult_under_child_regent
+            + self.traitor_remains_heir
+            + self.peace_driver_while_at_war
+            + self.vassal_foreign_war_drift
     }
 }

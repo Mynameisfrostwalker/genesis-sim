@@ -1,0 +1,1408 @@
+//! Authoritative Headless Integration, Invariant, Determinism, Save/Load, Inhabit Mode,
+//! and Performance Benchmark Test Suite for `genesis-sim`.
+//! Owned in Wave A / 2B by `sim-integrator` (`@architect`).
+
+use genesis_sim::diagnostics::format_diagnostics_report;
+use genesis_sim::save::{
+    from_binary_save, from_json_save, from_portable_code, state_hash, to_binary_save,
+    to_json_save, to_portable_code, verify_roundtrip_parity,
+};
+use genesis_sim::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+
+// ============================================================================
+// 1. Pure Schema, Rules, TownLockLedger, Formatting, Save/Load & Diagnostics Unit Tests
+// ============================================================================
+
+#[test]
+fn unit_text_plural_and_signed_pct_and_romans() {
+    assert_eq!(text::plural(0, "town", "towns"), "0 towns");
+    assert_eq!(text::plural(1, "town", "towns"), "1 town");
+    assert_eq!(text::plural(2, "town", "towns"), "2 towns");
+    assert_eq!(text::plural(1, "raider", "raiders"), "1 raider");
+    assert_eq!(text::format_signed_pct(0), "0%");
+    assert_eq!(text::format_signed_pct(-0), "0%");
+    assert_eq!(text::format_signed_pct(42), "+42%");
+    assert_eq!(text::format_signed_pct(-125), "-100%");
+    assert_eq!(text::roman_numeral(2), "II");
+    assert_eq!(text::roman_numeral(4), "IV");
+}
+
+#[test]
+fn unit_world_rules_sizes_mysticism_and_town_lock_ledger() {
+    assert_eq!(DEFAULT_MAP_WIDTH, 224);
+    assert_eq!(DEFAULT_MAP_HEIGHT, 160);
+    assert_eq!(WorldSize::Small.dimensions(), (128, 96));
+    assert_eq!(WorldSize::Standard.dimensions(), (160, 112));
+    assert_eq!(WorldSize::Grand.dimensions(), (224, 160));
+    assert_eq!(WorldSize::default(), WorldSize::Grand);
+    assert_eq!(MysticismMode::default(), MysticismMode::Grounded);
+    assert!(!MysticismMode::Historical.allows_mythic());
+    assert!(MysticismMode::Grounded.allows_mythic());
+    assert!(MysticismMode::HighMythic.allows_mythic());
+
+    let rules = WorldRules::default();
+    assert_eq!(rules.map_size, WorldSize::Grand);
+    assert_eq!(rules.mysticism, MysticismMode::Grounded);
+    assert_eq!(rules.starting_camps, None);
+    assert_eq!(rules.resolved_starting_camps(), 6);
+
+    let mut locks = TownLockLedger::default();
+    let town = TownId(3);
+    let liege = TitleId(1);
+    assert!(locks.can_town_secede_or_rebel(town, liege, 10, false).is_ok());
+
+    // 10-year fealty lock: blocks secession unless contract explicitly breached
+    locks.stamp_fealty_lock(town, liege, 10, TOWN_FEALTY_LOCK_YEARS);
+    assert!(locks.is_fealty_locked(town, liege, 15));
+    assert!(locks.can_town_secede_or_rebel(town, liege, 15, false).is_err());
+    assert!(locks.can_town_secede_or_rebel(town, liege, 15, true).is_ok());
+
+    // 12-year truce: absolute even on contract breach!
+    locks.stamp_truce(town, liege, 12, TOWN_TRUCE_YEARS);
+    assert!(locks.is_truce_active(town, liege, 20));
+    assert!(locks.can_town_secede_or_rebel(town, liege, 20, true).is_err());
+
+    // 12-year crushed rebellion lockdown: absolute
+    locks.stamp_crushed_rebellion(town, 14, TRUCE_DURATION_YEARS);
+    assert!(locks.is_rebellion_crushed(town, 25));
+    assert!(locks.can_town_secede_or_rebel(town, liege, 25, true).is_err());
+
+    // Pruning at Year 26 clears all expired locks
+    locks.prune_expired(26);
+    assert!(!locks.is_fealty_locked(town, liege, 26));
+    assert!(!locks.is_truce_active(town, liege, 26));
+    assert!(!locks.is_rebellion_crushed(town, 26));
+    assert!(locks.can_town_secede_or_rebel(town, liege, 26, false).is_ok());
+}
+
+#[test]
+fn unit_weather_season_lock_and_gear_and_war_score() {
+    assert!(WeatherKind::SpringRain.is_valid_for_season(Season::Spring));
+    assert!(!WeatherKind::SpringRain.is_valid_for_season(Season::Summer));
+    assert!(!WeatherKind::SpringRain.is_valid_for_season(Season::Autumn));
+    assert!(!WeatherKind::SpringRain.is_valid_for_season(Season::Winter));
+    assert!(WeatherKind::WinterSnow.is_valid_for_season(Season::Winter));
+    assert!(!WeatherKind::WinterSnow.is_valid_for_season(Season::Spring));
+
+    assert!(GearTier::T5RoyalArtillery.multiplier() > GearTier::T4PikeAndShot.multiplier());
+    assert!(GearTier::T4PikeAndShot.multiplier() > GearTier::Tier3.multiplier());
+    assert!(GearTier::Tier3.multiplier() > GearTier::Tier2.multiplier());
+    assert!(GearTier::Tier2.multiplier() > GearTier::Tier1.multiplier());
+    assert!(GearTier::Tier1.multiplier() > GearTier::Tier0.multiplier());
+
+    let war = War {
+        id: WarId(0),
+        name: "War of the Iron Strait".to_string(),
+        war_type: WarType::Conquest,
+        attackers: vec![TitleId(1)],
+        defenders: vec![TitleId(2)],
+        allies_atk: vec![TitleId(3)],
+        allies_def: vec![TitleId(4)],
+        attacker_names_snapshot: vec!["Kingdom of Valen".to_string()],
+        defender_names_snapshot: vec!["Republic of Solis".to_string()],
+        target_town: Some(TownId(1)),
+        claimant_id: None,
+        start_year: 12,
+        start_season: Season::Spring,
+        war_goal_score: 25,
+        occupation_score: 30,
+        battle_score: -10,
+        blockade_score: 5,
+        prisoner_score: 0,
+        occupied_towns: BTreeSet::new(),
+        occupied_by: BTreeMap::new(),
+        battles: Vec::new(),
+        war_exhaustion_atk: 10,
+        war_exhaustion_def: 20,
+        end_year: None,
+        outcome: None,
+    };
+    assert_eq!(war.score_for(TitleId(1)), 50);
+    assert_eq!(war.score_for(TitleId(3)), 50);
+    assert_eq!(war.score_for(TitleId(2)), -50);
+    assert_eq!(war.score_for(TitleId(4)), -50);
+    assert_eq!(war.score_for(TitleId(99)), 0);
+    assert!(war.is_opposing(TitleId(3), TitleId(4)));
+}
+
+#[test]
+fn unit_v2_six_eras_41_techs_gear_scenes_and_archive() {
+    // 1. 6 Eras
+    assert_eq!(Era::ALL.len(), 6);
+    for (idx, &era) in Era::ALL.iter().enumerate() {
+        assert_eq!(era.era_number(), (idx + 1) as u8);
+        assert!(!era.label().is_empty());
+        assert!(!era.target_year_hint().is_empty());
+    }
+    assert_eq!(Era::Era4.next(), Some(Era::Era5));
+    assert_eq!(Era::Era5.next(), Some(Era::Era6));
+    assert_eq!(Era::Era6.next(), None);
+
+    // 2. 41 Techs across Eras I..=VI
+    assert_eq!(TechId::ALL.len(), 41);
+    let mut per_era = [0usize; 6];
+    for &t in &TechId::ALL {
+        per_era[(t.era().era_number() - 1) as usize] += 1;
+        assert!(t.cost() >= 1000);
+        assert!(!t.label().is_empty());
+        assert!(!t.effect_summary().is_empty());
+    }
+    assert_eq!(per_era, [7, 7, 7, 6, 7, 7]);
+
+    // 3. 6 GearTiers
+    assert_eq!(GearTier::ALL.len(), 6);
+    assert_eq!(GearTier::T4PikeAndShot.multiplier(), 2.25);
+    assert_eq!(GearTier::T5RoyalArtillery.multiplier(), 2.60);
+
+    // 4. Ephemeral VisualScene excluded from state_hash() & cleared on load;
+    //    discovered_terrains & food_price_bp preserved across Save -> Reload.
+    let mut world = make_minimal_valid_world();
+    world.discovered_terrains.insert(TerrainKind::Plains);
+    world.discovered_terrains.insert(TerrainKind::Forest);
+    world.towns[0].food_price_bp = 165;
+    world.towns[0].senate_last_vote = Some("Charter ratified 5-2".to_string());
+    world.sync_derived_state();
+
+    let h_before_scene = state_hash(&world);
+    world.push_visual_scene(VisualScene {
+        kind: VisualSceneKind::Coronation,
+        tile: (5, 5),
+        secondary_tile: None,
+        realm_color: 2,
+        participants: vec![PersonId(0)],
+        ttl_subticks: 12,
+        label: "Coronation of Aldric".to_string(),
+    });
+    assert_eq!(world.active_scenes.len(), 1);
+    assert_eq!(
+        state_hash(&world),
+        h_before_scene,
+        "Ephemeral active_scenes MUST NOT alter deterministic state_hash()"
+    );
+
+    let json = to_json_save(&world).expect("json save");
+    let loaded = from_json_save(&json).expect("json load");
+    assert!(
+        loaded.active_scenes.is_empty(),
+        "Ephemeral active_scenes must default-initialize empty on load"
+    );
+    assert!(
+        verify_roundtrip_parity(&world, &loaded).is_empty(),
+        "v2.0 round-trip diffs: {:?}",
+        verify_roundtrip_parity(&world, &loaded)
+    );
+
+    // 5. archive_old_history() compacts ancient dead non-notable commoners while
+    //    preserving Dynasty parent/child links and notable rulers/epitaphs.
+    let mut commoner = world.people[0].clone();
+    commoner.id = PersonId(1);
+    commoner.first_name = "Bram".to_string();
+    commoner.alive = false;
+    commoner.role = SocialRole::Commoner {
+        work: CommonerWork::Laborer,
+    };
+    commoner.prestige = 0;
+    commoner.epitaph = None;
+    commoner.father = Some(PersonId(0));
+    commoner.activity = ActivityMode::Dead {
+        year: 5,
+        season: Season::Winter,
+        cause: DeathCause::OldAge,
+    };
+    commoner.memories.push(Memory {
+        year: 3,
+        season: Season::Spring,
+        key: "harvest".to_string(),
+        text: "Worked a quiet harvest.".to_string(),
+        other_person: None,
+    });
+    commoner.walk_path.push((6, 6));
+    world.people.push(commoner);
+    world.clock.year = 100;
+    world.archive_old_history();
+    assert!(world.people[1].memories.is_empty());
+    assert!(world.people[1].walk_path.is_empty());
+    assert_eq!(
+        world.people[1].father,
+        Some(PersonId(0)),
+        "Dynasty Tree parent links must survive archival"
+    );
+}
+
+#[test]
+fn unit_diagnostics_catches_injected_violations_honestly() {
+    let mut world = make_minimal_valid_world();
+    assert_eq!(
+        world.run_diagnostics().total_forbidden_violations(),
+        0,
+        "Baseline minimal world must have 0 violations:\n{}",
+        format_diagnostics_report(&world.run_diagnostics())
+    );
+
+    // 1. Inject water-walking person
+    world.people[0].tile = (0, 0); // DeepOcean
+    assert_eq!(world.run_diagnostics().water_walking_entities, 1);
+    world.people[0].tile = (5, 5);
+
+    // 2. Inject puddle fishing camp on dry land
+    world.towns[0].camp_label = "Fishing camp".to_string();
+    assert_eq!(world.run_diagnostics().puddle_fishing_camps, 1);
+    world.towns[0].camp_label = "Woodland camp".to_string();
+
+    // 3. Inject unresearched Market without Mathematics
+    world.buildings.push(Building {
+        id: BuildingId(0),
+        town_id: TownId(0),
+        kind: BuildingKind::Market,
+        tier: 1,
+        tile: (5, 5),
+        condition: 100,
+        property_id: None,
+        crop_growth: 0,
+        soil_health: 100,
+        abandoned_years: 0,
+        great_work: None,
+    });
+    assert_eq!(world.run_diagnostics().unresearched_market_buildings, 1);
+    world.buildings.clear();
+
+    // 4. Inject Stone Wall without Masonry
+    world.towns[0].wall_tier = 2;
+    assert_eq!(world.run_diagnostics().stone_walls_without_masonry, 1);
+    world.towns[0].wall_tier = 0;
+
+    // 5. Inject BOOM economy during Siege crisis + orphan siege_without_active_war
+    world.towns[0].under_siege = Some(WarId(0));
+    world.towns[0].economy.score = 90;
+    world.towns[0].economy.tier = EconomyTier::Booming;
+    let d_siege = world.run_diagnostics();
+    assert!(d_siege.boom_during_crisis_or_wrong_econ_cause >= 1);
+    assert_eq!(d_siege.siege_without_active_war, 1);
+    // Inject peace driver while under siege/war
+    world.towns[0].economy.drivers.push(EconomyDriver {
+        label: "Long peace".to_string(),
+        delta: 12,
+    });
+    assert_eq!(world.run_diagnostics().peace_driver_while_at_war, 1);
+    world.towns[0].economy.drivers.clear();
+    world.towns[0].under_siege = None;
+    world.towns[0].economy.score = 55;
+    world.towns[0].economy.tier = EconomyTier::Steady;
+
+    // 6. Inject living person "Ashes" relic
+    world.relics.push(Relic {
+        id: RelicId(0),
+        name: "Ashes of Aldric".to_string(),
+        faith_id: FaithId(0),
+        subject_person: Some(PersonId(0)),
+        is_remains: true,
+        housed_in_town: TownId(0),
+        created_year: 1,
+    });
+    assert_eq!(world.run_diagnostics().living_ashes_relics, 1);
+    world.relics.clear();
+
+    // 7. Inject Archon (MaritimeRepublic ruler) check -> must get Ruler RoleBar!
+    world.titles[0].government = GovernmentForm::MaritimeRepublic;
+    assert_eq!(
+        world.inhabit_role_bar_kind(PersonId(0)),
+        RoleBarKind::Ruler,
+        "Sitting Republic Archon MUST receive Ruler Role Bar!"
+    );
+    assert_eq!(world.run_diagnostics().archon_or_ruler_misclassified_bar, 0);
+
+    // 8. Inject Ruler doing tenant labor
+    world.properties.push(Property {
+        id: PropertyId(0),
+        town_id: TownId(0),
+        building_id: BuildingId(0),
+        kind: BuildingKind::FarmPlot,
+        owner_id: None,
+        tenants: vec![PersonId(0)],
+        apprentices: Vec::new(),
+        estimated_value: 20,
+        rent_per_season: 2,
+        is_noble_estate: false,
+    });
+    assert_eq!(world.run_diagnostics().ruler_or_priest_doing_tenant_labor, 1);
+    world.properties.clear();
+
+    // 9. Inject Spring rain during Winter
+    world.clock.season = Season::Winter;
+    world.towns[0].weather = WeatherKind::SpringRain;
+    assert!(world.run_diagnostics().contradictory_era_gear_milestone_step_or_weather >= 1);
+    world.towns[0].weather = WeatherKind::WinterSnow;
+    world.clock.season = Season::Spring;
+    world.towns[0].weather = WeatherKind::Clear;
+
+    // 10. Inject adult ruler stuck under regent (and verify sync_derived_state repairs it!)
+    world.titles[0].regent = Some(RegencyState {
+        regent_id: PersonId(0),
+        entrenchment: 10,
+        embezzled_gold: 0,
+    });
+    assert_eq!(world.run_diagnostics().adult_under_child_regent, 1);
+    world.reconcile_wars_and_regencies();
+    assert_eq!(world.run_diagnostics().adult_under_child_regent, 0);
+
+    // 11. Inject illegal town independence during crushed rebellion lock
+    world
+        .town_locks
+        .stamp_crushed_rebellion(TownId(0), world.clock.year, 12);
+    assert_eq!(world.run_diagnostics().illegal_town_independence, 1);
+    world.town_locks.crushed_rebellion_until.clear();
+
+    // 12. Save/Load JSON, bincode, and portable code round-trip parity (incl. rules & town_locks)
+    world.rules = WorldRules {
+        map_size: WorldSize::Grand,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(6),
+    };
+    world
+        .town_locks
+        .stamp_truce(TownId(0), TitleId(9), world.clock.year, 12);
+    world.milestones[0] = true;
+    world.milestones[2] = true;
+    world.auto_slow_enabled = false;
+    world.auto_slow_filter = AutoSlowFilter::MythicAndOmens;
+    world.watch_pins.insert(WatchPin::Person(PersonId(0)));
+    world.sync_derived_state();
+
+    let json = to_json_save(&world).expect("json save");
+    let from_json = from_json_save(&json).expect("json load");
+    assert!(
+        verify_roundtrip_parity(&world, &from_json).is_empty(),
+        "JSON round-trip diffs: {:?}",
+        verify_roundtrip_parity(&world, &from_json)
+    );
+
+    let bin = to_binary_save(&world).expect("binary save");
+    let from_bin = from_binary_save(&bin).expect("binary load");
+    assert!(
+        verify_roundtrip_parity(&world, &from_bin).is_empty(),
+        "Binary round-trip diffs: {:?}",
+        verify_roundtrip_parity(&world, &from_bin)
+    );
+
+    let code = to_portable_code(&world).expect("portable encode");
+    let from_code = from_portable_code(&code).expect("portable decode");
+    assert!(
+        verify_roundtrip_parity(&world, &from_code).is_empty(),
+        "Portable code round-trip diffs: {:?}",
+        verify_roundtrip_parity(&world, &from_code)
+    );
+}
+
+// ============================================================================
+// 2. Full 200-Year Multi-Preset & Multi-Size Invariant & Liveness Tests
+// ============================================================================
+
+fn assert_200yr_world_invariants_with_rules(
+    preset: WorldPreset,
+    seed: u64,
+    rules: WorldRules,
+) -> SimWorld {
+    let start = Instant::now();
+    let mut world = SimWorld::new_with_rules(seed, preset, rules);
+
+    assert_eq!(
+        (world.width, world.height),
+        rules.map_size.dimensions(),
+        "Generated world dimensions must match WorldRules::map_size"
+    );
+
+    // Year 1 Day 1 immediate checks (QA Bug 2.1: zero "Camp of 0"!)
+    let d_y1 = world.run_diagnostics();
+    assert_eq!(
+        d_y1.total_forbidden_violations(),
+        0,
+        "Year 1 violations on {:?} ({:?}, seed {}):\n{}",
+        preset,
+        rules.map_size,
+        seed,
+        format_diagnostics_report(&d_y1)
+    );
+    assert!(
+        d_y1.living_towns >= 1 && d_y1.living_population >= 10,
+        "Year 1 world must have living towns & population on {:?}",
+        preset
+    );
+    assert!(
+        d_y1.starting_ancestral_cultures >= 2,
+        "Must begin with >= 2 ancestral cultures on {:?}, got {}",
+        preset,
+        d_y1.starting_ancestral_cultures
+    );
+    if rules.mysticism.allows_mythic() {
+        assert!(
+            (6..=12).contains(&d_y1.mythic_sites_placed),
+            "Expected 6..=12 Mythic Sites placed on {:?}, got {}",
+            preset,
+            d_y1.mythic_sites_placed
+        );
+    } else {
+        assert_eq!(
+            d_y1.mythic_sites_placed, 0,
+            "MysticismMode::Historical must place 0 Mythic Sites"
+        );
+    }
+
+    // Run 200 simulated years, auditing every 50 years as well as Year 200
+    let mut prev_milestones = world.milestones_count();
+    for chunk in 0..4 {
+        world.step_years(50);
+        let cur_milestones = world.milestones_count();
+        assert!(
+            cur_milestones >= prev_milestones && cur_milestones <= TOTAL_MILESTONES as u8,
+            "Milestones must be monotonic 0..=7 (dropped {} -> {}) at Y{}",
+            prev_milestones,
+            cur_milestones,
+            (chunk + 1) * 50
+        );
+        prev_milestones = cur_milestones;
+
+        let d_mid = world.run_diagnostics();
+        assert_eq!(
+            d_mid.total_forbidden_violations(),
+            0,
+            "Forbidden violations at Year {} on {:?} ({:?}, seed {}):\n{}",
+            world.clock.year,
+            preset,
+            rules.map_size,
+            seed,
+            format_diagnostics_report(&d_mid)
+        );
+    }
+
+    let elapsed = start.elapsed();
+    let d = world.run_diagnostics();
+    eprintln!(
+        "[{:?} {:?} seed={} 200yr in {:.2}s]\n{}",
+        preset,
+        rules.map_size,
+        seed,
+        elapsed.as_secs_f64(),
+        format_diagnostics_report(&d)
+    );
+
+    assert_eq!(
+        d.total_forbidden_violations(),
+        0,
+        "Year 200 forbidden violations on {:?} ({:?}):\n{}",
+        preset,
+        rules.map_size,
+        format_diagnostics_report(&d)
+    );
+
+    // Recalibrated for slower 6-Era pacing (Era I ~Y1-50, Era II ~Y50-130, Era III ~Y130-230)
+    assert!(
+        d.highest_era_reached >= 2,
+        "Expected at least Era II reached by Year 200 on {:?}, got Era {}",
+        preset,
+        d.highest_era_reached
+    );
+    assert!(
+        d.living_population >= 50,
+        "World collapsed to pop {}",
+        d.living_population
+    );
+    assert!(
+        d.living_towns >= 3,
+        "Too few living towns: {}",
+        d.living_towns
+    );
+    assert!(
+        d.living_faiths >= 2,
+        "Expected organic faith diversity (>=2 living faiths), got {}",
+        d.living_faiths
+    );
+    assert!(
+        d.sacred_city_share_pct <= 45,
+        "Sacred City runaway monoculture: {}%",
+        d.sacred_city_share_pct
+    );
+
+    // Release speed benchmark check (< 10.0 seconds for Standard/Small, < 15.0 seconds for Grand 224x160)
+    #[cfg(not(debug_assertions))]
+    {
+        let limit = match rules.map_size {
+            WorldSize::Grand => 15.0,
+            _ => 10.0,
+        };
+        assert!(
+            elapsed.as_secs_f64() < limit,
+            "200-year release simulation on {:?} ({:?}) took {:.2}s (target < {:.1}s)",
+            preset,
+            rules.map_size,
+            elapsed.as_secs_f64(),
+            limit
+        );
+    }
+
+    world
+}
+
+#[test]
+fn sim_year1_frontier_camp_and_growth() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+    };
+    let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
+
+    // Year 1 Day 1: every starting settlement begins as a humble frontier camp (<= 8 pop, 0 prebuilt dwellings/farms)
+    let y1_diag = world.run_diagnostics();
+    assert_eq!(
+        y1_diag.total_forbidden_violations(),
+        0,
+        "Year 1 Day 1 violations:\n{}",
+        format_diagnostics_report(&y1_diag)
+    );
+    let living_y1: Vec<&Town> = world.towns.iter().filter(|t| t.alive).collect();
+    assert!(living_y1.len() >= 2, "Expected at least 2 starting frontier camps");
+    for t in &living_y1 {
+        assert!(
+            t.residents.len() <= 10 && !t.residents.is_empty(),
+            "Starting camp {} should start small (1..=10 pop), got {}",
+            t.name,
+            t.residents.len()
+        );
+    }
+    let prebuilt_dwellings = world
+        .buildings
+        .iter()
+        .filter(|b| b.kind == BuildingKind::Dwelling)
+        .count();
+    let prebuilt_farms = world
+        .buildings
+        .iter()
+        .filter(|b| b.kind == BuildingKind::FarmPlot)
+        .count();
+    assert_eq!(
+        prebuilt_dwellings, 0,
+        "Year 1 Day 1 camps must begin with 0 prebuilt dwellings"
+    );
+    assert_eq!(
+        prebuilt_farms, 0,
+        "Year 1 Day 1 camps must begin with 0 prebuilt farms"
+    );
+
+    // Step organically over Years 1..=50 and verify frontier camp -> hut -> farm -> palisade -> stone wall growth
+    let mut saw_dwelling = false;
+    let mut saw_farm = false;
+    let mut saw_palisade = false;
+    let mut saw_stone_wall = false;
+    for _ in 0..50 {
+        world.step_years(1);
+        if world
+            .buildings
+            .iter()
+            .any(|b| b.kind == BuildingKind::Dwelling)
+        {
+            saw_dwelling = true;
+        }
+        if world
+            .buildings
+            .iter()
+            .any(|b| b.kind == BuildingKind::FarmPlot)
+        {
+            saw_farm = true;
+        }
+        if world.towns.iter().any(|t| t.alive && t.wall_tier >= 1) {
+            saw_palisade = true;
+        }
+        if world.towns.iter().any(|t| t.alive && t.wall_tier >= 2) {
+            saw_stone_wall = true;
+        }
+    }
+
+    let y50_diag = world.run_diagnostics();
+    assert_eq!(
+        y50_diag.total_forbidden_violations(),
+        0,
+        "Year 50 frontier growth violations:\n{}",
+        format_diagnostics_report(&y50_diag)
+    );
+    assert!(saw_dwelling, "Expected first Dwelling hut built within 50 years");
+    assert!(saw_farm, "Expected first FarmPlot cleared within 50 years");
+    assert!(
+        saw_palisade,
+        "Expected Timber Palisades raised within 50 years"
+    );
+    assert!(
+        saw_stone_wall || world.towns.iter().any(|t| t.alive && t.known_techs.contains(&TechId::Masonry)),
+        "Expected Masonry/Stone Wall progression within 50 years"
+    );
+}
+
+#[test]
+fn sim_500yr_grand_millennium_stress() {
+    let start = Instant::now();
+    let rules = WorldRules::default(); // Grand 224x160, Grounded
+    let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
+    assert_eq!((world.width, world.height), (224, 160));
+
+    let mut prev_milestones = world.milestones_count();
+    for century in 1..=5 {
+        world.step_years(100);
+        let cur_milestones = world.milestones_count();
+        assert!(
+            cur_milestones >= prev_milestones && cur_milestones <= TOTAL_MILESTONES as u8,
+            "Milestones must remain monotonic at Y{}",
+            century * 100
+        );
+        prev_milestones = cur_milestones;
+
+        let d = world.run_diagnostics();
+        assert_eq!(
+            d.total_forbidden_violations(),
+            0,
+            "Forbidden violations at Year {} in 500-yr Grand stress test:\n{}",
+            world.clock.year,
+            format_diagnostics_report(&d)
+        );
+    }
+
+    let elapsed = start.elapsed();
+    let d = world.run_diagnostics();
+    eprintln!(
+        "[Grand 224x160 500yr Millennium Stress in {:.2}s]\n{}",
+        elapsed.as_secs_f64(),
+        format_diagnostics_report(&d)
+    );
+
+    assert_eq!(d.total_forbidden_violations(), 0);
+    assert!(
+        d.highest_era_reached >= 5,
+        "Expected Era V-VI progression by Year 500, got Era {}",
+        d.highest_era_reached
+    );
+    assert!(
+        d.living_population >= 80 && d.living_towns >= 4,
+        "World unhealthy at Year 500: pop={} towns={}",
+        d.living_population,
+        d.living_towns
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        elapsed.as_secs_f64() < 35.0,
+        "500-year Grand release simulation took {:.2}s (target < 35.0s)",
+        elapsed.as_secs_f64()
+    );
+}
+
+#[test]
+fn sim_200yr_grand_old_world_and_new_world() {
+    let world = assert_200yr_world_invariants_with_rules(
+        WorldPreset::OldWorldAndNewWorld,
+        314159,
+        WorldRules::default(),
+    );
+    let d = world.run_diagnostics();
+    assert!(
+        d.overseas_colonies_founded >= 1,
+        "Expected overseas colonies on Grand Old World & New World by Year 200"
+    );
+}
+
+#[test]
+fn sim_200yr_grand_twin_continents_strait() {
+    let _ = assert_200yr_world_invariants_with_rules(
+        WorldPreset::TwinContinentsStrait,
+        683132,
+        WorldRules::default(),
+    );
+}
+
+#[test]
+fn sim_200yr_grand_shattered_archipelago() {
+    let _ = assert_200yr_world_invariants_with_rules(
+        WorldPreset::ShatteredArchipelago,
+        683132,
+        WorldRules::default(),
+    );
+}
+
+#[test]
+fn sim_200yr_standard_old_world_and_new_world() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+    };
+    let world =
+        assert_200yr_world_invariants_with_rules(WorldPreset::OldWorldAndNewWorld, 314159, rules);
+    let d = world.run_diagnostics();
+    assert!(
+        d.overseas_colonies_founded >= 1,
+        "Expected overseas colonies on Standard Old World & New World by Year 200"
+    );
+}
+
+#[test]
+fn sim_200yr_standard_twin_continents_strait() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+    };
+    let _ =
+        assert_200yr_world_invariants_with_rules(WorldPreset::TwinContinentsStrait, 683132, rules);
+}
+
+#[test]
+fn sim_200yr_standard_shattered_archipelago() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+    };
+    let _ =
+        assert_200yr_world_invariants_with_rules(WorldPreset::ShatteredArchipelago, 683132, rules);
+}
+
+#[test]
+fn sim_50yr_smoke_all_remaining_8_presets() {
+    let presets = [
+        WorldPreset::MountainSpinePangaea,
+        WorldPreset::GreatRiverlandsDelta,
+        WorldPreset::InlandSeaRing,
+        WorldPreset::ThreeCrowns,
+        WorldPreset::FracturedFjordsNorth,
+        WorldPreset::GreatSteppeOasis,
+        WorldPreset::Classic,
+        WorldPreset::Random,
+    ];
+    for (idx, &preset) in presets.iter().enumerate() {
+        let seed = 100_007 + (idx as u64) * 7919;
+        let rules = WorldRules {
+            map_size: WorldSize::Standard,
+            mysticism: MysticismMode::Grounded,
+            starting_camps: Some(4),
+        };
+        let mut world = SimWorld::new_with_rules(seed, preset, rules);
+        assert_ne!(
+            world.preset,
+            WorldPreset::Random,
+            "Resolved preset must never stay Random"
+        );
+        world.step_years(50);
+        let d = world.run_diagnostics();
+        assert_eq!(
+            d.total_forbidden_violations(),
+            0,
+            "50-yr smoke violations on {:?} (seed {}):\n{}",
+            preset,
+            seed,
+            format_diagnostics_report(&d)
+        );
+        assert!(
+            d.living_population >= 20 && d.living_towns >= 2,
+            "50-yr smoke world unhealthy on {:?}: pop={} towns={}",
+            preset,
+            d.living_population,
+            d.living_towns
+        );
+    }
+}
+
+#[test]
+fn sim_50yr_historical_mysticism_mode() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Historical,
+        starting_camps: Some(4),
+    };
+    let mut world = SimWorld::new_with_rules(777_123, WorldPreset::TwinContinentsStrait, rules);
+    assert_eq!(world.rules.mysticism, MysticismMode::Historical);
+    assert_eq!(world.mythic_sites.len(), 0);
+    world.step_years(50);
+    let d = world.run_diagnostics();
+    assert_eq!(
+        d.total_forbidden_violations(),
+        0,
+        "Historical mode violations:\n{}",
+        format_diagnostics_report(&d)
+    );
+    assert_eq!(d.mythic_sites_placed, 0);
+    assert_eq!(d.mythic_artifacts_unearthed, 0);
+    assert_eq!(d.world_omens_fired, 0);
+    assert_eq!(d.children_of_prophecy, 0);
+    assert!(d.living_population >= 20 && d.living_towns >= 2);
+}
+
+// ============================================================================
+// 3. Bit-Exact Save -> Reload -> Resume 10 Years Determinism Test
+// ============================================================================
+
+#[test]
+fn sim_save_reload_resume_10_years_bit_exact() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+    };
+    let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
+    world.auto_slow_enabled = false;
+    world.auto_slow_filter = AutoSlowFilter::MyRealmAndWars;
+    world.step_years(40);
+
+    if let Some(first_alive) = world.people.iter().find(|p| p.alive).map(|p| p.id) {
+        let _ = world.execute(PlayerCommand::ToggleWatchPin(WatchPin::Person(first_alive)));
+    }
+
+    // Serialize across all 3 save formats
+    let json = world.to_json_save().expect("JSON save must succeed");
+    let bin = world.to_binary_save().expect("Binary save must succeed");
+    let code = to_portable_code(&world).expect("Portable code save must succeed");
+
+    let mut from_json = SimWorld::from_json_save(&json).expect("JSON load must succeed");
+    let mut from_bin = SimWorld::from_binary_save(&bin).expect("Binary load must succeed");
+    let from_code = from_portable_code(&code).expect("Portable code load must succeed");
+
+    // Tick-0 immediate metadata & state parity check (fixes QA Bug 1.4!)
+    for (label, loaded) in [
+        ("JSON", &from_json),
+        ("Binary", &from_bin),
+        ("Portable", &from_code),
+    ] {
+        let diffs = verify_roundtrip_parity(&world, loaded);
+        assert!(
+            diffs.is_empty(),
+            "{} tick-0 reload parity failed: {:?}",
+            label,
+            diffs
+        );
+        let d_loaded = loaded.run_diagnostics();
+        assert_eq!(
+            d_loaded.total_forbidden_violations(),
+            0,
+            "{} loaded world diagnostics failed:\n{}",
+            label,
+            format_diagnostics_report(&d_loaded)
+        );
+    }
+
+    // Resume all worlds +10 years and assert 100% BIT-EXACT identical state_hash()!
+    world.step_years(10);
+    from_json.step_years(10);
+    from_bin.step_years(10);
+
+    let h_orig = state_hash(&world);
+    let h_json = state_hash(&from_json);
+    let h_bin = state_hash(&from_bin);
+    assert_eq!(
+        h_orig, h_json,
+        "JSON save diverged after resuming +10 years! orig={:#018x} json={:#018x}",
+        h_orig, h_json
+    );
+    assert_eq!(
+        h_orig, h_bin,
+        "Binary save diverged after resuming +10 years! orig={:#018x} bin={:#018x}",
+        h_orig, h_bin
+    );
+}
+
+// ============================================================================
+// 4. Inhabit Mode Contracts (Child Gate, Archon Bar, WalkToTile, Targeted NPC, Life Paths)
+// ============================================================================
+
+#[test]
+fn sim_inhabit_mode_contracts() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+    };
+    let mut world = SimWorld::new_with_rules(683132, WorldPreset::TwinContinentsStrait, rules);
+    world.step_years(10);
+
+    // 1. Every sitting ruler (including Republic Archons, Mayors, High Priests) gets Ruler bar
+    for title in &world.titles {
+        if title.dissolved_year.is_none() {
+            if let Some(hid) = title.holder {
+                if world.person(hid).is_some_and(|p| p.alive && p.age >= 16) {
+                    assert_eq!(
+                        world.inhabit_role_bar_kind(hid),
+                        RoleBarKind::Ruler,
+                        "Sitting title holder {:?} ({:?}) must get Ruler bar",
+                        hid,
+                        title.government
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Child (< 16) gets ChildLocked bar and cannot start hostile schemes
+    if let Some(child_id) = world
+        .people
+        .iter()
+        .find(|p| p.alive && p.age < 16)
+        .map(|p| p.id)
+    {
+        assert_eq!(
+            world.inhabit_role_bar_kind(child_id),
+            RoleBarKind::ChildLocked
+        );
+        let res = world.execute(PlayerCommand::Inhabit(child_id));
+        assert!(res.ok);
+        if let Some(adult_id) = world
+            .people
+            .iter()
+            .find(|p| p.alive && p.age >= 20 && p.id != child_id)
+            .map(|p| p.id)
+        {
+            let murder_res = world.execute(PlayerCommand::ExecuteInteraction {
+                target: adult_id,
+                kind: InteractionKind::StartMurderScheme,
+                use_hook: None,
+            });
+            assert!(
+                !murder_res.ok,
+                "Child (< 16) must be blocked from hostile adult actions!"
+            );
+        }
+    }
+
+    // 3. Adult inhabit: occupation lock, WalkToTile, Life Path 5 steps, Swear Vengeance dedup
+    if let Some(adult_id) = world
+        .people
+        .iter()
+        .find(|p| p.alive && p.age >= 18)
+        .map(|p| p.id)
+    {
+        let r = world.execute(PlayerCommand::Inhabit(adult_id));
+        assert!(r.ok);
+        assert!(world.person(adult_id).unwrap().occupation_locked);
+
+        // WalkToTile to an adjacent walkable land tile must succeed without water-walking
+        let (ax, ay) = world.person(adult_id).unwrap().tile;
+        if let Some((tx, ty)) = [
+            (ax.saturating_add(1), ay),
+            (ax.saturating_sub(1), ay),
+            (ax, ay.saturating_add(1)),
+            (ax, ay.saturating_sub(1)),
+        ]
+        .into_iter()
+        .find(|&(x, y)| {
+            world.in_bounds(x as i32, y as i32) && world.tile(x, y).terrain.is_walkable_land()
+        }) {
+            let walk_res = world.execute(PlayerCommand::WalkToTile { x: tx, y: ty });
+            assert!(
+                walk_res.ok,
+                "WalkToTile to valid adjacent walkable tile should succeed: {}",
+                walk_res.message
+            );
+        }
+
+        let _ = world.execute(PlayerCommand::SelectLifePath(
+            LifePathKind::CraftAndMerchant,
+        ));
+        if let Some(lp) = &world.person(adult_id).unwrap().life_path {
+            assert!((1..=LIFE_PATH_TOTAL_STEPS).contains(&lp.step));
+        }
+
+        if let Some(other_id) = world
+            .people
+            .iter()
+            .find(|p| p.alive && p.age >= 18 && p.id != adult_id)
+            .map(|p| p.id)
+        {
+            let opts = world.get_targeted_interactions(adult_id, other_id);
+            assert!(
+                !opts.is_empty(),
+                "Targeted NPC interaction menu must populate for living adult NPC"
+            );
+            let first = world.execute(PlayerCommand::ExecuteInteraction {
+                target: other_id,
+                kind: InteractionKind::SwearVengeance,
+                use_hook: None,
+            });
+            if first.ok {
+                let second = world.execute(PlayerCommand::ExecuteInteraction {
+                    target: other_id,
+                    kind: InteractionKind::SwearVengeance,
+                    use_hook: None,
+                });
+                assert!(
+                    !second.ok,
+                    "Duplicate Swear Vengeance against same target must be blocked!"
+                );
+            }
+        }
+
+        let ascend = world.execute(PlayerCommand::AscendToGodMode);
+        assert!(ascend.ok);
+        assert!(world.inhabited_person.is_none());
+        assert!(!world.person(adult_id).unwrap().occupation_locked);
+    }
+
+    assert_eq!(world.run_diagnostics().total_forbidden_violations(), 0);
+}
+
+// ============================================================================
+// Helper: Self-Contained Valid Minimal World for Pure Unit Tests
+// ============================================================================
+
+fn make_minimal_valid_world() -> SimWorld {
+    let w: u16 = 16;
+    let h: u16 = 16;
+    let mut tiles = Vec::with_capacity((w as usize) * (h as usize));
+    for y in 0..h {
+        for x in 0..w {
+            let terrain = if x < 2 || y < 2 {
+                TerrainKind::DeepOcean
+            } else {
+                TerrainKind::Plains
+            };
+            tiles.push(Tile {
+                terrain,
+                elevation: if terrain.is_water() { 20 } else { 120 },
+                fertility: 70,
+                forest_density: 20,
+                ore_richness: 10,
+                road: RoadTier::None,
+                road_traffic: 0,
+                wall: WallKind::None,
+                wall_owner_town: None,
+                bridge: BridgeMaterial::None,
+                has_canal: false,
+                has_levee: false,
+                building: None,
+                site: None,
+                ruin: None,
+                region_id: RegionId(0),
+                owner_town: if terrain.is_water() {
+                    None
+                } else {
+                    Some(TownId(0))
+                },
+            });
+        }
+    }
+
+    let mut landmass_id = vec![0u16; tiles.len()];
+    let mut water_body_id = vec![0u16; tiles.len()];
+    for (idx, t) in tiles.iter().enumerate() {
+        if t.terrain.is_walkable_land() {
+            landmass_id[idx] = 1;
+        } else {
+            water_body_id[idx] = 1;
+        }
+    }
+    let topology = WorldTopology {
+        width: w,
+        height: h,
+        landmass_id,
+        water_body_id,
+        water_body_size: vec![0, 60],
+        is_ocean: vec![false, false],
+        is_lake_or_river: vec![false, false],
+        sea_graph: SeaGraph::default(),
+        route_cache: RouteCache::default(),
+        topology_version: 1,
+    };
+
+    let mut known_techs = BTreeSet::new();
+    known_techs.insert(TechId::Agriculture);
+
+    SimWorld {
+        save_version: save::SAVE_VERSION,
+        seed: 42,
+        requested_preset: WorldPreset::Classic,
+        preset: WorldPreset::Classic,
+        rules: WorldRules::default(),
+        starting_camps: 1,
+        rng: SimRng::from_seed(42),
+        clock: SimClock::default(),
+        width: w,
+        height: h,
+        tiles,
+        topology,
+        regions: vec![BiomeRegion {
+            id: RegionId(0),
+            name: "Greenvale".to_string(),
+            kind: BiomeRegionKind::Floodplain,
+            center: (8, 8),
+            discovered_year: Some(1),
+            discovered_by: Some(PersonId(0)),
+        }],
+        climate: ClimateState::default(),
+        deer_herds: Vec::new(),
+        territory_owner: vec![Some(TownId(0)); (w as usize) * (h as usize)],
+        discovered_terrains: BTreeSet::new(),
+        road_wear: vec![0; (w as usize) * (h as usize)],
+        active_scenes: Vec::new(),
+        titles: vec![Title {
+            id: TitleId(0),
+            tier: TitleTier::Barony,
+            name: "Barony of Oakhaven".to_string(),
+            color_idx: 0,
+            holder: Some(PersonId(0)),
+            de_facto_liege: None,
+            de_jure_liege: None,
+            town_id: Some(TownId(0)),
+            capital_town: Some(TownId(0)),
+            government: GovernmentForm::FeudalMonarchy,
+            succession_law: SuccessionLaw::Primogeniture,
+            crown_authority: AuthorityLevel::Low,
+            tax_law: ObligationLevel::Normal,
+            levy_law: ObligationLevel::Normal,
+            religious_policy_zealous: false,
+            vassal_contract: None,
+            de_jure_drift: None,
+            tenure_years_under_liege: 0,
+            crushed_rebellion_until_year: None,
+            fealty_sworn_year: None,
+            golden_age_years: 0,
+            de_jure_cemented: false,
+            legitimacy: 70,
+            administrative_decadence: 0,
+            regent: None,
+            council: CouncilSeats::default(),
+            war_directive: WarDirective::Auto,
+            created_year: 1,
+            dissolved_year: None,
+            founder_name: "Aldric Oak".to_string(),
+            peak_towns: 1,
+            peak_tier: TitleTier::Barony,
+            fall_cause: None,
+        }],
+        towns: vec![Town {
+            id: TownId(0),
+            name: "Oakhaven".to_string(),
+            alive: true,
+            center: (5, 5),
+            landmass_id: 1,
+            barony_title: TitleId(0),
+            culture_id: CultureId(0),
+            faith_id: None,
+            founded_year: 1,
+            founding_origin: FoundingOrigin::FirstSettlement,
+            founded_by_town: None,
+            colony_stage: ColonyStage::Metropole,
+            colonial_autonomy_desire: 0,
+            stage: SettlementStage::Camp,
+            camp_label: "Woodland camp".to_string(),
+            way_of_life: WayOfLife::FrontierFolk,
+            way_of_life_adopted_year: None,
+            power_blocs: PowerBlocs {
+                nobility: 15,
+                burghers: 15,
+                clergy: 10,
+                folk: 60,
+            },
+            bloc_dominance_years: 0,
+            residents: vec![PersonId(0)],
+            buildings: Vec::new(),
+            properties: Vec::new(),
+            scaffolds: Vec::new(),
+            wall_tiles: Vec::new(),
+            wall_tier: 0,
+            wall_expanded_once: false,
+            dock_tier: 0,
+            port_tile: None,
+            has_ocean_access: false,
+            has_fishing_water: false,
+            bridges: Vec::new(),
+            canals_count: 0,
+            levees_count: 0,
+            paved_roads: false,
+            is_border_fortress: false,
+            treasury: 100,
+            debt_total: 0,
+            unpaid_garrison_seasons: 0,
+            regional_goods: vec![GoodKind::Grain, GoodKind::Timber],
+            stockpiles: [20; GoodKind::COUNT],
+            market_prices: [5; GoodKind::COUNT],
+            granary_food: 100,
+            food_price_bp: 100,
+            carrying_capacity: 40,
+            development: 10,
+            unrest: 5,
+            in_riot: false,
+            in_revolt: false,
+            guild_strike_active: false,
+            estate_share_bp: 1500,
+            trade_trips_this_year: 0,
+            economy: EconomyBreakdown::default(),
+            senate_last_vote: None,
+            weather: WeatherKind::Clear,
+            plague_id: None,
+            plague_severity: 0,
+            gates_quarantined: false,
+            livestock_head: 10,
+            active_great_work: None,
+            completed_great_works: Vec::new(),
+            mythic_site: None,
+            relics: Vec::new(),
+            era: Era::Era1,
+            known_techs,
+            tech_progress: BTreeMap::new(),
+            active_research_focus: None,
+            gear_tier: GearTier::Tier0,
+            garrison_strength: 10,
+            under_siege: None,
+            siege_stores_days: 30,
+            blockaded_by: None,
+            last_battle: None,
+            known_towns: BTreeSet::new(),
+            intel: BTreeMap::new(),
+            trade_partners: BTreeSet::new(),
+            charted_colony_sites: Vec::new(),
+            explored_sea_sectors: BTreeSet::new(),
+            cultural_isolation_years: 0,
+            foreign_rule_years: 0,
+        }],
+        people: vec![Person {
+            id: PersonId(0),
+            first_name: "Aldric".to_string(),
+            house_id: HouseId(0),
+            gender: Gender::Male,
+            birth_year: 1,
+            age: 26,
+            alive: true,
+            appearance: CharacterAppearance {
+                skin_tone_idx: 0,
+                hair_color_idx: 0,
+                hair_style_idx: 0,
+                tunic_color_idx: 0,
+            },
+            home_town: TownId(0),
+            tile: (5, 5),
+            prev_tile: (5, 5),
+            walk_target: None,
+            walk_path: Vec::new(),
+            carrying: CarryKind::None,
+            culture_id: CultureId(0),
+            faith_id: None,
+            role: SocialRole::Ruler {
+                primary_title: TitleId(0),
+            },
+            occupation_locked: false,
+            daily_order: DailyOrder::WorkFocus,
+            activity: ActivityMode::InTown {
+                task: TownTask::Governing,
+            },
+            health: 95,
+            hunger: 90,
+            thirst: 90,
+            energy: 90,
+            stress: 5,
+            mind: MindAxes::default(),
+            traits: vec![Trait::Brave, Trait::Just],
+            coping_traits: Vec::new(),
+            skills: Skills::default(),
+            wealth: 50,
+            prestige: 20,
+            gold_debt: 0,
+            father: None,
+            mother: None,
+            spouse: None,
+            betrothal: None,
+            children: Vec::new(),
+            guardian: None,
+            wards: Vec::new(),
+            is_diplomatic_hostage_of: None,
+            is_bastard: false,
+            is_knight: false,
+            traitor_revocation_cause: false,
+            exiled_from: None,
+            child_of_prophecy: false,
+            blessed_until_year: None,
+            plague_immune: BTreeSet::new(),
+            bloodline: None,
+            relations: BTreeMap::new(),
+            opinion_modifiers: BTreeMap::new(),
+            claims: Vec::new(),
+            owned_properties: Vec::new(),
+            home_property: None,
+            artifacts: Vec::new(),
+            life_path: None,
+            ambition: None,
+            ambition_progress: 0,
+            memories: Vec::new(),
+            epitaph: None,
+            cooldowns: BTreeMap::new(),
+        }],
+        houses: vec![House {
+            id: HouseId(0),
+            name: "Oak".to_string(),
+            color_idx: 0,
+            founder_id: PersonId(0),
+            head_id: Some(PersonId(0)),
+            parent_house: None,
+            founded_year: 1,
+            prestige: 20,
+            bloodline: None,
+            legacy_renown: BTreeMap::new(),
+            unlocked_legacies: BTreeSet::new(),
+            house_memories: Vec::new(),
+            blood_feuds: BTreeSet::new(),
+        }],
+        bloodlines: Vec::new(),
+        cultures: vec![Culture {
+            id: CultureId(0),
+            name: "Valenish".to_string(),
+            color_idx: 0,
+            homeland_town: TownId(0),
+            parent_cultures: Vec::new(),
+            traditions: vec![CulturalTradition::FeudalLevies],
+            way_of_life: WayOfLife::FrontierFolk,
+            acceptance: BTreeMap::new(),
+            created_year: 1,
+        }],
+        faiths: Vec::new(),
+        relics: Vec::new(),
+        buildings: Vec::new(),
+        properties: Vec::new(),
+        scaffolds: Vec::new(),
+        bridges: Vec::new(),
+        ruins: Vec::new(),
+        loans: Vec::new(),
+        economy_ledger: EconomyLedger::default(),
+        factions: Vec::new(),
+        pacts: Vec::new(),
+        betrothals: Vec::new(),
+        guilds: Vec::new(),
+        orders: Vec::new(),
+        camps: Vec::new(),
+        secrets: Vec::new(),
+        hooks: Vec::new(),
+        schemes: Vec::new(),
+        active_wars: Vec::new(),
+        past_wars: Vec::new(),
+        truces: Vec::new(),
+        town_locks: TownLockLedger::default(),
+        armies: Vec::new(),
+        sieges: Vec::new(),
+        ships: Vec::new(),
+        caravans: Vec::new(),
+        plagues: Vec::new(),
+        mythic_sites: Vec::new(),
+        artifacts: Vec::new(),
+        omens: Vec::new(),
+        gatherings: Vec::new(),
+        chronicle: Vec::new(),
+        named_ages: Vec::new(),
+        prayers: Vec::new(),
+        milestones: [false; TOTAL_MILESTONES],
+        divine_favour: 50,
+        divine_aspect: DivineAspect::Merciful,
+        inhabited_person: None,
+        pending_dilemma: None,
+        pending_handoff: None,
+        watch_pins: BTreeSet::new(),
+        auto_slow_enabled: true,
+        auto_slow_filter: AutoSlowFilter::AllMajorWorld,
+        auto_slow_alert: None,
+        counters: RuntimeCounters {
+            starting_ancestral_cultures: 2,
+            ..RuntimeCounters::default()
+        },
+    }
+}

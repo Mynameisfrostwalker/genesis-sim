@@ -1,26 +1,19 @@
-//! Authoritative `SimDiagnostics` invariant auditor checking all 31 forbidden `== 0` counters
-//! plus structural zero-counters and organic liveness/richness metrics.
+//! Authoritative `SimDiagnostics` invariant auditor checking ALL 31 forbidden `== 0` counters
+//! PLUS 11 structural zero-counters and 35 organic liveness/richness metrics directly on live state.
 //! Owned in Wave 2B by `sim-integrator`.
 
-use crate::types::SimDiagnostics;
+use crate::id::{PersonId, TitleId, TownId};
+use crate::types::*;
 use crate::world::SimWorld;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Runs a full structural, simulation, and liveness audit over `world`.
-/// Wave 2B `sim-integrator` expands this to audit every single one of the 31+ forbidden counters.
+/// Runs a complete, zero-loophole structural, simulation, formatting, and liveness audit over `world`.
 pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
     let mut d = SimDiagnostics::default();
-    d.living_population = world.living_population() as u32;
-    d.living_towns = world.living_town_count() as u32;
-    d.historical_ruins = world.ruins.len() as u32;
-    d.starting_ancestral_cultures = world.counters.starting_ancestral_cultures;
-    d.living_cultures = world.cultures.len() as u32;
-    d.living_faiths = world.faiths.len() as u32;
-    d.highest_era_reached = world.highest_era() as u8;
-    d.milestones_unlocked = world.milestones_count();
-    d.mythic_sites_placed = world.mythic_sites.len() as u32;
-    d.active_ships = world.ships.iter().filter(|s| s.active).count() as u32;
 
-    // Runtime monotonic counters
+    // ------------------------------------------------------------------------
+    // Seed monotonic runtime counters recorded during ticks
+    // ------------------------------------------------------------------------
     d.in_field_walk_home_aborts = world.counters.in_field_walk_home_aborts;
     d.siege_breaches_by_civilians = world.counters.siege_breaches_by_civilians;
     d.unknown_cross_town_leaks = world.counters.unknown_cross_town_leaks;
@@ -37,5 +30,1217 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
     d.slain_and_captured_same_person = world.counters.slain_and_captured_same_person;
     d.bloodless_battle_logs = world.counters.bloodless_battle_logs;
     d.zero_convert_chronicle_spam = world.counters.zero_convert_chronicle_spam;
+    d.war_score_desync_truce_overlap_or_revolt_12yr = world
+        .counters
+        .rebel_redeclared_within_12yrs
+        .saturating_add(world.counters.prisoner_started_faction_or_war);
+    // 7 critical pp. 43-80 monotonic counters
+    d.illegal_town_independence = world.counters.illegal_town_independence;
+    d.war_score_100_snapback = world.counters.war_score_100_snapback;
+    d.siege_without_active_war = world.counters.siege_without_active_war;
+    d.adult_under_child_regent = world.counters.adult_under_child_regent;
+    d.traitor_remains_heir = world.counters.traitor_remains_heir;
+    d.peace_driver_while_at_war = world.counters.peace_driver_while_at_war;
+    d.vassal_foreign_war_drift = world.counters.vassal_foreign_war_drift;
+
+    // ------------------------------------------------------------------------
+    // 1. Water-walking entities & 2. Ships blocked by islands
+    // ------------------------------------------------------------------------
+    for p in &world.people {
+        if !p.alive {
+            if matches!(p.activity, ActivityMode::Imprisoned { .. }) {
+                d.slain_and_captured_same_person += 1;
+            }
+            continue;
+        }
+        let embarked = match &p.activity {
+            ActivityMode::AtSea { .. } => true,
+            ActivityMode::InArmy { army_id } => world
+                .armies
+                .get(army_id.index())
+                .is_some_and(|a| a.embarked_ship.is_some()),
+            _ => false,
+        };
+        if !embarked && !is_walkable_tile(world, p.tile) {
+            d.water_walking_entities += 1;
+        }
+    }
+    for army in &world.armies {
+        if !army.active {
+            continue;
+        }
+        if army.embarked_ship.is_none() && !is_walkable_tile(world, army.tile) {
+            d.water_walking_entities += 1;
+        }
+        for &sid in &army.soldiers {
+            if !world.person(sid).is_some_and(|p| p.alive) {
+                d.orphaned_dangling_ids += 1;
+            }
+        }
+    }
+    for caravan in &world.caravans {
+        if !caravan.active {
+            continue;
+        }
+        if !is_walkable_tile(world, caravan.tile) {
+            d.water_walking_entities += 1;
+        }
+        if let (Some(orig), Some(dest)) =
+            (world.town(caravan.origin_town), world.town(caravan.target_town))
+        {
+            if orig.alive
+                && dest.alive
+                && caravan.origin_town != caravan.target_town
+                && !orig.known_towns.contains(&caravan.target_town)
+            {
+                d.unknown_cross_town_leaks += 1;
+            }
+        }
+    }
+    for camp in &world.camps {
+        if !camp.active {
+            continue;
+        }
+        if !is_walkable_tile(world, camp.tile) {
+            d.water_walking_entities += 1;
+        }
+    }
+    for ship in &world.ships {
+        if !ship.active {
+            continue;
+        }
+        if !is_navigable_water_tile(world, ship.tile) {
+            d.ships_blocked_by_islands += 1;
+        } else if ship.path.iter().any(|&pt| !is_navigable_water_tile(world, pt)) {
+            d.ships_blocked_by_islands += 1;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Precompute exempt roles (Rulers, Regents, Clergy, Head of Faith, LandedNobles)
+    // ------------------------------------------------------------------------
+    let mut exempt_from_menial: BTreeSet<PersonId> = BTreeSet::new();
+    for title in &world.titles {
+        if title.dissolved_year.is_none() {
+            if let Some(h) = title.holder {
+                exempt_from_menial.insert(h);
+            }
+            if let Some(reg) = &title.regent {
+                exempt_from_menial.insert(reg.regent_id);
+            }
+        }
+    }
+    for faith in &world.faiths {
+        if let Some(head) = faith.head_of_faith {
+            exempt_from_menial.insert(head);
+        }
+    }
+    for p in &world.people {
+        if p.alive && p.role.is_exempt_from_menial_labor() {
+            exempt_from_menial.insert(p.id);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Precompute active war realms & active faction membership
+    // ------------------------------------------------------------------------
+    let mut realms_at_war: BTreeSet<TitleId> = BTreeSet::new();
+    for war in &world.active_wars {
+        for &r in war.attackers.iter().chain(war.allies_atk.iter()) {
+            realms_at_war.insert(r);
+        }
+        for &r in war.defenders.iter().chain(war.allies_def.iter()) {
+            realms_at_war.insert(r);
+        }
+    }
+
+    let mut faction_member_counts: BTreeMap<TitleId, u32> = BTreeMap::new();
+    for fac in &world.factions {
+        if !fac.active {
+            continue;
+        }
+        if let Some(leader) = world.person(fac.leader_id) {
+            if !leader.alive || matches!(leader.activity, ActivityMode::Imprisoned { .. }) {
+                d.war_score_desync_truce_overlap_or_revolt_12yr += 1;
+            }
+        } else {
+            d.orphaned_dangling_ids += 1;
+        }
+        for &tid in &fac.member_titles {
+            *faction_member_counts.entry(tid).or_insert(0) += 1;
+            match world.title(tid) {
+                None => d.orphaned_dangling_ids += 1,
+                Some(t) => {
+                    if fac.kind == FactionKind::Independence {
+                        if let Some(town_id) = t.town_id {
+                            if world
+                                .town_locks
+                                .can_town_secede_or_rebel(
+                                    town_id,
+                                    fac.target_realm,
+                                    world.clock.year,
+                                    false,
+                                )
+                                .is_err()
+                            {
+                                d.illegal_town_independence += 1;
+                            }
+                        }
+                    }
+                    if t.dissolved_year.is_some() {
+                        d.orphaned_dangling_ids += 1;
+                    }
+                    if let Some(holder_id) = t.holder {
+                        if world
+                            .person(holder_id)
+                            .is_some_and(|p| matches!(p.activity, ActivityMode::Imprisoned { .. }))
+                        {
+                            d.war_score_desync_truce_overlap_or_revolt_12yr += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &count in faction_member_counts.values() {
+        if count > 1 {
+            d.multi_faction_members += count - 1;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Audit Towns (Ports, Fishing Camps, Tech Gates, Known World, Archetypes,
+    // Colonies, Crown Domain, Economy Caps, Era, Gear, Weather, Year-1 Pop)
+    // ------------------------------------------------------------------------
+    let living_towns_count = world.living_town_count();
+    let expected_known_denom = living_towns_count.saturating_sub(1);
+    let mut ways_of_life_seen: BTreeSet<WayOfLife> = BTreeSet::new();
+    let mut sacred_city_count: usize = 0;
+
+    if !world
+        .climate
+        .global_weather
+        .is_valid_for_season(world.clock.season)
+    {
+        d.contradictory_era_gear_milestone_step_or_weather += 1;
+    }
+
+    for town in &world.towns {
+        if !town.alive {
+            continue;
+        }
+        ways_of_life_seen.insert(town.way_of_life);
+        if town.way_of_life == WayOfLife::SacredCity {
+            sacred_city_count += 1;
+        }
+
+        // #13 Nameless towns
+        if is_nameless(&town.name) {
+            d.nameless_entities_or_cultures += 1;
+        }
+
+        // Year 1 Day 1 zero-pop towns check
+        if world.clock.year == 1 && world.clock.total_days <= 1 && town.residents.is_empty() {
+            d.uninitialized_year1_zero_pop_towns += 1;
+        }
+
+        // Dangling / dead residents
+        for &pid in &town.residents {
+            if !world.person(pid).is_some_and(|p| p.alive) {
+                d.orphaned_dangling_ids += 1;
+            }
+        }
+
+        // #3 Landlocked trade ports
+        let has_dock_building = world
+            .buildings
+            .iter()
+            .any(|b| b.town_id == town.id && b.kind == BuildingKind::Dock);
+        if town.dock_tier > 0 || town.port_tile.is_some() || has_dock_building {
+            let ocean_ok = town.has_ocean_access
+                && match town.port_tile {
+                    Some(pt) => has_ocean_within_radius(world, pt, 2),
+                    None => has_ocean_within_radius(world, town.center, 8),
+                };
+            if !ocean_ok {
+                d.landlocked_trade_ports += 1;
+            }
+        }
+
+        // #4 Puddle fishing camps
+        if town.camp_label.to_ascii_lowercase().contains("fishing") {
+            let fishing_ok =
+                town.has_fishing_water && has_fishing_water_within_radius(world, town.center, 8);
+            if !fishing_ok {
+                d.puddle_fishing_camps += 1;
+            }
+        }
+
+        // #7 Stone walls / stone arch bridges without Masonry
+        let has_masonry = town.known_techs.contains(&TechId::Masonry);
+        if !has_masonry {
+            if town.wall_tier >= 2 {
+                d.stone_walls_without_masonry += 1;
+            }
+            if town.wall_tiles.iter().any(|&(x, y)| {
+                world.in_bounds(x as i32, y as i32) && world.tile(x, y).wall == WallKind::StoneWall
+            }) {
+                d.stone_walls_without_masonry += 1;
+            }
+            if world
+                .bridges
+                .iter()
+                .any(|b| b.town_id == town.id && b.material == BridgeMaterial::StoneArch)
+            {
+                d.stone_walls_without_masonry += 1;
+            }
+            if world
+                .scaffolds
+                .iter()
+                .any(|s| s.town_id == town.id && s.is_wall && s.target_tier >= 2)
+            {
+                d.stone_walls_without_masonry += 1;
+            }
+        }
+
+        // #8 Unresearched Market buildings (strict Mathematics gate!)
+        if !town.known_techs.contains(&TechId::Mathematics) {
+            for b in &world.buildings {
+                if b.town_id == town.id && b.kind == BuildingKind::Market {
+                    d.unresearched_market_buildings += 1;
+                }
+            }
+            for s in &world.scaffolds {
+                if s.town_id == town.id && s.kind == BuildingKind::Market {
+                    d.unresearched_market_buildings += 1;
+                }
+            }
+        }
+
+        // #9 Trade partners must be in known_towns
+        for &partner in &town.trade_partners {
+            if partner != town.id
+                && world.town(partner).is_some_and(|ot| ot.alive)
+                && !town.known_towns.contains(&partner)
+            {
+                d.unknown_cross_town_leaks += 1;
+            }
+        }
+
+        // #10 Known world denominator exact match
+        let (known_cnt, denom) = world.known_world_counts(town.id);
+        if denom != expected_known_denom || known_cnt > denom {
+            d.wrong_known_world_denominator += 1;
+        }
+
+        // #11 Early settled Way of Life before Year 16
+        if town.way_of_life != WayOfLife::FrontierFolk {
+            if town.way_of_life_adopted_year.is_some_and(|yr| yr < 16) || world.clock.year < 16 {
+                d.early_archetypes_before_y20 += 1;
+            }
+        }
+
+        // #16 Overseas colony must inherit base Era I+II tech AND start with Wooden Pier
+        if town.founding_origin == FoundingOrigin::OverseasColony {
+            let tech_ok = town.known_techs.contains(&TechId::Sailing)
+                && town.known_techs.contains(&TechId::Agriculture)
+                && town.known_techs.len() >= 5;
+            let pier_ok = town.dock_tier >= 1 || has_dock_building;
+            if !tech_ok || !pier_ok {
+                d.overseas_colony_zero_tech_or_no_pier += 1;
+            }
+        }
+
+        // #24 Crown Domain vs Vassal mutual exclusivity
+        if crate::titles::is_crown_domain(world, town.id) {
+            if let Some(barony) = world.title(town.barony_title) {
+                if barony.vassal_contract.is_some() {
+                    d.crown_domain_and_vassal_conflict += 1;
+                }
+            }
+            if faction_member_counts.contains_key(&town.barony_title) {
+                d.crown_domain_and_vassal_conflict += 1;
+            }
+        }
+
+        // #43 Illegal town independence while bound by crushed-rebellion or active fealty lock
+        if world
+            .title(town.barony_title)
+            .is_some_and(|b| b.de_facto_liege.is_none())
+        {
+            if world
+                .town_locks
+                .is_rebellion_crushed(town.id, world.clock.year)
+            {
+                d.illegal_town_independence += 1;
+            }
+            for (&(locked_town, liege_id), &until) in &world.town_locks.town_fealty_lock_until {
+                if locked_town == town.id
+                    && until > world.clock.year
+                    && liege_id != town.barony_title
+                    && world
+                        .title(liege_id)
+                        .is_some_and(|lt| lt.dissolved_year.is_none())
+                {
+                    d.illegal_town_independence += 1;
+                }
+            }
+        }
+
+        // #45 Siege without active war on Town::under_siege
+        if let Some(wid) = town.under_siege {
+            if !world.active_wars.iter().any(|w| w.id == wid) {
+                d.siege_without_active_war += 1;
+            }
+        }
+
+        // #28 Economy hard crisis ceilings & honest driver text
+        let top_realm = crate::titles::top_liege(world, town.barony_title);
+        let at_war_now = realms_at_war.contains(&top_realm)
+            || realms_at_war.contains(&town.barony_title)
+            || town.under_siege.is_some();
+        let severe_crisis = town.under_siege.is_some()
+            || town.in_revolt
+            || town.in_riot
+            || town.plague_severity >= 40;
+        let moderate_strain = town.blockaded_by.is_some()
+            || town.guild_strike_active
+            || at_war_now
+            || town.debt_total > town.treasury.saturating_mul(2).saturating_add(150);
+
+        if severe_crisis && town.economy.score > 34 {
+            d.boom_during_crisis_or_wrong_econ_cause += 1;
+        } else if moderate_strain && town.economy.score > 69 {
+            d.boom_during_crisis_or_wrong_econ_cause += 1;
+        }
+        if EconomyTier::from_score(town.economy.score) != town.economy.tier {
+            d.boom_during_crisis_or_wrong_econ_cause += 1;
+        }
+        // #48 Peace economy driver while realm or town is actively at war
+        if at_war_now
+            && town.economy.drivers.iter().any(|drv| {
+                let low = drv.label.to_ascii_lowercase();
+                drv.delta > 0 && low.contains("peace")
+            })
+        {
+            d.peace_driver_while_at_war += 1;
+        }
+        let realm_tax_low = world
+            .title(top_realm)
+            .is_some_and(|t| t.tax_law == ObligationLevel::Low);
+        if realm_tax_low
+            && town.economy.drivers.iter().any(|drv| {
+                let low = drv.label.to_ascii_lowercase();
+                drv.delta < 0 && (low.contains("harsh tax") || low.contains("high tax"))
+            })
+        {
+            d.boom_during_crisis_or_wrong_econ_cause += 1;
+        }
+
+        // #30 Weather season match, Era requirement accuracy, Gear tier tech gate
+        if !town.weather.is_valid_for_season(world.clock.season) {
+            d.contradictory_era_gear_milestone_step_or_weather += 1;
+        }
+        let era_check = world.era_check(town.id);
+        if (!era_check.missing_clauses.is_empty() && era_check.met_count >= era_check.total_count)
+            || era_check.met_count > era_check.total_count
+        {
+            d.contradictory_era_gear_milestone_step_or_weather += 1;
+        }
+        if town.gear_tier == GearTier::T5RoyalArtillery
+            && !town.known_techs.contains(&TechId::FieldArtillery)
+        {
+            d.contradictory_era_gear_milestone_step_or_weather += 1;
+        }
+        if town.gear_tier >= GearTier::T4PikeAndShot
+            && !town.known_techs.contains(&TechId::PikeAndShot)
+        {
+            d.contradictory_era_gear_milestone_step_or_weather += 1;
+        }
+        if town.gear_tier >= GearTier::Tier3 && !town.known_techs.contains(&TechId::SteelArms) {
+            d.contradictory_era_gear_milestone_step_or_weather += 1;
+        }
+        if town.gear_tier >= GearTier::Tier2 && !town.known_techs.contains(&TechId::Metallurgy) {
+            d.contradictory_era_gear_milestone_step_or_weather += 1;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Audit TitleGraph (#13, #23, headless_realms, dual_capital_rulers)
+    // ------------------------------------------------------------------------
+    let mut indep_crowns_by_holder: BTreeMap<PersonId, Vec<(TitleId, Option<TownId>)>> =
+        BTreeMap::new();
+
+    for title in &world.titles {
+        if title.dissolved_year.is_some() {
+            continue;
+        }
+        if is_nameless(&title.name) {
+            d.nameless_entities_or_cultures += 1;
+        }
+        if title.tier == TitleTier::Empire
+            && title.name.to_ascii_lowercase().contains("of kingdom of")
+        {
+            d.self_vassal_or_stale_vassal_king_titles += 1;
+        }
+
+        // Holder validity & headless realms
+        let has_living_town = title
+            .town_id
+            .and_then(|tid| world.town(tid))
+            .is_some_and(|t| t.alive)
+            || title
+                .capital_town
+                .and_then(|tid| world.town(tid))
+                .is_some_and(|t| t.alive);
+        match title.holder {
+            None => {
+                if has_living_town {
+                    d.headless_realms += 1;
+                }
+            }
+            Some(hid) => match world.person(hid) {
+                None => d.orphaned_dangling_ids += 1,
+                Some(h) if !h.alive => {
+                    if has_living_town {
+                        d.headless_realms += 1;
+                    }
+                }
+                Some(h) => {
+                    // #46 Adult non-imprisoned ruler still stuck under a regent, OR child/dead regent
+                    if let Some(reg) = &title.regent {
+                        let regent_invalid = !world
+                            .person(reg.regent_id)
+                            .is_some_and(|rp| rp.alive && rp.age >= 16);
+                        let free_adult_holder = h.age >= 16
+                            && !matches!(h.activity, ActivityMode::Imprisoned { .. });
+                        if regent_invalid || free_adult_holder {
+                            d.adult_under_child_regent += 1;
+                        }
+                    }
+                    // #47 Traitor / realm-prisoner / capital-exile must NEVER remain chosen heir
+                    if let Some(heir_id) =
+                        crate::titles::choose_heir(world, title.id, Some(hid))
+                    {
+                        if let Some(heir) = world.person(heir_id) {
+                            let imprisoned_by_this_realm = matches!(
+                                heir.activity,
+                                ActivityMode::Imprisoned { captor_realm, .. }
+                                    if captor_realm == title.id
+                            );
+                            let exiled_from_cap = title.capital_town.is_some()
+                                && heir.exiled_from == title.capital_town;
+                            if heir.traitor_revocation_cause
+                                || imprisoned_by_this_realm
+                                || exiled_from_cap
+                            {
+                                d.traitor_remains_heir += 1;
+                            }
+                        }
+                    }
+                }
+            },
+        }
+
+        // Liege acyclicity, strict tier ordering, no self-vassal, no stale Vassal King
+        if let Some(liege_id) = title.de_facto_liege {
+            if liege_id == title.id {
+                d.self_vassal_or_stale_vassal_king_titles += 1;
+            } else if let Some(liege) = world.title(liege_id) {
+                if liege.tier <= title.tier || liege.dissolved_year.is_some() {
+                    d.self_vassal_or_stale_vassal_king_titles += 1;
+                }
+                if title.holder.is_some()
+                    && title.holder == liege.holder
+                    && title.vassal_contract.is_some()
+                {
+                    d.self_vassal_or_stale_vassal_king_titles += 1;
+                }
+                // Cycle check
+                let mut cur = liege.de_facto_liege;
+                for _ in 0..8 {
+                    let Some(cid) = cur else {
+                        break;
+                    };
+                    if cid == title.id {
+                        d.self_vassal_or_stale_vassal_king_titles += 1;
+                        break;
+                    }
+                    cur = world.title(cid).and_then(|t| t.de_facto_liege);
+                }
+            } else {
+                d.orphaned_dangling_ids += 1;
+            }
+        } else {
+            // Independent title must never display as "Vassal King"
+            if crate::titles::displayed_ruler_title(world, title.id) == "Vassal King"
+                || title.name.to_ascii_lowercase().contains("vassal king")
+            {
+                d.self_vassal_or_stale_vassal_king_titles += 1;
+            }
+            if title.tier >= TitleTier::Kingdom {
+                if let Some(hid) = title.holder {
+                    indep_crowns_by_holder
+                        .entry(hid)
+                        .or_default()
+                        .push((title.id, title.capital_town));
+                }
+            }
+        }
+    }
+
+    for crowns in indep_crowns_by_holder.values() {
+        if crowns.len() >= 2 {
+            let distinct_caps: BTreeSet<TownId> =
+                crowns.iter().filter_map(|&(_, cap)| cap).collect();
+            if distinct_caps.len() >= 2 {
+                d.dual_capital_rulers += (distinct_caps.len() - 1) as u32;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Audit People (#13, #25, #26, #27, #30, child_illegal_actions, dangling)
+    // ------------------------------------------------------------------------
+    for p in &world.people {
+        if !p.alive {
+            continue;
+        }
+        if is_nameless(&p.first_name) {
+            d.nameless_entities_or_cultures += 1;
+        }
+        if world.town(p.home_town).is_none() {
+            d.orphaned_dangling_ids += 1;
+        }
+
+        // #25 Sitting ruler Role Bar classification (Archons/Mayors/High Priests!)
+        if p.age >= 16 && crate::titles::is_sitting_ruler(world, p.id) {
+            if world.inhabit_role_bar_kind(p.id) != RoleBarKind::Ruler {
+                d.archon_or_ruler_misclassified_bar += 1;
+            }
+        }
+
+        // Child age-gating (< 16)
+        if p.age < 16 {
+            if world.inhabit_role_bar_kind(p.id) != RoleBarKind::ChildLocked {
+                d.child_illegal_actions += 1;
+            }
+        }
+
+        // #26 Exempt roles cannot have Commoner role
+        if exempt_from_menial.contains(&p.id) && matches!(p.role, SocialRole::Commoner { .. }) {
+            d.ruler_or_priest_doing_tenant_labor += 1;
+        }
+
+        // #27 Exiled character must never remain inside banishing town
+        if let Some(banished_town) = p.exiled_from {
+            if let Some(town) = world.town(banished_town) {
+                if town.residents.contains(&p.id) {
+                    d.exiled_inside_banishing_town += 1;
+                } else if matches!(p.activity, ActivityMode::InTown { .. })
+                    && p.home_town == banished_town
+                {
+                    d.exiled_inside_banishing_town += 1;
+                } else if town.alive {
+                    let dx = p.tile.0.abs_diff(town.center.0);
+                    let dy = p.tile.1.abs_diff(town.center.1);
+                    if dx <= 3 && dy <= 3 {
+                        d.exiled_inside_banishing_town += 1;
+                    }
+                }
+            }
+        }
+        if let ActivityMode::WildernessExile { banished_from, .. } = p.activity {
+            if world
+                .town(banished_from)
+                .is_some_and(|t| t.residents.contains(&p.id))
+            {
+                d.exiled_inside_banishing_town += 1;
+            }
+        }
+
+        // #30 Life Path step bounds (`1..=5`)
+        if let Some(lp) = &p.life_path {
+            if lp.step == 0 || lp.step > LIFE_PATH_TOTAL_STEPS {
+                d.contradictory_era_gear_milestone_step_or_weather += 1;
+            }
+        }
+    }
+
+    // #26 Exempt roles in Property::tenants
+    for prop in &world.properties {
+        for &tid in &prop.tenants {
+            if !world.person(tid).is_some_and(|p| p.alive) {
+                d.orphaned_dangling_ids += 1;
+            }
+            if exempt_from_menial.contains(&tid) {
+                d.ruler_or_priest_doing_tenant_labor += 1;
+            }
+        }
+    }
+
+    // Child owning active hostile scheme
+    for scheme in &world.schemes {
+        if !scheme.active {
+            continue;
+        }
+        if scheme.kind.is_hostile()
+            && world.person(scheme.owner_id).is_some_and(|p| p.alive && p.age < 16)
+        {
+            d.child_illegal_actions += 1;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Audit Houses, Regions, Cultures & Faiths (#12, #13, #14, #21, #22)
+    // ------------------------------------------------------------------------
+    for h in &world.houses {
+        if is_nameless(&h.name) {
+            d.nameless_entities_or_cultures += 1;
+        }
+    }
+    for r in &world.regions {
+        if is_nameless(&r.name) {
+            d.nameless_entities_or_cultures += 1;
+        }
+    }
+    for c in &world.cultures {
+        if is_nameless(&c.name) {
+            d.nameless_entities_or_cultures += 1;
+        }
+        // #12 Young divergence check (single parent means diverged culture)
+        if c.parent_cultures.len() == 1 && c.created_year < CULTURE_DIVERGENCE_YEARS as u32 {
+            d.close_or_young_divergences += 1;
+        }
+        // #14 Duplicate traditions in hybrid/diverged culture
+        let unique: BTreeSet<CulturalTradition> = c.traditions.iter().copied().collect();
+        if unique.len() < c.traditions.len() {
+            d.duplicate_hybrid_traditions += (c.traditions.len() - unique.len()) as u32;
+        }
+    }
+    for f in &world.faiths {
+        if is_nameless(&f.name) {
+            d.nameless_entities_or_cultures += 1;
+        }
+        // #22 Head of Faith imprisoned by own faith's town or ruler
+        if let Some(head_id) = f.head_of_faith {
+            if let Some(head) = world.person(head_id) {
+                if head.alive {
+                    if let ActivityMode::Imprisoned {
+                        captor_town,
+                        captor_realm,
+                        ..
+                    } = head.activity
+                    {
+                        let same_town_faith = world
+                            .town(captor_town)
+                            .is_some_and(|t| t.faith_id == Some(f.id));
+                        let same_ruler_faith = world
+                            .title(captor_realm)
+                            .and_then(|t| t.holder)
+                            .and_then(|pid| world.person(pid))
+                            .is_some_and(|p| p.faith_id == Some(f.id));
+                        if same_town_faith || same_ruler_faith {
+                            d.imprisoned_own_faith_leader += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // #21 Zero living-person "Ashes/Bones" relics
+    for relic in &world.relics {
+        let low = relic.name.to_ascii_lowercase();
+        if relic.is_remains || low.contains("ashes") || low.contains("bones") {
+            if let Some(pid) = relic.subject_person {
+                if world.person(pid).is_some_and(|p| p.alive) {
+                    d.living_ashes_relics += 1;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Audit Diplomacy Pacts, Wars, Truces & Sieges (#9, #13, #29)
+    // ------------------------------------------------------------------------
+    for pact in &world.pacts {
+        let cap_a = world.title(pact.realm_a).and_then(|t| t.capital_town);
+        let cap_b = world.title(pact.realm_b).and_then(|t| t.capital_town);
+        if let (Some(ta), Some(tb)) = (cap_a, cap_b) {
+            if ta != tb {
+                if let (Some(town_a), Some(town_b)) = (world.town(ta), world.town(tb)) {
+                    if town_a.alive && town_b.alive && !town_a.known_towns.contains(&tb) {
+                        d.unknown_cross_town_leaks += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    for war in &world.active_wars {
+        if war.outcome.is_some() || war.end_year.is_some() {
+            d.war_score_100_snapback += 1;
+        }
+        if !war.attackers.is_empty() && !war.defenders.is_empty() {
+            let s_atk = war.score_for(war.attackers[0]);
+            let s_def = war.score_for(war.defenders[0]);
+            if !(-100..=100).contains(&s_atk) || s_atk != -s_def {
+                d.war_score_desync_truce_overlap_or_revolt_12yr += 1;
+            }
+            if s_atk.abs() >= 100
+                && war.occupied_towns.is_empty()
+                && war.battles.is_empty()
+                && war.war_goal_score == 0
+            {
+                d.war_score_100_snapback += 1;
+            }
+        }
+        // #49 Vassal foreign war drift: vassals cannot wage/join unauthorized foreign wars
+        // independently of their top liege (internal rebellion/border wars excepted).
+        let is_foreign_war = matches!(
+            war.war_type,
+            WarType::Conquest
+                | WarType::DeJureReunification
+                | WarType::HolyWar
+                | WarType::Coalition
+                | WarType::ResourceChokepoint
+                | WarType::DebtWar
+                | WarType::MythicSiteWar
+        );
+        if is_foreign_war {
+            let check_side = |members: &[TitleId], opposing: &[TitleId]| -> u32 {
+                let mut bad = 0u32;
+                for &tid in members {
+                    let top = crate::titles::top_liege(world, tid);
+                    if top != tid && !war.involves(top) {
+                        // Vassal fighting an outside realm while its own top liege is not in the war
+                        let fighting_foreign = opposing
+                            .iter()
+                            .any(|&opp| crate::titles::top_liege(world, opp) != top);
+                        if fighting_foreign {
+                            bad += 1;
+                        }
+                    } else if top != tid && war.is_opposing(tid, top) {
+                        // Vassal fighting on the opposite side of its own liege in a foreign war
+                        bad += 1;
+                    }
+                }
+                bad
+            };
+            d.vassal_foreign_war_drift += check_side(&war.attackers, &war.defenders);
+            d.vassal_foreign_war_drift += check_side(&war.defenders, &war.attackers);
+        }
+        for &a in war.attackers.iter().chain(war.allies_atk.iter()) {
+            for &b in war.defenders.iter().chain(war.allies_def.iter()) {
+                if crate::war::have_active_truce(world, a, b) {
+                    d.war_score_desync_truce_overlap_or_revolt_12yr += 1;
+                }
+            }
+        }
+        for b in &war.battles {
+            if b.attacker_count == 0 || b.defender_count == 0 {
+                d.bloodless_battle_logs += 1;
+            }
+        }
+    }
+    for war in world.active_wars.iter().chain(world.past_wars.iter()) {
+        for snap in war
+            .attacker_names_snapshot
+            .iter()
+            .chain(war.defender_names_snapshot.iter())
+        {
+            if is_nameless(snap) || snap.to_ascii_lowercase().contains("a lost realm") {
+                d.nameless_entities_or_cultures += 1;
+            }
+        }
+    }
+    for siege in &world.sieges {
+        if !world.active_wars.iter().any(|w| w.id == siege.war_id)
+            || world.town(siege.town_id).is_some_and(|t| !t.alive)
+        {
+            d.siege_without_active_war += 1;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Audit Mythic Sites & Unique Mythic Artifacts (#19, #20)
+    // ------------------------------------------------------------------------
+    for site in &world.mythic_sites {
+        if let Some(tid) = site.controlling_town {
+            if let Some(town) = world.town(tid) {
+                // Only flag after a full year of control so newly claimed sites aren't false positives
+                if town.alive
+                    && world.clock.year >= town.founded_year.saturating_add(2)
+                    && world.clock.year >= 5
+                    && site.effect_ticks == 0
+                {
+                    d.decorative_only_mythic_sites += 1;
+                }
+            }
+        }
+    }
+    let mut mythic_kind_counts: BTreeMap<ArtifactKind, u32> = BTreeMap::new();
+    for art in &world.artifacts {
+        if art.kind.is_mythic() || art.is_mythic {
+            *mythic_kind_counts.entry(art.kind).or_insert(0) += 1;
+        }
+    }
+    for &cnt in mythic_kind_counts.values() {
+        if cnt > 1 {
+            d.duplicate_mythic_artifacts += cnt - 1;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Audit Chronicle Pluralization & Zero-Convert Spam (#30, zero_convert)
+    // ------------------------------------------------------------------------
+    let scan_start = world.chronicle.len().saturating_sub(200);
+    for entry in &world.chronicle[scan_start..] {
+        let low = entry.headline.to_ascii_lowercase();
+        if low.contains("won 0 converts") || low.contains("converted 0 ") {
+            d.zero_convert_chronicle_spam += 1;
+        }
+        if low.contains(" 1 towns")
+            || low.contains(" 1 raiders")
+            || low.contains(" 1 years")
+            || low.contains(" 1 ships")
+            || low.contains(" 1 soldiers")
+        {
+            d.contradictory_era_gear_milestone_step_or_weather += 1;
+        }
+    }
+
+    // #30 Milestones bounds & #31 Resolved preset sanity
+    if (world.milestones_count() as usize) > TOTAL_MILESTONES {
+        d.contradictory_era_gear_milestone_step_or_weather += 1;
+    }
+    if world.preset == WorldPreset::Random {
+        d.post_load_state_or_metadata_mismatch += 1;
+    }
+
+    // ------------------------------------------------------------------------
+    // Organic Liveness & Richness Metrics
+    // ------------------------------------------------------------------------
+    d.living_population = world.living_population() as u32;
+    d.living_towns = living_towns_count as u32;
+    d.historical_ruins = world.ruins.len() as u32;
+    d.starting_ancestral_cultures = world.counters.starting_ancestral_cultures;
+    d.living_cultures = world
+        .towns
+        .iter()
+        .filter(|t| t.alive)
+        .map(|t| t.culture_id)
+        .collect::<BTreeSet<_>>()
+        .len() as u32;
+    d.living_faiths = world
+        .towns
+        .iter()
+        .filter(|t| t.alive)
+        .filter_map(|t| t.faith_id)
+        .collect::<BTreeSet<_>>()
+        .len() as u32;
+    d.distinct_ways_of_life = ways_of_life_seen.len() as u32;
+    d.sacred_city_share_pct = if living_towns_count > 0 {
+        ((sacred_city_count * 100) / living_towns_count) as u8
+    } else {
+        0
+    };
+    d.highest_era_reached = world.highest_era() as u8;
+    d.de_jure_duchies_created = world.counters.de_jure_duchies_created;
+    d.de_jure_vassal_kingdoms_created = world.counters.de_jure_vassal_kingdoms_created;
+    d.de_jure_drifts_completed = world.counters.de_jure_drifts_completed;
+    d.de_jure_empires_cemented = world.counters.de_jure_empires_cemented;
+    d.ai_traitor_revocations = world.counters.ai_traitor_revocations;
+    d.personal_unions_formed = world.counters.personal_unions_formed;
+    d.active_ai_schemes = world
+        .schemes
+        .iter()
+        .filter(|s| s.active && Some(s.owner_id) != world.inhabited_person)
+        .count() as u32;
+    d.total_schemes_started = world.counters.total_schemes_started;
+    d.sieges_fallen = world.counters.sieges_fallen;
+    d.army_field_camps = world.counters.army_field_camps;
+    d.army_forages = world.counters.army_forages;
+    d.overseas_colonies_founded = world.counters.overseas_colonies_founded;
+    d.naval_battles_fought = world.counters.naval_battles_fought;
+    d.active_ships = world.ships.iter().filter(|s| s.active).count() as u32;
+    d.mythic_sites_placed = world.mythic_sites.len() as u32;
+    d.mythic_delves_completed = world.counters.mythic_delves_completed;
+    d.mythic_artifacts_unearthed = world
+        .artifacts
+        .iter()
+        .filter(|a| a.is_mythic || a.kind.is_mythic())
+        .count() as u32;
+    d.mythic_artifacts_changed_hands = world
+        .artifacts
+        .iter()
+        .filter(|a| a.is_mythic || a.kind.is_mythic())
+        .map(|a| a.times_changed_hands as u32)
+        .sum();
+    d.world_omens_fired = world.counters.world_omens_fired;
+    d.children_of_prophecy = world
+        .people
+        .iter()
+        .filter(|p| p.child_of_prophecy)
+        .count() as u32;
+    d.bloodlines_founded = world.bloodlines.len() as u32;
+    d.peacetime_gatherings_held = world.counters.peacetime_gatherings_held;
+    d.milestones_unlocked = world.milestones_count();
+    d.higher_gear_battles = world.counters.higher_gear_battles;
+    d.higher_gear_wins = world.counters.higher_gear_wins;
+    d.route_failure_rate_pct = if world.topology.route_cache.total_searches > 0 {
+        ((world.topology.route_cache.failed_searches * 100)
+            / world.topology.route_cache.total_searches)
+            .min(100) as u8
+    } else {
+        0
+    };
+    d.alliance_calls_honoured = world.counters.alliance_calls_honoured;
+    d.allied_armies_fought = world.counters.allied_armies_fought;
+    d.allied_siege_reliefs = world.counters.allied_siege_reliefs;
+    d.intra_realm_relief_shipments = world.counters.intra_realm_relief_shipments;
+    d.crown_infra_grants = world.counters.crown_infra_grants;
+    d.new_world_intra_colony_trades = world.counters.new_world_intra_colony_trades;
+    d.archipelago_colonies_by_y100 = world.counters.archipelago_colonies_by_y100;
+    d.higher_power_battles = world.counters.higher_power_battles;
+    d.higher_power_wins = world.counters.higher_power_wins;
+    d.higher_power_win_rate = if d.higher_power_battles > 0 {
+        (d.higher_power_wins as f32) / (d.higher_power_battles as f32)
+    } else {
+        0.0
+    };
+
     d
+}
+
+/// Formats a concise multi-line audit report listing any non-zero forbidden counters + liveness summary.
+pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
+    let mut lines = Vec::new();
+    let checks: [(&str, u32); 49] = [
+        ("water_walking_entities", d.water_walking_entities),
+        ("ships_blocked_by_islands", d.ships_blocked_by_islands),
+        ("landlocked_trade_ports", d.landlocked_trade_ports),
+        ("puddle_fishing_camps", d.puddle_fishing_camps),
+        ("in_field_walk_home_aborts", d.in_field_walk_home_aborts),
+        ("siege_breaches_by_civilians", d.siege_breaches_by_civilians),
+        ("stone_walls_without_masonry", d.stone_walls_without_masonry),
+        ("unresearched_market_buildings", d.unresearched_market_buildings),
+        ("unknown_cross_town_leaks", d.unknown_cross_town_leaks),
+        ("wrong_known_world_denominator", d.wrong_known_world_denominator),
+        ("early_archetypes_before_y20", d.early_archetypes_before_y20),
+        ("close_or_young_divergences", d.close_or_young_divergences),
+        ("nameless_entities_or_cultures", d.nameless_entities_or_cultures),
+        ("duplicate_hybrid_traditions", d.duplicate_hybrid_traditions),
+        (
+            "colony_dumped_while_empty_islands_exist",
+            d.colony_dumped_while_empty_islands_exist,
+        ),
+        (
+            "overseas_colony_zero_tech_or_no_pier",
+            d.overseas_colony_zero_tech_or_no_pier,
+        ),
+        ("amphibious_landed_inside_walls", d.amphibious_landed_inside_walls),
+        (
+            "amphibious_siege_without_blockade",
+            d.amphibious_siege_without_blockade,
+        ),
+        ("decorative_only_mythic_sites", d.decorative_only_mythic_sites),
+        ("duplicate_mythic_artifacts", d.duplicate_mythic_artifacts),
+        ("living_ashes_relics", d.living_ashes_relics),
+        ("imprisoned_own_faith_leader", d.imprisoned_own_faith_leader),
+        (
+            "self_vassal_or_stale_vassal_king_titles",
+            d.self_vassal_or_stale_vassal_king_titles,
+        ),
+        (
+            "crown_domain_and_vassal_conflict",
+            d.crown_domain_and_vassal_conflict,
+        ),
+        ("archon_or_ruler_misclassified_bar", d.archon_or_ruler_misclassified_bar),
+        (
+            "ruler_or_priest_doing_tenant_labor",
+            d.ruler_or_priest_doing_tenant_labor,
+        ),
+        ("exiled_inside_banishing_town", d.exiled_inside_banishing_town),
+        (
+            "boom_during_crisis_or_wrong_econ_cause",
+            d.boom_during_crisis_or_wrong_econ_cause,
+        ),
+        (
+            "war_score_desync_truce_overlap_or_revolt_12yr",
+            d.war_score_desync_truce_overlap_or_revolt_12yr,
+        ),
+        (
+            "contradictory_era_gear_milestone_step_or_weather",
+            d.contradictory_era_gear_milestone_step_or_weather,
+        ),
+        (
+            "post_load_state_or_metadata_mismatch",
+            d.post_load_state_or_metadata_mismatch,
+        ),
+        ("orphaned_dangling_ids", d.orphaned_dangling_ids),
+        ("headless_realms", d.headless_realms),
+        ("dual_capital_rulers", d.dual_capital_rulers),
+        ("multi_faction_members", d.multi_faction_members),
+        ("child_illegal_actions", d.child_illegal_actions),
+        ("bloodless_conquest_adventures", d.bloodless_conquest_adventures),
+        ("truce_violations", d.truce_violations),
+        ("slain_and_captured_same_person", d.slain_and_captured_same_person),
+        ("bloodless_battle_logs", d.bloodless_battle_logs),
+        ("zero_convert_chronicle_spam", d.zero_convert_chronicle_spam),
+        (
+            "uninitialized_year1_zero_pop_towns",
+            d.uninitialized_year1_zero_pop_towns,
+        ),
+        ("illegal_town_independence", d.illegal_town_independence),
+        ("war_score_100_snapback", d.war_score_100_snapback),
+        ("siege_without_active_war", d.siege_without_active_war),
+        ("adult_under_child_regent", d.adult_under_child_regent),
+        ("traitor_remains_heir", d.traitor_remains_heir),
+        ("peace_driver_while_at_war", d.peace_driver_while_at_war),
+        ("vassal_foreign_war_drift", d.vassal_foreign_war_drift),
+    ];
+
+    lines.push(format!(
+        "Total forbidden violations (across {} invariants): {}",
+        checks.len(),
+        d.total_forbidden_violations()
+    ));
+    for (name, val) in checks {
+        if val > 0 {
+            lines.push(format!("  FAIL {}: {}", name, val));
+        }
+    }
+    lines.push(format!(
+        "Liveness: pop={} towns={} ruins={} cultures={} (start={}) faiths={} ways={} (sacred={}%)",
+        d.living_population,
+        d.living_towns,
+        d.historical_ruins,
+        d.living_cultures,
+        d.starting_ancestral_cultures,
+        d.living_faiths,
+        d.distinct_ways_of_life,
+        d.sacred_city_share_pct
+    ));
+    lines.push(format!(
+        "History/War/Sea: era={} milestones={}/7 duchies={} empires={} revocations={} PUs={} schemes={}/{} sieges={} camps={} forages={} colonies={} naval={} ships={}",
+        d.highest_era_reached,
+        d.milestones_unlocked,
+        d.de_jure_duchies_created,
+        d.de_jure_empires_cemented,
+        d.ai_traitor_revocations,
+        d.personal_unions_formed,
+        d.active_ai_schemes,
+        d.total_schemes_started,
+        d.sieges_fallen,
+        d.army_field_camps,
+        d.army_forages,
+        d.overseas_colonies_founded,
+        d.naval_battles_fought,
+        d.active_ships
+    ));
+    lines.push(format!(
+        "Allies/Empire: calls={} allied_fights={} reliefs={} intra_relief={} infra_grants={} nw_trades={} arch_y100={} hi_power_wr={:.1}% ({}/{})",
+        d.alliance_calls_honoured,
+        d.allied_armies_fought,
+        d.allied_siege_reliefs,
+        d.intra_realm_relief_shipments,
+        d.crown_infra_grants,
+        d.new_world_intra_colony_trades,
+        d.archipelago_colonies_by_y100,
+        d.higher_power_win_rate * 100.0,
+        d.higher_power_wins,
+        d.higher_power_battles
+    ));
+    lines.push(format!(
+        "Mystic/Gear: sites={} delves={} mythic_arts={} (changed={}) omens={} prophecy={} bloodlines={} gatherings={} gear_wins={}/{} route_fail={}%",
+        d.mythic_sites_placed,
+        d.mythic_delves_completed,
+        d.mythic_artifacts_unearthed,
+        d.mythic_artifacts_changed_hands,
+        d.world_omens_fired,
+        d.children_of_prophecy,
+        d.bloodlines_founded,
+        d.peacetime_gatherings_held,
+        d.higher_gear_wins,
+        d.higher_gear_battles,
+        d.route_failure_rate_pct
+    ));
+    lines.join("\n")
+}
+
+// ============================================================================
+// Geometry & String Audit Helpers
+// ============================================================================
+
+fn is_nameless(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("nameless")
+        || t.eq_ignore_ascii_case("unknown")
+        || t.eq_ignore_ascii_case("unnamed")
+}
+
+fn is_walkable_tile(world: &SimWorld, (x, y): (u16, u16)) -> bool {
+    if !world.in_bounds(x as i32, y as i32) {
+        return false;
+    }
+    let tile = world.tile(x, y);
+    tile.terrain.is_walkable_land()
+        || matches!(tile.bridge, BridgeMaterial::Timber | BridgeMaterial::StoneArch)
+}
+
+fn is_navigable_water_tile(world: &SimWorld, (x, y): (u16, u16)) -> bool {
+    if !world.in_bounds(x as i32, y as i32) {
+        return false;
+    }
+    let tile = world.tile(x, y);
+    tile.terrain.is_navigable_sea() || tile.terrain.is_water()
+}
+
+fn has_ocean_within_radius(world: &SimWorld, (cx, cy): (u16, u16), radius: i32) -> bool {
+    let min_x = (cx as i32 - radius).max(0) as u16;
+    let max_x = (cx as i32 + radius).min(world.width.saturating_sub(1) as i32) as u16;
+    let min_y = (cy as i32 - radius).max(0) as u16;
+    let max_y = (cy as i32 + radius).min(world.height.saturating_sub(1) as i32) as u16;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let idx = world.tile_idx(x, y);
+            let wb = world.topology.water_body_id.get(idx).copied().unwrap_or(0) as usize;
+            if wb > 0 && world.topology.is_ocean.get(wb).copied().unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_fishing_water_within_radius(world: &SimWorld, (cx, cy): (u16, u16), radius: i32) -> bool {
+    let min_x = (cx as i32 - radius).max(0) as u16;
+    let max_x = (cx as i32 + radius).min(world.width.saturating_sub(1) as i32) as u16;
+    let min_y = (cy as i32 - radius).max(0) as u16;
+    let max_y = (cy as i32 + radius).min(world.height.saturating_sub(1) as i32) as u16;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let tile = world.tile(x, y);
+            if tile.terrain == TerrainKind::River {
+                return true;
+            }
+            let idx = world.tile_idx(x, y);
+            let wb = world.topology.water_body_id.get(idx).copied().unwrap_or(0) as usize;
+            if wb > 0 {
+                let ocean = world.topology.is_ocean.get(wb).copied().unwrap_or(false);
+                let lake_or_river = world
+                    .topology
+                    .is_lake_or_river
+                    .get(wb)
+                    .copied()
+                    .unwrap_or(false);
+                if ocean || lake_or_river {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

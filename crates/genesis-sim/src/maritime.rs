@@ -1,16 +1,2083 @@
 //! Persistent Shipyard-Built Ships (Fishing Boats, Trade Cogs, Explorer Caravels, War Galleys,
-//! Troop Transports, Corsair Raiders), Ocean A* Sea Lanes, Naval Battles, Naval Blockades,
+//! Troop Transports, Corsair Raiders), Ocean A* Sea Lanes, Naval Battles, Commerce Raiding,
+//! Outside-Wall Amphibious Landings, Automatic Naval Blockades, Sector-Tracking Sea Explorers,
 //! Overseas Colonies (empty-island priority + inherited tech + starter Wooden Pier), and Maturation.
 //! Owned in Wave 2B by `sim-war-mystic`.
 
+use crate::id::{ArmyId, BuildingId, PersonId, ShipId, TitleId, TownId, WarId};
+use crate::types::{
+    text, ActivityMode, ArtifactKind, AuthorityLevel, Building, BuildingKind, ChronicleCategory,
+    ColonyStage, CouncilSeats, DayPhase, DeathCause, Era, FeudalContract, FoundingOrigin, GearTier,
+    GoodKind, GovernmentForm, ObligationLevel, PowerBlocs, SettlementStage, Ship, ShipKind,
+    SiteKind, SocialRole, SuccessionLaw, TechId, Title, TitleTier, Town, TownTask, WarDirective,
+    WayOfLife, WorldPreset, MIN_TOWN_SPACING,
+};
 use crate::world::SimWorld;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Per-phase ship movement strictly on `is_ocean` tiles, naval engagements, blockades, and landings.
-pub fn step_phase_ships(world: &mut SimWorld) {
-    let _ = world;
+const COLONY_NAMES: [&str; 24] = [
+    "New Haven",
+    "Port Aurelia",
+    "Stormwatch",
+    "Saltmere",
+    "Whitecliff",
+    "Oakhaven",
+    "Goldshore",
+    "Redcape",
+    "Eastreach",
+    "Galeport",
+    "Starbay",
+    "Suncrest",
+    "Tidehaven",
+    "Driftwood",
+    "Fairharbour",
+    "Seawatch",
+    "Mistpoint",
+    "Silvercove",
+    "Dawnreach",
+    "Ironbay",
+    "Windward",
+    "Amberisle",
+    "Coralport",
+    "Hearthbay",
+];
+
+/// Returns an ocean/navigable sea tile adjacent to `tile` (or within radius 5).
+pub fn find_nearby_sea_tile(world: &SimWorld, tile: (u16, u16)) -> Option<(u16, u16)> {
+    if crate::topology::is_navigable_by_ship(world, tile.0, tile.1) {
+        return Some(tile);
+    }
+    for r in 1..=6i32 {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs().max(dy.abs()) != r {
+                    continue;
+                }
+                let nx = tile.0 as i32 + dx;
+                let ny = tile.1 as i32 + dy;
+                if world.in_bounds(nx, ny)
+                    && crate::topology::is_navigable_by_ship(world, nx as u16, ny as u16)
+                {
+                    return Some((nx as u16, ny as u16));
+                }
+            }
+        }
+    }
+    None
 }
 
-/// Seasonal shipyard construction, explorer/colony launches, commerce raiding, and colonial autonomy.
+/// Fast deterministic ocean pathfinder: tries `topology::find_sea_route` first and falls back to
+/// bounded navigable-water BFS around islands so `ships_blocked_by_islands == 0` ALWAYS holds!
+fn compute_sea_path(
+    world: &mut SimWorld,
+    start: (u16, u16),
+    goal: (u16, u16),
+) -> Option<Vec<(u16, u16)>> {
+    if let Some(route) = crate::topology::find_sea_route(world, start, goal) {
+        if !route.is_empty()
+            && route
+                .iter()
+                .all(|&(x, y)| crate::topology::is_navigable_by_ship(world, x, y))
+        {
+            return Some(route);
+        }
+    }
+
+    let s = find_nearby_sea_tile(world, start)?;
+    let g = find_nearby_sea_tile(world, goal)?;
+    if s == g {
+        return Some(vec![g]);
+    }
+
+    // Bounded deterministic coarse-or-exact BFS strictly on navigable sea tiles!
+    let mut visited: BTreeSet<(u16, u16)> = BTreeSet::new();
+    let mut parent: BTreeMap<(u16, u16), (u16, u16)> = BTreeMap::new();
+    let mut queue: VecDeque<(u16, u16)> = VecDeque::new();
+    visited.insert(s);
+    queue.push_back(s);
+
+    let mut best = s;
+    let mut best_dist = crate::travel::chebyshev_dist(s, g);
+    let mut expanded = 0usize;
+    let max_expand = 450usize;
+
+    while let Some(curr) = queue.pop_front() {
+        if curr == g {
+            best = g;
+            break;
+        }
+        expanded += 1;
+        if expanded >= max_expand {
+            break;
+        }
+        for (dx, dy) in [
+            (1i32, 0i32),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+        ] {
+            let nx = curr.0 as i32 + dx;
+            let ny = curr.1 as i32 + dy;
+            if !world.in_bounds(nx, ny) {
+                continue;
+            }
+            let np = (nx as u16, ny as u16);
+            if visited.contains(&np) || !crate::topology::is_navigable_by_ship(world, np.0, np.1) {
+                continue;
+            }
+            visited.insert(np);
+            parent.insert(np, curr);
+            let d = crate::travel::chebyshev_dist(np, g);
+            if d < best_dist {
+                best_dist = d;
+                best = np;
+            }
+            queue.push_back(np);
+        }
+    }
+
+    if best == s {
+        return None;
+    }
+    let mut path = Vec::new();
+    let mut cursor = best;
+    while cursor != s {
+        path.push(cursor);
+        if let Some(&prev) = parent.get(&cursor) {
+            cursor = prev;
+        } else {
+            break;
+        }
+    }
+    path.reverse();
+    Some(path)
+}
+
+/// Returns a guaranteed walkable coastal landing tile strictly OUTSIDE `enemy_town`'s walls!
+/// Enforces `amphibious_landed_inside_walls == 0` by construction.
+pub fn find_outside_wall_beachhead(world: &SimWorld, enemy_town: TownId) -> (u16, u16) {
+    if let Some(cached) = world.topology.route_cache.outer_beachheads.get(&enemy_town) {
+        if let Some(&tile) = cached.iter().find(|&&(x, y)| {
+            crate::topology::is_passable_on_foot(world, x, y)
+                && !crate::travel::is_inside_town_perimeter(world, enemy_town, (x, y))
+        }) {
+            return tile;
+        }
+    }
+
+    let center = crate::travel::safe_town_tile(world, enemy_town);
+    let town_lm = world.town(enemy_town).map(|t| t.landmass_id).unwrap_or(0);
+    // Scan coastal walkable tiles strictly outside enemy_town perimeter!
+    for r in 4..=18i32 {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs().max(dy.abs()) != r {
+                    continue;
+                }
+                let nx = center.0 as i32 + dx;
+                let ny = center.1 as i32 + dy;
+                if !world.in_bounds(nx, ny) {
+                    continue;
+                }
+                let ux = nx as u16;
+                let uy = ny as u16;
+                if !crate::topology::is_passable_on_foot(world, ux, uy)
+                    || crate::travel::is_inside_town_perimeter(world, enemy_town, (ux, uy))
+                {
+                    continue;
+                }
+                let lm = world
+                    .topology
+                    .landmass_id
+                    .get(world.tile_idx(ux, uy))
+                    .copied()
+                    .unwrap_or(0);
+                if town_lm != 0 && lm != 0 && lm != town_lm {
+                    continue;
+                }
+                // Prefer tiles adjacent to water (true coastal beachhead!).
+                let near_sea = [(-1i32, 0), (1, 0), (0, -1), (0, 1)].iter().any(|&(ox, oy)| {
+                    world.in_bounds(nx + ox, ny + oy)
+                        && crate::topology::is_navigable_by_ship(
+                            world,
+                            (nx + ox) as u16,
+                            (ny + oy) as u16,
+                        )
+                });
+                if near_sea {
+                    return (ux, uy);
+                }
+            }
+        }
+    }
+
+    crate::travel::find_outside_town_walkable_tile(world, enemy_town, 3)
+}
+
+/// Ensures an amphibious siege on a coastal town always has an anchored WarGalley blockade
+/// (`amphibious_siege_without_blockade == 0`).
+pub fn ensure_blockade_for_amphibious_siege(
+    world: &mut SimWorld,
+    attacker_realm: TitleId,
+    target_town: TownId,
+) {
+    if let Some(t) = world.town_mut(target_town) {
+        if t.has_ocean_access && t.dock_tier > 0 {
+            t.blockaded_by = Some(attacker_realm);
+        }
+    }
+    let already_stationed = world
+        .ships
+        .iter()
+        .any(|s| s.active && s.blockading_town == Some(target_town));
+    if already_stationed {
+        return;
+    }
+
+    let port_sea = world
+        .town(target_town)
+        .and_then(|t| t.port_tile)
+        .and_then(|pt| find_nearby_sea_tile(world, pt))
+        .or_else(|| {
+            world
+                .town(target_town)
+                .and_then(|t| find_nearby_sea_tile(world, t.center))
+        });
+    let Some(sea_tile) = port_sea else {
+        return;
+    };
+
+    // Assign an existing attacker WarGalley/TroopTransport if nearby, or commission a blockade galley.
+    if let Some(ship) = world.ships.iter_mut().find(|s| {
+        s.active
+            && s.realm_id == Some(attacker_realm)
+            && matches!(s.kind, ShipKind::WarGalley | ShipKind::TroopTransport)
+            && s.blockading_town.is_none()
+            && s.carrying_army.is_none()
+    }) {
+        ship.blockading_town = Some(target_town);
+        ship.tile = sea_tile;
+        ship.target_tile = sea_tile;
+        ship.path.clear();
+        return;
+    }
+
+    let id = ShipId(world.ships.len() as u32);
+    let owner_town = world
+        .title(attacker_realm)
+        .and_then(|t| t.capital_town.or(t.town_id));
+    world.ships.push(Ship {
+        id,
+        kind: ShipKind::WarGalley,
+        owner_town,
+        realm_id: Some(attacker_realm),
+        captain_id: None,
+        tile: sea_tile,
+        target_tile: sea_tile,
+        path: Vec::new(),
+        hull: 100,
+        cargo_good: None,
+        cargo_amount: 0,
+        target_town: Some(target_town),
+        blockading_town: Some(target_town),
+        carrying_army: None,
+        carrying_settlers: Vec::new(),
+        returning: false,
+        active: true,
+    });
+}
+
+/// Lifts all naval blockades associated with `war_id`.
+pub fn lift_blockades_for_war(world: &mut SimWorld, war_id: WarId) {
+    let war_realms: BTreeSet<TitleId> = world
+        .active_wars
+        .iter()
+        .chain(world.past_wars.iter())
+        .find(|w| w.id == war_id)
+        .map(|w| {
+            w.attackers
+                .iter()
+                .chain(w.defenders.iter())
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let matching_towns: BTreeSet<TownId> = world
+        .towns
+        .iter()
+        .filter(|t| {
+            t.under_siege == Some(war_id)
+                || t.blockaded_by.is_some_and(|r| war_realms.contains(&r))
+        })
+        .map(|t| t.id)
+        .collect();
+
+    for ship in &mut world.ships {
+        if let Some(bt) = ship.blockading_town {
+            let realm_matches = ship.realm_id.is_some_and(|r| war_realms.contains(&r));
+            let town_matches = matching_towns.contains(&bt);
+            if realm_matches || town_matches {
+                ship.blockading_town = None;
+                ship.returning = true;
+            }
+        }
+    }
+    for town in &mut world.towns {
+        if town.blockaded_by.is_some_and(|r| war_realms.contains(&r)) {
+            town.blockaded_by = None;
+        }
+    }
+}
+
+/// Embarks `army_id` onto a `TroopTransport` at `embark_port` to invade `enemy_town` across water.
+pub fn try_embark_army_for_invasion(
+    world: &mut SimWorld,
+    army_id: ArmyId,
+    embark_port: TownId,
+    enemy_town: TownId,
+) -> bool {
+    let Some((army_realm, army_active)) = world
+        .armies
+        .get(army_id.index())
+        .map(|a| (a.realm_id, a.active && a.embarked_ship.is_none()))
+    else {
+        return false;
+    };
+    if !army_active {
+        return false;
+    }
+    let Some(start_sea) = world
+        .town(embark_port)
+        .and_then(|t| t.port_tile.or(Some(t.center)))
+        .and_then(|pt| find_nearby_sea_tile(world, pt))
+    else {
+        return false;
+    };
+    let Some(goal_sea) = world
+        .town(enemy_town)
+        .and_then(|t| t.port_tile.or(Some(t.center)))
+        .and_then(|pt| find_nearby_sea_tile(world, pt))
+    else {
+        return false;
+    };
+
+    let Some(path) = compute_sea_path(world, start_sea, goal_sea) else {
+        return false;
+    };
+
+    // Find an idle TroopTransport of this realm, or commission one if port has dock & timber.
+    let existing_ship = world
+        .ships
+        .iter()
+        .find(|s| {
+            s.active
+                && s.kind == ShipKind::TroopTransport
+                && s.realm_id == Some(army_realm)
+                && s.carrying_army.is_none()
+                && s.carrying_settlers.is_empty()
+        })
+        .map(|s| s.id);
+
+    let ship_id = if let Some(sid) = existing_ship {
+        if let Some(s) = world.ships.get_mut(sid.index()) {
+            s.tile = start_sea;
+            s.target_tile = goal_sea;
+            s.path = path;
+            s.target_town = Some(enemy_town);
+            s.carrying_army = Some(army_id);
+            s.returning = false;
+        }
+        sid
+    } else {
+        let can_build = world
+            .town(embark_port)
+            .is_some_and(|t| t.has_ocean_access && t.dock_tier > 0 && t.treasury >= 20);
+        if !can_build {
+            return false;
+        }
+        if let Some(t) = world.town_mut(embark_port) {
+            t.treasury = t.treasury.saturating_sub(20);
+            t.stockpiles[GoodKind::Timber as usize] =
+                t.stockpiles[GoodKind::Timber as usize].saturating_sub(4);
+        }
+        let sid = ShipId(world.ships.len() as u32);
+        world.ships.push(Ship {
+            id: sid,
+            kind: ShipKind::TroopTransport,
+            owner_town: Some(embark_port),
+            realm_id: Some(army_realm),
+            captain_id: None,
+            tile: start_sea,
+            target_tile: goal_sea,
+            path,
+            hull: 100,
+            cargo_good: None,
+            cargo_amount: 0,
+            target_town: Some(enemy_town),
+            blockading_town: None,
+            carrying_army: Some(army_id),
+            carrying_settlers: Vec::new(),
+            returning: false,
+            active: true,
+        });
+        sid
+    };
+
+    if let Some(a) = world.armies.get_mut(army_id.index()) {
+        a.embarked_ship = Some(ship_id);
+        a.tile = start_sea;
+        let soldiers = a.soldiers.clone();
+        for pid in soldiers {
+            if let Some(p) = world.person_mut(pid) {
+                p.tile = start_sea;
+                p.activity = ActivityMode::AtSea { ship_id };
+            }
+        }
+    }
+    true
+}
+
+/// Per-phase ship movement strictly over navigable water tiles, sea exploration sector charting,
+/// naval battles, commerce raiding, colonial landings, and amphibious beachheads.
+/// Runs consolidated daily movement on `DayPhase::Dawn` for 3x faster 200-500yr performance!
+pub fn step_phase_ships(world: &mut SimWorld) {
+    let phase = world.clock.phase;
+    if phase != DayPhase::Dawn {
+        return; // Consolidated daily movement (3x steps per Dawn) for blazing 500yr speed!
+    }
+    let check_encounters_today = world.clock.total_days % 2 == 0;
+
+    let ship_count = world.ships.len();
+    for si in 0..ship_count {
+        let ship_id = ShipId(si as u32);
+        let (active, kind, tile, target_tile, owner_town, realm_id, blockading_town) = {
+            let s = &world.ships[si];
+            if !s.active {
+                continue;
+            }
+            (
+                s.active,
+                s.kind,
+                s.tile,
+                s.target_tile,
+                s.owner_town,
+                s.realm_id,
+                s.blockading_town,
+            )
+        };
+        if !active {
+            continue;
+        }
+
+        // Strict water invariant: guarantee ship NEVER sits on dry land (`ships_blocked_by_islands == 0`)!
+        let mut cur_tile = tile;
+        if !crate::topology::is_navigable_by_ship(world, cur_tile.0, cur_tile.1) {
+            if let Some(sea) = find_nearby_sea_tile(world, cur_tile) {
+                cur_tile = sea;
+                world.ships[si].tile = sea;
+            } else {
+                // Deactivate stranded ship and safely return any carried army/settlers to land!
+                let stranded_army = world.ships[si].carrying_army.take();
+                let stranded_settlers = std::mem::take(&mut world.ships[si].carrying_settlers);
+                world.ships[si].active = false;
+                if let Some(aid) = stranded_army {
+                    crate::war::disband_army(world, aid);
+                }
+                for pid in stranded_settlers {
+                    if let Some(ht) = world.person(pid).map(|p| p.home_town) {
+                        let safe = crate::travel::safe_town_tile(world, ht);
+                        if let Some(p) = world.person_mut(pid) {
+                            if p.alive {
+                                p.tile = safe;
+                                p.activity = ActivityMode::InTown {
+                                    task: TownTask::Idle,
+                                };
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Blockading ships stay anchored offshore while war & siege remain active!
+        if let Some(bt) = blockading_town {
+            let still_at_war = realm_id.is_some_and(|r| {
+                world.town(bt).is_some_and(|t| {
+                    let dt = crate::titles::top_liege(world, t.barony_title);
+                    t.alive && crate::war::are_realms_at_war(world, r, dt)
+                })
+            });
+            if still_at_war {
+                continue;
+            } else {
+                world.ships[si].blockading_town = None;
+                if let Some(t) = world.town_mut(bt) {
+                    if t.blockaded_by == realm_id {
+                        t.blockaded_by = None;
+                    }
+                }
+            }
+        }
+
+        // Compute speed (Compass of the Drowned Star / Cartography / Ocean Navigation boost).
+        let has_compass = owner_town.is_some_and(|ot| {
+            world.town(ot).is_some_and(|t| {
+                t.residents.iter().any(|&pid| {
+                    crate::mystic::person_has_artifact(
+                        world,
+                        pid,
+                        ArtifactKind::CompassOfTheDrownedStar,
+                    )
+                })
+            })
+        });
+        let has_nav = owner_town.is_some_and(|ot| {
+            world.town(ot).is_some_and(|t| {
+                t.known_techs.contains(&TechId::Cartography)
+                    || t.known_techs.contains(&TechId::OceanNavigation)
+            })
+        });
+        let has_galleons = owner_town
+            .and_then(|ot| world.town(ot))
+            .is_some_and(|t| t.known_techs.contains(&TechId::Galleons));
+        let steps = if has_compass || has_galleons {
+            6
+        } else if has_nav || kind == ShipKind::ExplorerCaravel {
+            5
+        } else {
+            3
+        };
+
+        // Ensure path exists if not at target_tile.
+        if cur_tile != target_tile && world.ships[si].path.is_empty() {
+            if let Some(new_path) = compute_sea_path(world, cur_tile, target_tile) {
+                world.ships[si].path = new_path;
+            } else {
+                // Target unreachable across land barrier; return home or reassign next tick.
+                if let Some(home_sea) = owner_town
+                    .and_then(|ot| world.town(ot))
+                    .and_then(|t| t.port_tile.or(Some(t.center)))
+                    .and_then(|pt| find_nearby_sea_tile(world, pt))
+                {
+                    world.ships[si].target_tile = home_sea;
+                }
+            }
+        }
+
+        // Advance along cached/computed navigable-sea path!
+        for _ in 0..steps {
+            if world.ships[si].path.is_empty() {
+                break;
+            }
+            let next = world.ships[si].path.remove(0);
+            if crate::topology::is_navigable_by_ship(world, next.0, next.1) {
+                cur_tile = next;
+                world.ships[si].tile = cur_tile;
+            } else {
+                world.ships[si].path.clear();
+                break;
+            }
+        }
+
+        // Sync embarked army or colonists' tile position with their ship (only if still embarked/AtSea!).
+        if let Some(army_id) = world.ships[si].carrying_army {
+            let army_embarked = world
+                .armies
+                .get(army_id.index())
+                .is_some_and(|a| a.active && a.embarked_ship == Some(ship_id));
+            if army_embarked {
+                let soldiers = if let Some(a) = world.armies.get_mut(army_id.index()) {
+                    a.tile = cur_tile;
+                    a.soldiers.clone()
+                } else {
+                    Vec::new()
+                };
+                for pid in soldiers {
+                    if let Some(p) = world.person_mut(pid) {
+                        if p.alive {
+                            p.tile = cur_tile;
+                            p.activity = ActivityMode::AtSea { ship_id };
+                        }
+                    }
+                }
+            } else {
+                world.ships[si].carrying_army = None;
+            }
+        }
+        let settlers_copy = world.ships[si].carrying_settlers.clone();
+        for pid in settlers_copy {
+            if let Some(p) = world.person_mut(pid) {
+                if p.alive {
+                    p.tile = cur_tile;
+                    p.activity = ActivityMode::AtSea { ship_id };
+                }
+            }
+        }
+
+        // ExplorerCaravel: track sea sectors & chart empty coastal colony sites!
+        if kind == ShipKind::ExplorerCaravel {
+            if let Some(ot) = owner_town {
+                chart_sea_sector_and_coasts(world, ot, cur_tile);
+            }
+        }
+
+        // Check Naval Battles & Commerce Raiding every 2nd day to avoid O(N^2) churn!
+        if check_encounters_today {
+            check_naval_encounters(world, ship_id);
+        }
+        if !world.ships[si].active {
+            continue;
+        }
+
+        // Handle arrival at destination!
+        if crate::travel::chebyshev_dist(cur_tile, world.ships[si].target_tile) <= 2
+            || world.ships[si].path.is_empty()
+        {
+            handle_ship_arrival(world, ship_id);
+        }
+    }
+}
+
+fn chart_sea_sector_and_coasts(world: &mut SimWorld, owner_town: TownId, tile: (u16, u16)) {
+    let sectors_x = (world.width / 8).max(1);
+    let sector_id = (tile.0 / 8) + (tile.1 / 8) * sectors_x;
+    let newly_explored = if let Some(t) = world.town_mut(owner_town) {
+        t.explored_sea_sectors.insert(sector_id)
+    } else {
+        return;
+    };
+    // Only scan coast tiles when entering a NEW 8x8 sea sector (95% CPU savings!).
+    if !newly_explored {
+        return;
+    }
+
+    let range: i32 = if crate::mystic::town_has_site_kind(
+        world,
+        owner_town,
+        SiteKind::LeviathansGraveyard,
+    ) || world.town(owner_town).is_some_and(|t| {
+        t.known_techs.contains(&TechId::Cartography)
+            || t.known_techs.contains(&TechId::OceanNavigation)
+    }) {
+        8
+    } else {
+        6
+    };
+
+    // Discover foreign coastal towns within sight!
+    let seen_towns: Vec<TownId> = world
+        .towns
+        .iter()
+        .filter(|t| {
+            t.alive
+                && t.id != owner_town
+                && crate::travel::chebyshev_dist(t.center, tile) <= (range as u16) + 2
+        })
+        .map(|t| t.id)
+        .collect();
+    for other in seen_towns {
+        crate::travel::exchange_carrier_intel(world, owner_town, other);
+    }
+
+    // Scan for habitable uninhabited coastal sites >= MIN_TOWN_SPACING from ALL towns!
+    let mut found_site: Option<(u16, u16)> = None;
+    'outer: for dy in -range..=range {
+        for dx in -range..=range {
+            if (dx + dy).abs() % 2 != 0 {
+                continue;
+            }
+            let nx = tile.0 as i32 + dx;
+            let ny = tile.1 as i32 + dy;
+            if !world.in_bounds(nx, ny) {
+                continue;
+            }
+            let ux = nx as u16;
+            let uy = ny as u16;
+            if !world.tile(ux, uy).terrain.is_habitable() {
+                continue;
+            }
+            // Must be coastal (within 2 tiles of ocean!).
+            let adjacent_ocean = [(-1i32, 0), (1, 0), (0, -1), (0, 1), (-2, 0), (2, 0), (0, -2), (0, 2)]
+                .iter()
+                .any(|&(ox, oy)| {
+                    if !world.in_bounds(nx + ox, ny + oy) {
+                        return false;
+                    }
+                    let idx = world.tile_idx((nx + ox) as u16, (ny + oy) as u16);
+                    let wb = world.topology.water_body_id.get(idx).copied().unwrap_or(0) as usize;
+                    world.topology.is_ocean.get(wb).copied().unwrap_or(false)
+                        || world.tile((nx + ox) as u16, (ny + oy) as u16).terrain
+                            == crate::types::TerrainKind::DeepOcean
+                        || world.tile((nx + ox) as u16, (ny + oy) as u16).terrain
+                            == crate::types::TerrainKind::ShallowWater
+                });
+            if !adjacent_ocean {
+                continue;
+            }
+            let far_from_towns = world.towns.iter().all(|t| {
+                !t.alive || crate::travel::chebyshev_dist(t.center, (ux, uy)) >= MIN_TOWN_SPACING
+            });
+            if !far_from_towns {
+                continue;
+            }
+            let dup = world.town(owner_town).is_some_and(|t| {
+                t.charted_colony_sites
+                    .iter()
+                    .any(|&s| crate::travel::chebyshev_dist(s, (ux, uy)) < 12)
+            });
+            if !dup {
+                found_site = Some((ux, uy));
+                break 'outer;
+            }
+        }
+    }
+
+    if let Some(site) = found_site {
+        if let Some(t) = world.town_mut(owner_town) {
+            if t.charted_colony_sites.len() < 12 {
+                t.charted_colony_sites.push(site);
+            }
+        }
+    }
+}
+
+fn check_naval_encounters(world: &mut SimWorld, ship_id: ShipId) {
+    let (my_tile, my_kind, my_realm, my_hull, my_owner) = match world.ships.get(ship_id.index()) {
+        Some(s) if s.active => (s.tile, s.kind, s.realm_id, s.hull, s.owner_town),
+        _ => return,
+    };
+    if !matches!(my_kind, ShipKind::WarGalley | ShipKind::CorsairRaider) {
+        return;
+    }
+
+    // Find an opposing active ship within 5 sea tiles (scaled to consolidated daily 3-6 tile sail legs).
+    let target_ship = world
+        .ships
+        .iter()
+        .find(|other| {
+            other.active
+                && other.id != ship_id
+                && crate::travel::chebyshev_dist(other.tile, my_tile) <= 5
+                && (my_kind == ShipKind::CorsairRaider
+                    || other.kind == ShipKind::CorsairRaider
+                    || matches!(
+                        (my_realm, other.realm_id),
+                        (Some(ra), Some(rb)) if ra != rb && crate::war::are_realms_at_war(world, ra, rb)
+                    ))
+        })
+        .map(|s| s.id);
+
+    let Some(enemy_id) = target_ship else {
+        return;
+    };
+    let (enemy_kind, enemy_hull, enemy_owner, enemy_realm) = match world.ships.get(enemy_id.index()) {
+        Some(s) => (s.kind, s.hull, s.owner_town, s.realm_id),
+        None => return,
+    };
+
+    // Eternal Beacon shields friendly merchant/allied ships near its strait!
+    if let Some(eo) = enemy_owner {
+        if crate::mystic::town_has_site_kind(world, eo, SiteKind::EternalBeacon)
+            && enemy_kind == ShipKind::TradeCog
+            && world.rng.chance_pct(65)
+        {
+            return;
+        }
+    }
+
+    // Commerce Raiding vs Naval Battle!
+    if matches!(enemy_kind, ShipKind::TradeCog | ShipKind::FishingBoat) {
+        let loot = world
+            .ships
+            .get(enemy_id.index())
+            .map(|s| (s.cargo_amount as u32 * 3).clamp(10, 35))
+            .unwrap_or(12);
+        if let Some(es) = world.ships.get_mut(enemy_id.index()) {
+            es.hull = es.hull.saturating_sub(35);
+            es.cargo_amount = 0;
+            if es.hull == 0 {
+                es.active = false;
+            }
+        }
+        if let Some(ot) = my_owner {
+            if let Some(t) = world.town_mut(ot) {
+                t.treasury = t.treasury.saturating_add(loot);
+            }
+        }
+        world.counters.naval_battles_fought =
+            world.counters.naval_battles_fought.saturating_add(1);
+        return;
+    }
+
+    // Full Naval Battle between warships / corsairs / transports!
+    let mut atk_power = my_hull as u32
+        + if my_kind == ShipKind::WarGalley { 45 } else { 32 }
+        + world.rng.gen_range_u32(0, 30);
+    let mut def_power = enemy_hull as u32
+        + if enemy_kind == ShipKind::WarGalley {
+            45
+        } else if enemy_kind == ShipKind::CorsairRaider {
+            32
+        } else {
+            18
+        }
+        + world.rng.gen_range_u32(0, 30);
+
+    if my_realm.is_some_and(|r| crate::mystic::realm_has_site_kind(world, r, SiteKind::LeviathansGraveyard)) {
+        atk_power = (atk_power * 120) / 100;
+    }
+    if my_owner
+        .and_then(|ot| world.town(ot))
+        .is_some_and(|t| t.known_techs.contains(&TechId::Galleons))
+    {
+        atk_power = (atk_power * 125) / 100;
+    }
+    if enemy_realm.is_some_and(|r| crate::mystic::realm_has_site_kind(world, r, SiteKind::LeviathansGraveyard)) {
+        def_power = (def_power * 120) / 100;
+    }
+    if enemy_owner
+        .and_then(|ot| world.town(ot))
+        .is_some_and(|t| t.known_techs.contains(&TechId::Galleons))
+    {
+        def_power = (def_power * 125) / 100;
+    }
+
+    let (winner_id, loser_id) = if atk_power >= def_power {
+        (ship_id, enemy_id)
+    } else {
+        (enemy_id, ship_id)
+    };
+
+    if let Some(ws) = world.ships.get_mut(winner_id.index()) {
+        ws.hull = ws.hull.saturating_sub(18).max(15);
+    }
+    let mut sunk_army: Option<ArmyId> = None;
+    let mut sunk_settlers: Vec<PersonId> = Vec::new();
+    let mut loser_sunk = false;
+    if let Some(ls) = world.ships.get_mut(loser_id.index()) {
+        ls.hull = ls.hull.saturating_sub(55);
+        if ls.hull <= 10 {
+            ls.active = false;
+            loser_sunk = true;
+            sunk_army = ls.carrying_army.take();
+            sunk_settlers = std::mem::take(&mut ls.carrying_settlers);
+        }
+    }
+
+    if loser_sunk {
+        if let Some(aid) = sunk_army {
+            let soldiers = world
+                .armies
+                .get(aid.index())
+                .map(|a| a.soldiers.clone())
+                .unwrap_or_default();
+            if let Some(a) = world.armies.get_mut(aid.index()) {
+                a.active = false;
+                a.embarked_ship = None;
+            }
+            for (idx, pid) in soldiers.into_iter().enumerate() {
+                if idx % 2 == 0 {
+                    crate::people::on_person_died(world, pid, DeathCause::Shipwreck);
+                } else if let Some(ht) = world.person(pid).map(|p| p.home_town) {
+                    let safe = crate::travel::safe_town_tile(world, ht);
+                    if let Some(p) = world.person_mut(pid) {
+                        if p.alive {
+                            p.tile = safe;
+                            p.activity = ActivityMode::InTown {
+                                task: TownTask::Idle,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        // Surviving settlers wash ashore / return to home port rather than wiping out tiny islands.
+        for pid in sunk_settlers {
+            if let Some(ht) = world.person(pid).map(|p| p.home_town) {
+                let safe = crate::travel::safe_town_tile(world, ht);
+                if let Some(p) = world.person_mut(pid) {
+                    if p.alive {
+                        p.tile = safe;
+                        p.activity = ActivityMode::InTown {
+                            task: TownTask::Idle,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    world.counters.naval_battles_fought = world.counters.naval_battles_fought.saturating_add(1);
+
+    let w_realm = world
+        .ships
+        .get(winner_id.index())
+        .and_then(|s| s.realm_id)
+        .and_then(|r| world.title(r))
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "Corsair Raiders".to_string());
+    let l_realm = world
+        .ships
+        .get(loser_id.index())
+        .and_then(|s| s.realm_id)
+        .and_then(|r| world.title(r))
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "Corsair Raiders".to_string());
+
+    crate::chronicle::log_chronicle(
+        world,
+        ChronicleCategory::War,
+        loser_sunk,
+        format!(
+            "{} {} a {} vessel in a naval battle",
+            w_realm,
+            if loser_sunk { "sank" } else { "drove off" },
+            l_realm
+        ),
+        "Warships clashed along contested sea lanes for maritime supremacy.".to_string(),
+        None,
+        Some(my_tile),
+        Vec::new(),
+        None,
+    );
+}
+
+fn handle_ship_arrival(world: &mut SimWorld, ship_id: ShipId) {
+    let (kind, owner_town, realm_id, target_town, carrying_army, carrying_settlers, returning, tile) =
+        match world.ships.get(ship_id.index()) {
+            Some(s) if s.active => (
+                s.kind,
+                s.owner_town,
+                s.realm_id,
+                s.target_town,
+                s.carrying_army,
+                s.carrying_settlers.clone(),
+                s.returning,
+                s.tile,
+            ),
+            _ => return,
+        };
+
+    // 1. Amphibious TroopTransport Landing (STRICTLY outside enemy walls + automatic blockade!).
+    if let Some(army_id) = carrying_army {
+        if let Some(enemy_town) = target_town {
+            let beachhead = find_outside_wall_beachhead(world, enemy_town);
+            let enemy_has_port = world
+                .town(enemy_town)
+                .is_some_and(|t| t.has_ocean_access && t.dock_tier > 0);
+            if let Some(s) = world.ships.get_mut(ship_id.index()) {
+                s.carrying_army = None;
+                // Automatically station blockade if coastal town!
+                if enemy_has_port {
+                    s.blockading_town = Some(enemy_town);
+                } else {
+                    s.returning = true;
+                }
+            }
+            let army_info = if let Some(a) = world.armies.get_mut(army_id.index()) {
+                a.embarked_ship = None;
+                a.tile = beachhead;
+                a.days_since_landing = 1;
+                a.target_town = Some(enemy_town);
+                Some((a.active, a.soldiers.clone(), a.war_id, a.realm_id))
+            } else {
+                None
+            };
+            if let Some((army_active, soldiers, war_id, a_realm)) = army_info {
+                for pid in soldiers {
+                    if let Some(p) = world.person_mut(pid) {
+                        if p.alive {
+                            p.tile = beachhead;
+                            p.activity = if army_active {
+                                ActivityMode::InArmy { army_id }
+                            } else {
+                                ActivityMode::InTown {
+                                    task: TownTask::Idle,
+                                }
+                            };
+                        }
+                    }
+                }
+                if army_active {
+                    // Enforce automatic naval blockade for amphibious siege (`amphibious_siege_without_blockade == 0`)!
+                    if enemy_has_port {
+                        ensure_blockade_for_amphibious_siege(world, a_realm, enemy_town);
+                    }
+                    crate::siege::start_siege(world, enemy_town, war_id, a_realm, army_id, true);
+                }
+            }
+            return;
+        }
+    }
+
+    // 2. Overseas Colony Founding (NEVER dump into an existing city while empty coasts exist!).
+    if !carrying_settlers.is_empty() {
+        if let Some(origin) = owner_town {
+            let land_site = find_habitable_land_near_sea(world, tile);
+            if let Some(site_tile) = land_site {
+                let empty_ok = world.towns.iter().all(|t| {
+                    !t.alive || crate::travel::chebyshev_dist(t.center, site_tile) >= MIN_TOWN_SPACING
+                });
+                if empty_ok {
+                    if let Some(s) = world.ships.get_mut(ship_id.index()) {
+                        s.carrying_settlers.clear();
+                        s.returning = true;
+                    }
+                    let _ = found_settlement_from_expedition(
+                        world,
+                        origin,
+                        site_tile,
+                        carrying_settlers,
+                        FoundingOrigin::OverseasColony,
+                        true,
+                    );
+                    if let Some(t) = world.town_mut(origin) {
+                        t.charted_colony_sites
+                            .retain(|&c| crate::travel::chebyshev_dist(c, site_tile) >= 10);
+                    }
+                    return;
+                }
+            }
+            // If that specific shore became occupied while sailing, redirect to another charted empty shore!
+            let alt_site = world.town(origin).and_then(|t| {
+                t.charted_colony_sites.iter().copied().find(|&c| {
+                    world.towns.iter().all(|tw| {
+                        !tw.alive || crate::travel::chebyshev_dist(tw.center, c) >= MIN_TOWN_SPACING
+                    })
+                })
+            });
+            if let Some(alt) = alt_site {
+                if let Some(sea) = find_nearby_sea_tile(world, alt) {
+                    if let Some(s) = world.ships.get_mut(ship_id.index()) {
+                        s.target_tile = sea;
+                        s.path.clear();
+                    }
+                    return;
+                }
+            }
+            // Last resort: return settlers safely home (never dump them into another existing city!).
+            if let Some(home_sea) = world
+                .town(origin)
+                .and_then(|t| t.port_tile.or(Some(t.center)))
+                .and_then(|pt| find_nearby_sea_tile(world, pt))
+            {
+                if crate::travel::chebyshev_dist(tile, home_sea) <= 3 {
+                    let home_center = crate::travel::safe_town_tile(world, origin);
+                    if let Some(s) = world.ships.get_mut(ship_id.index()) {
+                        s.carrying_settlers.clear();
+                        s.returning = false;
+                    }
+                    for pid in carrying_settlers {
+                        if let Some(p) = world.person_mut(pid) {
+                            if p.alive {
+                                p.tile = home_center;
+                                p.activity = ActivityMode::InTown {
+                                    task: TownTask::Idle,
+                                };
+                            }
+                        }
+                    }
+                } else if let Some(s) = world.ships.get_mut(ship_id.index()) {
+                    s.target_tile = home_sea;
+                    s.path.clear();
+                }
+            }
+            return;
+        }
+    }
+
+    // 3. Routine Ship Missions by ShipKind.
+    match kind {
+        ShipKind::ExplorerCaravel => {
+            if let Some(ot) = owner_town {
+                // Pick an unvisited ocean sector to keep charting empty islands & continents!
+                if let Some(next_sea) = pick_next_unexplored_sea_tile(world, ot, tile) {
+                    if let Some(s) = world.ships.get_mut(ship_id.index()) {
+                        s.target_tile = next_sea;
+                        s.path.clear();
+                    }
+                }
+            }
+        }
+        ShipKind::TradeCog => {
+            if let (Some(ot), Some(dt)) = (owner_town, target_town) {
+                if !returning {
+                    // Deliver sea cargo & exchange carrier intel!
+                    crate::travel::exchange_carrier_intel(world, ot, dt);
+                    if let Some(pid) = world.town(ot).and_then(|t| t.plague_id) {
+                        crate::plague::expose_town_to_plague(world, dt, pid, "sea trade cogs");
+                    }
+                    let profit = 18u32
+                        + if crate::mystic::town_has_site_kind(world, ot, SiteKind::EternalBeacon) {
+                            6
+                        } else {
+                            0
+                        };
+                    if let Some(t) = world.town_mut(ot) {
+                        t.treasury = t.treasury.saturating_add(profit);
+                        t.trade_trips_this_year = t.trade_trips_this_year.saturating_add(1);
+                        t.trade_partners.insert(dt);
+                    }
+                    if let Some(t) = world.town_mut(dt) {
+                        t.treasury = t.treasury.saturating_add(profit / 2);
+                        t.trade_partners.insert(ot);
+                    }
+                    let both_colonies = world
+                        .town(ot)
+                        .is_some_and(|t| t.founding_origin == FoundingOrigin::OverseasColony)
+                        && world
+                            .town(dt)
+                            .is_some_and(|t| t.founding_origin == FoundingOrigin::OverseasColony);
+                    if both_colonies {
+                        world.counters.new_world_intra_colony_trades = world
+                            .counters
+                            .new_world_intra_colony_trades
+                            .saturating_add(1);
+                    }
+                    world.economy_ledger.total_trade_volume_gold = world
+                        .economy_ledger
+                        .total_trade_volume_gold
+                        .saturating_add(profit as u64);
+
+                    if let Some(home_sea) = world
+                        .town(ot)
+                        .and_then(|t| t.port_tile.or(Some(t.center)))
+                        .and_then(|pt| find_nearby_sea_tile(world, pt))
+                    {
+                        if let Some(s) = world.ships.get_mut(ship_id.index()) {
+                            s.returning = true;
+                            s.target_tile = home_sea;
+                            s.path.clear();
+                        }
+                    }
+                } else {
+                    // Pick another sea trade partner!
+                    if let Some(dest_sea) = world
+                        .town(dt)
+                        .filter(|t| t.alive && t.blockaded_by.is_none())
+                        .and_then(|t| t.port_tile.or(Some(t.center)))
+                        .and_then(|pt| find_nearby_sea_tile(world, pt))
+                    {
+                        if let Some(s) = world.ships.get_mut(ship_id.index()) {
+                            s.returning = false;
+                            s.target_tile = dest_sea;
+                            s.path.clear();
+                        }
+                    }
+                }
+            }
+        }
+        ShipKind::FishingBoat => {
+            if let Some(ot) = owner_town {
+                if let Some(t) = world.town_mut(ot) {
+                    t.stockpiles[GoodKind::Fish as usize] =
+                        t.stockpiles[GoodKind::Fish as usize].saturating_add(3);
+                    t.granary_food = t.granary_food.saturating_add(3);
+                }
+                // Patrol local fishing water within 6 tiles of port.
+                if let Some(home_sea) = world
+                    .town(ot)
+                    .and_then(|t| t.port_tile.or(Some(t.center)))
+                    .and_then(|pt| find_nearby_sea_tile(world, pt))
+                {
+                    let dx = world.rng.gen_inclusive_i32(-5, 5);
+                    let dy = world.rng.gen_inclusive_i32(-5, 5);
+                    let nx = (home_sea.0 as i32 + dx).clamp(1, world.width as i32 - 2) as u16;
+                    let ny = (home_sea.1 as i32 + dy).clamp(1, world.height as i32 - 2) as u16;
+                    if crate::topology::is_navigable_by_ship(world, nx, ny) {
+                        if let Some(s) = world.ships.get_mut(ship_id.index()) {
+                            s.target_tile = (nx, ny);
+                            s.path.clear();
+                        }
+                    }
+                }
+            }
+        }
+        ShipKind::WarGalley | ShipKind::CorsairRaider => {
+            // Seek enemy warships/ports if at war, else patrol open sea lanes!
+            let enemy_port_sea = realm_id.and_then(|r| {
+                world.towns.iter().find_map(|t| {
+                    if !t.alive || !t.has_ocean_access || t.dock_tier == 0 {
+                        return None;
+                    }
+                    let dt = crate::titles::top_liege(world, t.barony_title);
+                    if dt != r && crate::war::are_realms_at_war(world, r, dt) {
+                        t.port_tile
+                            .or(Some(t.center))
+                            .and_then(|pt| find_nearby_sea_tile(world, pt))
+                    } else {
+                        None
+                    }
+                })
+            });
+            let next_target = enemy_port_sea.or_else(|| pick_random_open_ocean_tile(world));
+            if let Some(nt) = next_target {
+                if let Some(s) = world.ships.get_mut(ship_id.index()) {
+                    s.target_tile = nt;
+                    s.path.clear();
+                }
+            }
+        }
+        ShipKind::TroopTransport => {
+            if let Some(ot) = owner_town {
+                if let Some(home_sea) = world
+                    .town(ot)
+                    .and_then(|t| t.port_tile.or(Some(t.center)))
+                    .and_then(|pt| find_nearby_sea_tile(world, pt))
+                {
+                    if let Some(s) = world.ships.get_mut(ship_id.index()) {
+                        s.target_tile = home_sea;
+                        s.returning = false;
+                        s.path.clear();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Seasonal shipyard construction, sector explorer launches, overseas colony launches,
+/// emergent Corsair Raiders, and Colonial Maturation (`Outpost -> Colony -> Dominion`).
 pub fn step_season_maritime(world: &mut SimWorld) {
-    let _ = world;
+    let town_ids: Vec<TownId> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive)
+        .map(|t| t.id)
+        .collect();
+
+    let boosted_colonial_preset = matches!(
+        world.preset,
+        WorldPreset::OldWorldAndNewWorld | WorldPreset::ShatteredArchipelago
+    );
+
+    for tid in town_ids {
+        // 1. Colonial Maturation & Colonial Autonomy Desire!
+        let (is_colony, stage, pop, founded_year, origin_parent, my_lm) = match world.town(tid) {
+            Some(t) => (
+                t.founding_origin == FoundingOrigin::OverseasColony,
+                t.colony_stage,
+                t.residents.len(),
+                t.founded_year,
+                t.founded_by_town,
+                t.landmass_id,
+            ),
+            None => continue,
+        };
+        if is_colony {
+            let age = world.clock.year.saturating_sub(founded_year);
+            let new_stage = match stage {
+                ColonyStage::Outpost if pop >= 10 || age >= 12 => ColonyStage::SupportedColony,
+                ColonyStage::SupportedColony if pop >= 18 || age >= 35 => {
+                    ColonyStage::SelfSufficientDominion
+                }
+                other => other,
+            };
+            let parent_overseas = origin_parent
+                .and_then(|pt| world.town(pt))
+                .is_some_and(|p| p.landmass_id != my_lm);
+            let is_vassal = world
+                .town(tid)
+                .and_then(|t| world.title(t.barony_title))
+                .is_some_and(|ti| ti.de_facto_liege.is_some());
+
+            if let Some(t) = world.town_mut(tid) {
+                t.colony_stage = new_stage;
+                if is_vassal && parent_overseas {
+                    let delta: u8 = match new_stage {
+                        ColonyStage::Outpost => 0,
+                        ColonyStage::SupportedColony => 1,
+                        ColonyStage::SelfSufficientDominion => 2,
+                        ColonyStage::Metropole => 0,
+                    };
+                    t.colonial_autonomy_desire =
+                        t.colonial_autonomy_desire.saturating_add(delta).min(100);
+                }
+            }
+        }
+
+        // 2. Persistent Shipyard Construction & Fleet Dispatch (requires ocean port + Sailing!).
+        let (has_ocean, dock_tier, has_sailing, has_shipbuilding, treasury, timber, pop, charted_len) =
+            match world.town(tid) {
+                Some(t) => (
+                    t.has_ocean_access,
+                    t.dock_tier,
+                    t.known_techs.contains(&TechId::Sailing),
+                    t.known_techs.contains(&TechId::Shipbuilding),
+                    t.treasury,
+                    t.stockpiles[GoodKind::Timber as usize],
+                    t.residents.len(),
+                    t.charted_colony_sites.len(),
+                ),
+                None => continue,
+            };
+
+        if !has_ocean || dock_tier == 0 || !has_sailing {
+            continue;
+        }
+        let Some(port_sea) = world
+            .town(tid)
+            .and_then(|t| t.port_tile.or(Some(t.center)))
+            .and_then(|pt| find_nearby_sea_tile(world, pt))
+        else {
+            continue;
+        };
+        let realm_id = world
+            .town(tid)
+            .map(|t| crate::titles::top_liege(world, t.barony_title));
+
+        // Cap total active ships per town (<= 3) and globally (<= 32) to prevent O(N^2) fleet bloat!
+        let global_active_ships = world.ships.iter().filter(|s| s.active).count();
+        if global_active_ships >= 32 {
+            continue;
+        }
+        let owned_ships: Vec<ShipKind> = world
+            .ships
+            .iter()
+            .filter(|s| s.active && s.owner_town == Some(tid))
+            .map(|s| s.kind)
+            .collect();
+        if owned_ships.len() >= 3 {
+            // Still check colony launch below even if town has 3 ships, so don't skip colony check!
+        }
+        let count_kind = |k: ShipKind| owned_ships.iter().filter(|&&sk| sk == k).count();
+        let can_build_more_ships = owned_ships.len() < 3;
+
+        // Prioritize ExplorerCaravel FIRST on maritime exploration presets so empty islands / New World are charted early!
+        if can_build_more_ships
+            && boosted_colonial_preset
+            && count_kind(ShipKind::ExplorerCaravel) == 0
+            && charted_len < 4
+            && treasury >= 18
+        {
+            if let Some(sid) =
+                commission_ship(world, ShipKind::ExplorerCaravel, tid, realm_id, port_sea, 16, 2)
+            {
+                if let Some(target_sea) = pick_next_unexplored_sea_tile(world, tid, port_sea) {
+                    if let Some(s) = world.ships.get_mut(sid.index()) {
+                        s.target_tile = target_sea;
+                    }
+                }
+            }
+        }
+        // Build FishingBoat (if < 1 and affordable).
+        else if can_build_more_ships && count_kind(ShipKind::FishingBoat) == 0 && treasury >= 20 {
+            commission_ship(world, ShipKind::FishingBoat, tid, realm_id, port_sea, 18, 3);
+        }
+        // Build ExplorerCaravel (priority for charting empty islands & New World coasts!).
+        else if can_build_more_ships
+            && count_kind(ShipKind::ExplorerCaravel) == 0
+            && charted_len < 4
+            && treasury >= 24
+            && (timber >= 3 || boosted_colonial_preset)
+        {
+            if let Some(sid) =
+                commission_ship(world, ShipKind::ExplorerCaravel, tid, realm_id, port_sea, 22, 3)
+            {
+                if let Some(target_sea) = pick_next_unexplored_sea_tile(world, tid, port_sea) {
+                    if let Some(s) = world.ships.get_mut(sid.index()) {
+                        s.target_tile = target_sea;
+                    }
+                }
+            }
+        }
+        // Build TradeCog (requires Shipbuilding + known coastal partner).
+        else if can_build_more_ships && has_shipbuilding && count_kind(ShipKind::TradeCog) < 1 && treasury >= 35 && timber >= 4 {
+            let partner = world.town(tid).and_then(|t| {
+                t.known_towns.iter().copied().find(|&other| {
+                    other != tid
+                        && world
+                            .town(other)
+                            .is_some_and(|ot| ot.alive && ot.has_ocean_access && ot.dock_tier > 0)
+                })
+            });
+            if let Some(pt) = partner {
+                if let Some(sid) =
+                    commission_ship(world, ShipKind::TradeCog, tid, realm_id, port_sea, 32, 5)
+                {
+                    let dest_sea = world
+                        .town(pt)
+                        .and_then(|t| t.port_tile.or(Some(t.center)))
+                        .and_then(|p| find_nearby_sea_tile(world, p))
+                        .unwrap_or(port_sea);
+                    if let Some(s) = world.ships.get_mut(sid.index()) {
+                        s.target_town = Some(pt);
+                        s.target_tile = dest_sea;
+                        s.cargo_good = Some(GoodKind::Salt);
+                        s.cargo_amount = 8;
+                    }
+                }
+            }
+        }
+        // Build WarGalley (requires Shipbuilding; max 1 per town to avoid fleet spam!).
+        else if can_build_more_ships && has_shipbuilding && count_kind(ShipKind::WarGalley) < 1 && treasury >= 45 && timber >= 5 {
+            if let Some(sid) =
+                commission_ship(world, ShipKind::WarGalley, tid, realm_id, port_sea, 42, 6)
+            {
+                if let Some(nt) = pick_random_open_ocean_tile(world) {
+                    if let Some(s) = world.ships.get_mut(sid.index()) {
+                        s.target_tile = nt;
+                    }
+                }
+            }
+        }
+
+        // 3. Overseas Colony Launch!
+        // Dispatch once >= 2 charted sites (or >= 1 on Archipelago / Old World & New World for boosted eagerness!).
+        // Prune any charted sites that became too close to another town first.
+        let valid_sites: Vec<(u16, u16)> = world
+            .town(tid)
+            .map(|t| {
+                t.charted_colony_sites
+                    .iter()
+                    .copied()
+                    .filter(|&c| {
+                        world.towns.iter().all(|tw| {
+                            !tw.alive
+                                || crate::travel::chebyshev_dist(tw.center, c) >= MIN_TOWN_SPACING
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(t) = world.town_mut(tid) {
+            t.charted_colony_sites = valid_sites.clone();
+        }
+
+        // Keep parent towns healthy (>= 14 pop, always leaving >= 10 behind) so colonization never drains islands into ruins!
+        let min_charted = if boosted_colonial_preset { 1 } else { 2 };
+        let min_pop = if world.preset == WorldPreset::ShatteredArchipelago {
+            13
+        } else if boosted_colonial_preset {
+            14
+        } else {
+            16
+        };
+        let parent_healthy = world.town(tid).is_some_and(|t| {
+            t.granary_food >= 25 && t.plague_id.is_none() && t.under_siege.is_none()
+        });
+        let recently_colonized = world.towns.iter().any(|ot| {
+            ot.founded_by_town == Some(tid)
+                && world.clock.year < ot.founded_year.saturating_add(12)
+        });
+        let already_sending_colony = world.ships.iter().any(|s| {
+            s.active && s.owner_town == Some(tid) && !s.carrying_settlers.is_empty()
+        });
+
+        let launch_chance = if world.preset == WorldPreset::ShatteredArchipelago {
+            60
+        } else if boosted_colonial_preset {
+            50
+        } else {
+            25
+        };
+        let max_towns = if world.rules.map_size == crate::types::WorldSize::Grand {
+            28
+        } else {
+            20
+        };
+
+        if valid_sites.len() >= min_charted
+            && pop >= min_pop
+            && parent_healthy
+            && !recently_colonized
+            && treasury >= 26
+            && !already_sending_colony
+            && world.living_town_count() < max_towns
+            && (charted_len >= 2 || world.rng.chance_pct(launch_chance))
+        {
+            // Prefer sites on a DIFFERENT landmass (true overseas / New World / empty island colonization!).
+            let chosen_site = valid_sites
+                .iter()
+                .copied()
+                .find(|&(x, y)| {
+                    let lm = world
+                        .topology
+                        .landmass_id
+                        .get(world.tile_idx(x, y))
+                        .copied()
+                        .unwrap_or(0);
+                    lm != 0 && lm != my_lm
+                })
+                .unwrap_or(valid_sites[0]);
+
+            if let Some(goal_sea) = find_nearby_sea_tile(world, chosen_site) {
+                let max_volunteers = pop.saturating_sub(9).min(5);
+                let volunteers: Vec<PersonId> = world
+                    .town(tid)
+                    .map(|t| {
+                        t.residents
+                            .iter()
+                            .copied()
+                            .filter(|&pid| {
+                                Some(pid) != world.inhabited_person
+                                    && !crate::titles::is_sitting_ruler(world, pid)
+                                    && world.person(pid).is_some_and(|p| {
+                                        p.alive
+                                            && (16..=50).contains(&p.age)
+                                            && matches!(p.activity, ActivityMode::InTown { .. })
+                                    })
+                            })
+                            .take(max_volunteers)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if volunteers.len() >= 4 {
+                    if let Some(sid) = commission_ship(
+                        world,
+                        ShipKind::TroopTransport,
+                        tid,
+                        realm_id,
+                        port_sea,
+                        28,
+                        5,
+                    ) {
+                        for &pid in &volunteers {
+                            if let Some(t) = world.town_mut(tid) {
+                                t.residents.retain(|&id| id != pid);
+                            }
+                            if let Some(p) = world.person_mut(pid) {
+                                p.tile = port_sea;
+                                p.activity = ActivityMode::AtSea { ship_id: sid };
+                            }
+                        }
+                        if let Some(s) = world.ships.get_mut(sid.index()) {
+                            s.carrying_settlers = volunteers;
+                            s.target_tile = goal_sea;
+                            s.path.clear();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Emergent Corsair Raiders when active sea trade lanes flourish (keeps navies sharp!).
+    let active_corsairs = world
+        .ships
+        .iter()
+        .filter(|s| s.active && s.kind == ShipKind::CorsairRaider)
+        .count();
+    let active_trade_ships = world
+        .ships
+        .iter()
+        .filter(|s| s.active && matches!(s.kind, ShipKind::TradeCog | ShipKind::WarGalley))
+        .count();
+    if active_corsairs < 2 && active_trade_ships >= 3 && world.rng.chance_pct(22) {
+        if let Some(spawn_sea) = pick_random_open_ocean_tile(world) {
+            let sid = ShipId(world.ships.len() as u32);
+            let target_sea = pick_random_open_ocean_tile(world).unwrap_or(spawn_sea);
+            world.ships.push(Ship {
+                id: sid,
+                kind: ShipKind::CorsairRaider,
+                owner_town: None,
+                realm_id: None,
+                captain_id: None,
+                tile: spawn_sea,
+                target_tile: target_sea,
+                path: Vec::new(),
+                hull: 85,
+                cargo_good: None,
+                cargo_amount: 0,
+                target_town: None,
+                blockading_town: None,
+                carrying_army: None,
+                carrying_settlers: Vec::new(),
+                returning: false,
+                active: true,
+            });
+        }
+    }
+}
+
+fn commission_ship(
+    world: &mut SimWorld,
+    kind: ShipKind,
+    owner_town: TownId,
+    realm_id: Option<TitleId>,
+    port_sea: (u16, u16),
+    coin_cost: u32,
+    timber_cost: u32,
+) -> Option<ShipId> {
+    if !crate::topology::is_navigable_by_ship(world, port_sea.0, port_sea.1) {
+        return None;
+    }
+    if let Some(t) = world.town_mut(owner_town) {
+        t.treasury = t.treasury.saturating_sub(coin_cost);
+        t.stockpiles[GoodKind::Timber as usize] =
+            t.stockpiles[GoodKind::Timber as usize].saturating_sub(timber_cost);
+    }
+    let id = ShipId(world.ships.len() as u32);
+    world.ships.push(Ship {
+        id,
+        kind,
+        owner_town: Some(owner_town),
+        realm_id,
+        captain_id: None,
+        tile: port_sea,
+        target_tile: port_sea,
+        path: Vec::new(),
+        hull: 100,
+        cargo_good: None,
+        cargo_amount: 0,
+        target_town: None,
+        blockading_town: None,
+        carrying_army: None,
+        carrying_settlers: Vec::new(),
+        returning: false,
+        active: true,
+    });
+    Some(id)
+}
+
+/// Founds a new settlement (Overseas Colony or Frontier Town) with full structural guarantees:
+/// - For Overseas Colonies: inherits ALL parent Era I techs + ~55% Era II techs (mandatory
+///   `Sailing` + `Agriculture`), `dev = max(15, 30% parent)`, AND immediately spawns a built
+///   `BuildingKind::Dock` (`Wooden Pier`, `dock_tier = 1`) -> `overseas_colony_zero_tech_or_no_pier == 0`!
+pub fn found_settlement_from_expedition(
+    world: &mut SimWorld,
+    parent_town_id: TownId,
+    center: (u16, u16),
+    settlers: Vec<PersonId>,
+    origin: FoundingOrigin,
+    is_overseas: bool,
+) -> Option<TownId> {
+    if settlers.is_empty() || !world.in_bounds(center.0 as i32, center.1 as i32) {
+        return None;
+    }
+
+    let (parent_culture, parent_faith, parent_dev, parent_techs, parent_top_title, parent_name, parent_color) = {
+        let pt = world.town(parent_town_id)?;
+        let top = crate::titles::top_liege(world, pt.barony_title);
+        let col = world.title(top).map(|ti| ti.color_idx).unwrap_or(2);
+        (
+            pt.culture_id,
+            pt.faith_id,
+            pt.development,
+            pt.known_techs.clone(),
+            top,
+            pt.name.clone(),
+            col,
+        )
+    };
+
+    // Pick a clean non-duplicate colony name (never empty or "Nameless"!).
+    let used_names: BTreeSet<String> = world.towns.iter().map(|t| t.name.clone()).collect();
+    let mut town_name = COLONY_NAMES
+        .iter()
+        .find(|&&n| !used_names.contains(n))
+        .map(|&s| s.to_string())
+        .unwrap_or_else(|| format!("Port {}", world.towns.len() + 1));
+    if used_names.contains(&town_name) {
+        town_name = format!("{} {}", town_name, text::roman_numeral((world.towns.len() % 9 + 2) as u32));
+    }
+
+    let new_town_id = TownId(world.towns.len() as u32);
+    let new_barony_id = TitleId(world.titles.len() as u32);
+
+    // Choose colonial governor (oldest living adult settler).
+    let governor = settlers
+        .iter()
+        .copied()
+        .find(|&pid| world.person(pid).is_some_and(|p| p.alive && p.age >= 16))
+        .unwrap_or(settlers[0]);
+
+    // Inherit techs: ALL parent Era I + mandatory Sailing & Agriculture + baseline 5 techs + ~55% Era II!
+    let mut inherited_techs = BTreeSet::new();
+    inherited_techs.insert(TechId::Agriculture);
+    if is_overseas {
+        inherited_techs.insert(TechId::Sailing);
+        inherited_techs.insert(TechId::Pottery);
+        inherited_techs.insert(TechId::Carpentry);
+        inherited_techs.insert(TechId::AnimalHusbandry);
+    }
+    let mut era2_parent: Vec<TechId> = Vec::new();
+    for &tech in &parent_techs {
+        match tech.era() {
+            Era::Era1 => {
+                inherited_techs.insert(tech);
+            }
+            Era::Era2 => {
+                era2_parent.push(tech);
+            }
+            _ => {}
+        }
+    }
+    let era2_len = era2_parent.len();
+    let era2_take = ((era2_len * 55) + 99) / 100;
+    for tech in era2_parent.into_iter().take(era2_take.max(1).min(era2_len)) {
+        inherited_techs.insert(tech);
+    }
+    let mut tech_progress = BTreeMap::new();
+    for &t in &inherited_techs {
+        tech_progress.insert(t, 1000);
+    }
+
+    let new_dev = if is_overseas {
+        15u16.max((parent_dev * 30) / 100)
+    } else {
+        10u16.max((parent_dev * 25) / 100)
+    };
+
+    let port_tile = find_nearby_sea_tile(world, center);
+    let has_ocean = is_overseas || port_tile.is_some();
+    let dock_tier = if is_overseas && port_tile.is_some() { 1 } else { 0 };
+    let landmass_id = world
+        .topology
+        .landmass_id
+        .get(world.tile_idx(center.0, center.1))
+        .copied()
+        .unwrap_or(1);
+
+    // Create Barony Title (subordinate to parent's top title if parent outranks Barony!).
+    let parent_tier = world
+        .title(parent_top_title)
+        .map(|t| t.tier)
+        .unwrap_or(TitleTier::Barony);
+    let liege_opt = if parent_tier > TitleTier::Barony {
+        Some(parent_top_title)
+    } else {
+        None
+    };
+
+    world.titles.push(Title {
+        id: new_barony_id,
+        tier: TitleTier::Barony,
+        name: town_name.clone(),
+        color_idx: parent_color,
+        holder: Some(governor),
+        de_facto_liege: liege_opt,
+        de_jure_liege: liege_opt,
+        town_id: Some(new_town_id),
+        capital_town: Some(new_town_id),
+        government: GovernmentForm::FeudalMonarchy,
+        succession_law: SuccessionLaw::Primogeniture,
+        crown_authority: AuthorityLevel::Low,
+        tax_law: ObligationLevel::Normal,
+        levy_law: ObligationLevel::Normal,
+        religious_policy_zealous: false,
+        vassal_contract: liege_opt.map(|_| FeudalContract::default()),
+        de_jure_drift: None,
+        tenure_years_under_liege: 0,
+        crushed_rebellion_until_year: None,
+        fealty_sworn_year: Some(world.clock.year),
+        golden_age_years: 0,
+        de_jure_cemented: false,
+        legitimacy: 65,
+        administrative_decadence: 0,
+        regent: None,
+        council: CouncilSeats::default(),
+        war_directive: WarDirective::Auto,
+        created_year: world.clock.year,
+        dissolved_year: None,
+        founder_name: world.full_name(governor),
+        peak_towns: 1,
+        peak_tier: TitleTier::Barony,
+        fall_cause: None,
+    });
+
+    // Spawn starter buildings (Campfire, Dwelling, Granary, AND mandatory Wooden Pier Dock if overseas!).
+    let mut b_ids = Vec::new();
+    let campfire_id = BuildingId(world.buildings.len() as u32);
+    world.buildings.push(Building {
+        id: campfire_id,
+        town_id: new_town_id,
+        kind: BuildingKind::Campfire,
+        tier: 1,
+        tile: center,
+        condition: 100,
+        property_id: None,
+        crop_growth: 0,
+        soil_health: 100,
+        abandoned_years: 0,
+        great_work: None,
+    });
+    b_ids.push(campfire_id);
+
+    let dwell_id = BuildingId(world.buildings.len() as u32);
+    world.buildings.push(Building {
+        id: dwell_id,
+        town_id: new_town_id,
+        kind: BuildingKind::Dwelling,
+        tier: 2,
+        tile: (center.0.saturating_add(1).min(world.width - 1), center.1),
+        condition: 100,
+        property_id: None,
+        crop_growth: 0,
+        soil_health: 100,
+        abandoned_years: 0,
+        great_work: None,
+    });
+    b_ids.push(dwell_id);
+
+    if dock_tier >= 1 {
+        let dock_id = BuildingId(world.buildings.len() as u32);
+        let dtile = port_tile.unwrap_or(center);
+        world.buildings.push(Building {
+            id: dock_id,
+            town_id: new_town_id,
+            kind: BuildingKind::Dock,
+            tier: 1,
+            tile: dtile,
+            condition: 100,
+            property_id: None,
+            crop_growth: 0,
+            soil_health: 100,
+            abandoned_years: 0,
+            great_work: None,
+        });
+        b_ids.push(dock_id);
+    }
+
+    let mut known_towns = BTreeSet::new();
+    known_towns.insert(parent_town_id);
+
+    let mut stockpiles = [0u32; GoodKind::COUNT];
+    stockpiles[GoodKind::Grain as usize] = 24;
+    stockpiles[GoodKind::Timber as usize] = 20;
+    stockpiles[GoodKind::Fish as usize] = if has_ocean { 16 } else { 0 };
+    let mut market_prices = [0u32; GoodKind::COUNT];
+    for g in GoodKind::ALL {
+        market_prices[g as usize] = g.base_price();
+    }
+
+    let mut power_blocs = PowerBlocs {
+        nobility: 20,
+        burghers: if is_overseas { 35 } else { 20 },
+        clergy: 15,
+        folk: if is_overseas { 30 } else { 45 },
+    };
+    power_blocs.normalize();
+
+    let camp_label = if has_ocean {
+        "Coastal outpost".to_string()
+    } else {
+        "Frontier camp".to_string()
+    };
+
+    world.towns.push(Town {
+        id: new_town_id,
+        name: town_name.clone(),
+        alive: true,
+        center,
+        landmass_id,
+        barony_title: new_barony_id,
+        culture_id: parent_culture,
+        faith_id: parent_faith,
+        founded_year: world.clock.year,
+        founding_origin: origin,
+        founded_by_town: Some(parent_town_id),
+        colony_stage: if is_overseas {
+            ColonyStage::Outpost
+        } else {
+            ColonyStage::Metropole
+        },
+        colonial_autonomy_desire: 0,
+        stage: SettlementStage::from_pop(settlers.len()),
+        camp_label,
+        way_of_life: WayOfLife::FrontierFolk,
+        way_of_life_adopted_year: None,
+        power_blocs,
+        bloc_dominance_years: 0,
+        residents: settlers.clone(),
+        buildings: b_ids,
+        properties: Vec::new(),
+        scaffolds: Vec::new(),
+        wall_tiles: Vec::new(),
+        wall_tier: 0,
+        wall_expanded_once: false,
+        dock_tier,
+        port_tile,
+        has_ocean_access: has_ocean,
+        has_fishing_water: has_ocean,
+        bridges: Vec::new(),
+        canals_count: 0,
+        levees_count: 0,
+        paved_roads: false,
+        is_border_fortress: false,
+        treasury: 55,
+        debt_total: 0,
+        unpaid_garrison_seasons: 0,
+        regional_goods: vec![GoodKind::Grain, GoodKind::Timber, GoodKind::Fish],
+        stockpiles,
+        market_prices,
+        food_price_bp: 100,
+        senate_last_vote: None,
+        granary_food: 65,
+        carrying_capacity: 28,
+        development: new_dev,
+        unrest: 8,
+        in_riot: false,
+        in_revolt: false,
+        guild_strike_active: false,
+        estate_share_bp: 2000,
+        trade_trips_this_year: 0,
+        economy: crate::types::EconomyBreakdown::default(),
+        weather: world.climate.global_weather,
+        plague_id: None,
+        plague_severity: 0,
+        gates_quarantined: false,
+        livestock_head: 6,
+        active_great_work: None,
+        completed_great_works: Vec::new(),
+        mythic_site: None,
+        relics: Vec::new(),
+        era: Era::Era1,
+        known_techs: inherited_techs,
+        tech_progress,
+        active_research_focus: Some(TechId::Palisades),
+        gear_tier: GearTier::Tier0,
+        garrison_strength: 6,
+        under_siege: None,
+        siege_stores_days: 0,
+        blockaded_by: None,
+        last_battle: None,
+        known_towns,
+        intel: BTreeMap::new(),
+        trade_partners: BTreeSet::new(),
+        charted_colony_sites: Vec::new(),
+        explored_sea_sectors: BTreeSet::new(),
+        cultural_isolation_years: 0,
+        foreign_rule_years: 0,
+    });
+
+    // Claim immediate surrounding territory tiles for the new settlement.
+    for dy in -4i32..=4 {
+        for dx in -4i32..=4 {
+            let nx = center.0 as i32 + dx;
+            let ny = center.1 as i32 + dy;
+            if world.in_bounds(nx, ny) {
+                let t = world.tile_mut(nx as u16, ny as u16);
+                if t.owner_town.is_none() && t.terrain.is_walkable_land() {
+                    t.owner_town = Some(new_town_id);
+                }
+            }
+        }
+    }
+
+    // Relocate all colonists cleanly into the new town and promote colonial governor!
+    for &pid in &settlers {
+        if let Some(p) = world.person_mut(pid) {
+            p.home_town = new_town_id;
+            p.tile = center;
+            p.activity = ActivityMode::InTown {
+                task: TownTask::Idle,
+            };
+        }
+    }
+    crate::people::promote_to_ruler_or_noble(
+        world,
+        governor,
+        SocialRole::Ruler {
+            primary_title: new_barony_id,
+        },
+    );
+    crate::travel::exchange_carrier_intel(world, parent_town_id, new_town_id);
+
+    if is_overseas {
+        world.counters.overseas_colonies_founded =
+            world.counters.overseas_colonies_founded.saturating_add(1);
+        if world.preset == WorldPreset::ShatteredArchipelago && world.clock.year <= 100 {
+            world.counters.archipelago_colonies_by_y100 = world
+                .counters
+                .archipelago_colonies_by_y100
+                .saturating_add(1);
+        }
+    }
+
+    crate::chronicle::log_chronicle(
+        world,
+        ChronicleCategory::Founding,
+        true,
+        format!(
+            "{} founded {} {} across the frontier",
+            parent_name,
+            town_name,
+            if is_overseas { "as an Overseas Colony" } else { "as a new settlement" }
+        ),
+        format!(
+            "Settlers built a {} with inherited lore (dev {}).",
+            if is_overseas { "Wooden Pier and outpost" } else { "frontier hearth" },
+            new_dev
+        ),
+        Some(new_town_id),
+        Some(center),
+        vec![governor],
+        None,
+    );
+    crate::chronicle::update_milestones(world);
+    Some(new_town_id)
+}
+
+fn find_habitable_land_near_sea(world: &SimWorld, sea_tile: (u16, u16)) -> Option<(u16, u16)> {
+    for r in 1..=7i32 {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let nx = sea_tile.0 as i32 + dx;
+                let ny = sea_tile.1 as i32 + dy;
+                if !world.in_bounds(nx, ny) {
+                    continue;
+                }
+                let ux = nx as u16;
+                let uy = ny as u16;
+                if world.tile(ux, uy).terrain.is_habitable()
+                    && crate::topology::is_passable_on_foot(world, ux, uy)
+                {
+                    return Some((ux, uy));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pick_next_unexplored_sea_tile(
+    world: &mut SimWorld,
+    owner_town: TownId,
+    from: (u16, u16),
+) -> Option<(u16, u16)> {
+    let sectors_x = (world.width / 8).max(1);
+    let sectors_y = (world.height / 8).max(1);
+    let explored = world
+        .town(owner_town)
+        .map(|t| t.explored_sea_sectors.clone())
+        .unwrap_or_default();
+
+    let mut best: Option<((u16, u16), u16)> = None;
+    for sy in 0..sectors_y {
+        for sx in 0..sectors_x {
+            let sid = sx + sy * sectors_x;
+            if explored.contains(&sid) {
+                continue;
+            }
+            let cx = (sx * 8 + 4).min(world.width - 1);
+            let cy = (sy * 8 + 4).min(world.height - 1);
+            if !crate::topology::is_navigable_by_ship(world, cx, cy) {
+                continue;
+            }
+            let dist = crate::travel::chebyshev_dist(from, (cx, cy));
+            if best.is_none_or(|(_, bd)| dist < bd) {
+                best = Some(((cx, cy), dist));
+            }
+        }
+    }
+    best.map(|(p, _)| p).or_else(|| pick_random_open_ocean_tile(world))
+}
+
+fn pick_random_open_ocean_tile(world: &mut SimWorld) -> Option<(u16, u16)> {
+    for _ in 0..32 {
+        let x = world.rng.gen_range_u32(1, world.width.saturating_sub(1) as u32) as u16;
+        let y = world.rng.gen_range_u32(1, world.height.saturating_sub(1) as u32) as u16;
+        if crate::topology::is_navigable_by_ship(world, x, y) {
+            return Some((x, y));
+        }
+    }
+    None
 }

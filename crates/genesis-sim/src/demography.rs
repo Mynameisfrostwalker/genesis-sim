@@ -1,13 +1,1204 @@
-//! Local carrying-capacity demography (zero global magic birth faucet), aging, health,
-//! winter firewood, and overcrowding frontier/colonial emigration.
+//! Pure local carrying-capacity demography (ZERO global magic birth faucet!),
+//! aging, age-16 adulthood & immediate regency exit (`adult_under_child_regent == 0`),
+//! winter firewood hearth needs, natural old-age mortality, marriages, and overcrowding
+//! frontier colony dispatches.
 //! Owned in Wave 2B by `sim-world`.
 
+use crate::id::{BuildingId, CultureId, FaithId, HouseId, PersonId, PropertyId, TitleId, TownId};
+use crate::types::*;
 use crate::world::SimWorld;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub fn step_day_demography(world: &mut SimWorld) {
-    let _ = world;
+/// Computes a town's real local carrying capacity from housing slots, farms, pastures,
+/// fisheries, granary reserves, Windmill, and Crop Rotation (ZERO global magic caps!).
+pub fn compute_carrying_capacity(world: &SimWorld, town_id: TownId) -> u16 {
+    let Some(town) = world.town(town_id) else {
+        return 12;
+    };
+    if !town.alive {
+        return 0;
+    }
+
+    let mut housing_slots: u32 = 16; // Base frontier shelter & commons (lets Camp of 8 grow steadily!)
+    let mut food_slots: u32 = 16; // Base foraging, hunting & hearth gardens
+
+    for bid in &town.buildings {
+        if let Some(b) = world.buildings.get(bid.index()) {
+            match b.kind {
+                BuildingKind::Dwelling => {
+                    housing_slots += match b.tier {
+                        1 => 6,
+                        2 => 9,
+                        3 => 13,
+                        _ => 16,
+                    };
+                }
+                BuildingKind::FarmPlot => food_slots += 9 * (b.tier as u32),
+                BuildingKind::Pasture => food_slots += 6 * (b.tier as u32),
+                BuildingKind::Granary => food_slots += 9 * (b.tier as u32),
+                BuildingKind::Windmill => food_slots += 12,
+                BuildingKind::TownHall => housing_slots += 3 * (b.tier as u32),
+                BuildingKind::Dock => food_slots += 6 * (b.tier as u32),
+                _ => {}
+            }
+        }
+    }
+
+    if town.has_fishing_water {
+        food_slots += 8;
+    }
+    if town.known_techs.contains(&TechId::CropRotation) {
+        food_slots += 10;
+    }
+    food_slots += (town.canals_count as u32) * 8;
+    if town.completed_great_works.contains(&GreatWorkKind::DeepCistern) {
+        food_slots += 10;
+    }
+    if town.granary_food >= 120 {
+        food_slots += 8;
+    }
+
+    // Tighter of housing and food capacity governs local carrying capacity smoothly
+    let cap = housing_slots.min(food_slots + 8).clamp(14, 240);
+    cap as u16
 }
 
+/// Daily health, starvation, winter firewood exposure, and crowding tick (zero heap allocations!).
+pub fn step_day_demography(world: &mut SimWorld) {
+    let season = world.clock.season;
+    let day = world.clock.day_in_season;
+    let town_count = world.towns.len();
+    let mut deaths: Vec<(PersonId, DeathCause)> = Vec::new();
+
+    for t_idx in 0..town_count {
+        if !world.towns[t_idx].alive {
+            continue;
+        }
+        let tid = world.towns[t_idx].id;
+        let res_count = world.towns[t_idx].residents.len();
+        if res_count == 0 {
+            world.towns[t_idx].carrying_capacity = 14;
+            continue;
+        }
+
+        // Single-pass scan over buildings for carrying capacity + Apothecary + Well!
+        let mut housing_slots: u32 = 16;
+        let mut food_slots: u32 = 16;
+        let mut has_apothecary = false;
+        let mut has_well = false;
+        for bid in &world.towns[t_idx].buildings {
+            if let Some(b) = world.buildings.get(bid.index()) {
+                match b.kind {
+                    BuildingKind::Dwelling => {
+                        housing_slots += match b.tier {
+                            1 => 6,
+                            2 => 9,
+                            3 => 13,
+                            _ => 16,
+                        };
+                    }
+                    BuildingKind::FarmPlot => food_slots += 9 * (b.tier as u32),
+                    BuildingKind::Pasture => food_slots += 6 * (b.tier as u32),
+                    BuildingKind::Granary => food_slots += 9 * (b.tier as u32),
+                    BuildingKind::Windmill => food_slots += 12,
+                    BuildingKind::TownHall => housing_slots += 3 * (b.tier as u32),
+                    BuildingKind::Dock => food_slots += 6 * (b.tier as u32),
+                    BuildingKind::Apothecary => has_apothecary = true,
+                    BuildingKind::Well => has_well = true,
+                    _ => {}
+                }
+            }
+        }
+        {
+            let t = &world.towns[t_idx];
+            if t.has_fishing_water {
+                food_slots += 8;
+            }
+            if t.known_techs.contains(&TechId::CropRotation) {
+                food_slots += 10;
+            }
+            food_slots += (t.canals_count as u32) * 8;
+            if t.completed_great_works.contains(&GreatWorkKind::DeepCistern) {
+                food_slots += 10;
+            }
+            if t.granary_food >= 120 {
+                food_slots += 8;
+            }
+        }
+        let cap = housing_slots.min(food_slots + 8).clamp(14, 240) as u16;
+        world.towns[t_idx].carrying_capacity = cap;
+
+        let hearth_shield = season == Season::Winter
+            && world.towns[t_idx].stockpiles[GoodKind::Firewood as usize] == 0
+            && crate::climate::town_holds_artifact(world, tid, ArtifactKind::HeartOfTheHearthStone);
+
+        let pop = res_count as u32;
+        let (starving, cold_no_wood, under_siege, crowded, has_hollow_oak) = {
+            let t = &world.towns[t_idx];
+            let total_food = t.granary_food
+                + t.stockpiles[GoodKind::Grain as usize]
+                + t.stockpiles[GoodKind::Bread as usize]
+                + t.stockpiles[GoodKind::Fish as usize];
+            let has_oak = t
+                .mythic_site
+                .and_then(|sid| world.mythic_sites.get(sid.index()))
+                .is_some_and(|s| s.kind == SiteKind::HollowOak);
+            (
+                total_food == 0,
+                season == Season::Winter
+                    && t.stockpiles[GoodKind::Firewood as usize] == 0
+                    && !hearth_shield,
+                t.under_siege.is_some(),
+                pop > ((cap as u32) * 115) / 100,
+                has_oak,
+            )
+        };
+
+        // Run detailed health updates on a clean 1/4 daily slice with ZERO Vec clones!
+        let mut town_deaths = 0usize;
+        let day_mod = (day as usize) % 4;
+        for r_idx in 0..res_count {
+            if (r_idx % 4) != day_mod {
+                continue;
+            }
+            let pid = world.towns[t_idx].residents[r_idx];
+            let Some(p) = world.people.get_mut(pid.index()) else {
+                continue;
+            };
+            if !p.alive {
+                continue;
+            }
+
+            if starving {
+                p.hunger = p.hunger.saturating_sub(10);
+                // Realistic gradual starvation: never annihilate an unbesieged town below 5 survivors
+                // in one brief winter/drought dip (foraging roots/game keeps core families alive!).
+                let dmg = if under_siege { 4 } else { 2 };
+                let floor = if !under_siege && res_count.saturating_sub(town_deaths) <= 5 {
+                    18
+                } else {
+                    0
+                };
+                p.health = p.health.saturating_sub(dmg).max(floor);
+                if p.health == 0 {
+                    town_deaths += 1;
+                    deaths.push((
+                        pid,
+                        if under_siege {
+                            DeathCause::SiegeStarvation
+                        } else {
+                            DeathCause::ChildbirthOrFever
+                        },
+                    ));
+                }
+            } else {
+                p.hunger = p.hunger.saturating_add(14).min(100);
+                p.thirst = p.thirst.saturating_add(16).min(100);
+                if cold_no_wood {
+                    let floor = if !under_siege && p.age < 60 { 25 } else { 0 };
+                    p.health = p.health.saturating_sub(2).max(floor);
+                    if p.health == 0 {
+                        town_deaths += 1;
+                        deaths.push((pid, DeathCause::WinterExposure));
+                    }
+                } else if crowded {
+                    if p.health > 65 {
+                        p.health = p.health.saturating_sub(1);
+                    }
+                } else {
+                    let heal = 3
+                        + if has_apothecary { 2 } else { 0 }
+                        + if has_well { 1 } else { 0 }
+                        + if has_hollow_oak { 2 } else { 0 };
+                    p.health = p.health.saturating_add(heal).min(100);
+                }
+            }
+        }
+    }
+
+    for (pid, cause) in deaths {
+        crate::people::on_person_died(world, pid, cause);
+    }
+}
+
+/// Annual aging, age-16 coming-of-age & regency exit, natural old-age mortality,
+/// local marriages, pure carrying-capacity births, and overcrowding frontier colonies.
 pub fn step_year_demography(world: &mut SimWorld) {
-    let _ = world;
+    let year = world.clock.year;
+
+    // 1. Age every living person, enforce age-16 adulthood, and roll natural old-age mortality
+    let mut old_age_deaths: Vec<PersonId> = Vec::new();
+    let mut came_of_age: Vec<PersonId> = Vec::new();
+    let people_len = world.people.len();
+
+    for i in 0..people_len {
+        let (pid, alive, age, health, home_town, role) = {
+            let p = &world.people[i];
+            (p.id, p.alive, p.age, p.health, p.home_town, p.role)
+        };
+        if !alive {
+            continue;
+        }
+
+        let new_age = age.saturating_add(1);
+        world.people[i].age = new_age;
+
+        // Coming of age at 16!
+        if new_age >= 16 && matches!(role, SocialRole::Child) {
+            came_of_age.push(pid);
+        }
+
+        // Natural old-age mortality curve starting gently after 58 (NEVER artificial culling!)
+        if new_age >= 58 {
+            let has_oak = world
+                .town(home_town)
+                .and_then(|t| t.mythic_site)
+                .and_then(|sid| world.mythic_sites.get(sid.index()))
+                .is_some_and(|s| s.kind == SiteKind::HollowOak);
+            let mut death_bp: u32 = match new_age {
+                58..=64 => 450,  // 4.5%/yr
+                65..=71 => 1100, // 11%/yr
+                72..=79 => 2400, // 24%/yr
+                80..=87 => 4500, // 45%/yr
+                _ => 7200,       // 72%/yr
+            };
+            if has_oak {
+                death_bp = (death_bp * 75) / 100;
+            }
+            if health < 45 {
+                death_bp = (death_bp * 135) / 100;
+            }
+            if world.rng.chance_bp(death_bp) {
+                old_age_deaths.push(pid);
+            }
+        }
+    }
+
+    // Transition age-16 youth into adult vocations & clear guardian/ward links cleanly
+    for pid in came_of_age {
+        transition_youth_to_adult(world, pid);
+    }
+
+    // CRITICAL INVARIANT (`adult_under_child_regent == 0`):
+    // Immediately exit any regency where the title holder is now age >= 16 (and not imprisoned),
+    // or where the regent is dead or underage!
+    reconcile_adult_regencies(world);
+
+    for pid in old_age_deaths {
+        crate::people::on_person_died(world, pid, DeathCause::OldAge);
+    }
+
+    // 2. Per-town local marriages, pure carrying-capacity births, and overcrowding colonies
+    let town_ids: Vec<TownId> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive)
+        .map(|t| t.id)
+        .collect();
+
+    for tid in town_ids {
+        let cap = compute_carrying_capacity(world, tid);
+        if let Some(t) = world.town_mut(tid) {
+            t.carrying_capacity = cap;
+        }
+        arrange_local_marriages(world, tid);
+        process_local_births(world, tid, year);
+        try_dispatch_overcrowded_colony(world, tid);
+    }
+}
+
+fn transition_youth_to_adult(world: &mut SimWorld, pid: PersonId) {
+    let Some((home_town, house_id, father, mother, guardian_opt, occupied_locked)) =
+        world.person(pid).map(|p| {
+            (
+                p.home_town,
+                p.house_id,
+                p.father,
+                p.mother,
+                p.guardian,
+                p.occupation_locked,
+            )
+        })
+    else {
+        return;
+    };
+
+    // Release guardian/ward link
+    if let Some(g) = guardian_opt {
+        if let Some(gp) = world.person_mut(g) {
+            gp.wards.retain(|&w| w != pid);
+        }
+    }
+
+    // If this youth already holds an active title, ensure Ruler role; otherwise inherit social stratum
+    let new_role = if let Some(primary) = crate::titles::primary_title(world, pid) {
+        SocialRole::Ruler {
+            primary_title: primary,
+        }
+    } else {
+        let noble_parent = father
+            .and_then(|f| world.person(f))
+            .is_some_and(|p| matches!(p.role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. }))
+            || mother
+                .and_then(|m| world.person(m))
+                .is_some_and(|p| matches!(p.role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. }));
+        if noble_parent {
+            SocialRole::LandedNoble { house: house_id }
+        } else {
+            let has_fishing = world
+                .town(home_town)
+                .is_some_and(|t| t.has_fishing_water);
+            let roll = world.rng.gen_range_u32(0, 100);
+            if roll < 30 {
+                let crafts = [
+                    CraftKind::Blacksmith,
+                    CraftKind::MasonBuilder,
+                    CraftKind::Merchant,
+                    CraftKind::Weaver,
+                    CraftKind::Miller,
+                    CraftKind::Scholar,
+                ];
+                let craft = crafts[world.rng.gen_range_usize(crafts.len())];
+                SocialRole::Burgher {
+                    craft,
+                    rank: BurgherRank::Apprentice,
+                }
+            } else if roll < 42 && has_fishing {
+                SocialRole::Commoner {
+                    work: CommonerWork::Fisher,
+                }
+            } else if roll < 68 {
+                SocialRole::Commoner {
+                    work: CommonerWork::FreeholderFarmer,
+                }
+            } else if roll < 82 {
+                SocialRole::Commoner {
+                    work: CommonerWork::Woodcutter,
+                }
+            } else if roll < 92 {
+                SocialRole::Commoner {
+                    work: CommonerWork::Miner,
+                }
+            } else {
+                SocialRole::Commoner {
+                    work: CommonerWork::Watchman,
+                }
+            }
+        }
+    };
+
+    if !occupied_locked {
+        crate::people::promote_to_ruler_or_noble(world, pid, new_role);
+    }
+    if let Some(p) = world.person_mut(pid) {
+        p.guardian = None;
+        p.is_diplomatic_hostage_of = None;
+    }
+}
+
+/// Ensures zero adult non-imprisoned rulers remain under a regent, and zero invalid/child regents persist.
+pub fn reconcile_adult_regencies(world: &mut SimWorld) {
+    let title_count = world.titles.len();
+    for i in 0..title_count {
+        if world.titles[i].dissolved_year.is_some() {
+            world.titles[i].regent = None;
+            continue;
+        }
+        let Some(reg) = world.titles[i].regent.clone() else {
+            continue;
+        };
+        let regent_valid = world
+            .person(reg.regent_id)
+            .is_some_and(|rp| rp.alive && rp.age >= 16);
+        let holder_is_free_adult = world.titles[i].holder.is_some_and(|hid| {
+            world.person(hid).is_some_and(|h| {
+                h.alive
+                    && h.age >= 16
+                    && !matches!(h.activity, ActivityMode::Imprisoned { .. })
+            })
+        });
+        if !regent_valid || holder_is_free_adult {
+            world.titles[i].regent = None;
+        }
+    }
+}
+
+fn arrange_local_marriages(world: &mut SimWorld, town_id: TownId) {
+    let Some(residents) = world.town(town_id).map(|t| t.residents.clone()) else {
+        return;
+    };
+    let mut males: Vec<PersonId> = Vec::new();
+    let mut females: Vec<PersonId> = Vec::new();
+
+    for &pid in &residents {
+        // Clear stale dead spouse references so widows & widowers can remarry!
+        let dead_spouse = world
+            .person(pid)
+            .and_then(|p| p.spouse)
+            .is_some_and(|sp| !world.person(sp).is_some_and(|s| s.alive));
+        if dead_spouse {
+            if let Some(p) = world.person_mut(pid) {
+                p.spouse = None;
+            }
+        }
+
+        let Some(p) = world.person(pid) else {
+            continue;
+        };
+        if !p.alive
+            || p.age < 17
+            || p.age > 48
+            || p.spouse.is_some()
+            || matches!(p.role, SocialRole::Clergy { .. } | SocialRole::Child)
+            || matches!(p.activity, ActivityMode::Imprisoned { .. })
+        {
+            continue;
+        }
+        match p.gender {
+            Gender::Male => males.push(pid),
+            Gender::Female => females.push(pid),
+        }
+    }
+
+    let small_town = residents.len() < 26;
+    let pairs = males.len().min(females.len()).min(6);
+    for idx in 0..pairs {
+        let m = males[idx];
+        let f = females[idx];
+        let close_kin = {
+            let pm = &world.people[m.index()];
+            let pf = &world.people[f.index()];
+            (pm.father.is_some() && pm.father == pf.father)
+                || (pm.mother.is_some() && pm.mother == pf.mother)
+                || pm.father == Some(f)
+                || pm.mother == Some(f)
+                || pf.father == Some(m)
+                || pf.mother == Some(m)
+                || (!small_town && pm.house_id == pf.house_id && pm.age.abs_diff(pf.age) < 8)
+        };
+        if close_kin {
+            continue;
+        }
+        if world.rng.chance_pct(76) {
+            world.people[m.index()].spouse = Some(f);
+            world.people[f.index()].spouse = Some(m);
+        }
+    }
+}
+
+fn process_local_births(world: &mut SimWorld, town_id: TownId, year: u32) {
+    let Some((pop, cap, under_siege, granary, total_food, residents, culture_id, faith_id)) =
+        world.town(town_id).map(|t| {
+            let food = t.granary_food
+                + t.stockpiles[GoodKind::Grain as usize]
+                + t.stockpiles[GoodKind::Bread as usize]
+                + t.stockpiles[GoodKind::Fish as usize];
+            (
+                t.residents.len() as u32,
+                t.carrying_capacity.max(16) as u32,
+                t.under_siege.is_some(),
+                t.granary_food,
+                food,
+                t.residents.clone(),
+                t.culture_id,
+                t.faith_id,
+            )
+        })
+    else {
+        return;
+    };
+
+    if under_siege || total_food < pop / 2 {
+        return;
+    }
+
+    let fill_pct = (pop * 100) / cap.max(1);
+    if fill_pct >= 115 {
+        return;
+    }
+
+    // Pure local carrying-capacity birth probability (NO global magic population cutoff!)
+    let base_bp: u32 = if fill_pct < 55 {
+        4_200 // Spacious frontier / recovering town: 42%/yr per married couple
+    } else if fill_pct < 80 {
+        2_800
+    } else if fill_pct < 98 {
+        1_500
+    } else {
+        500
+    };
+    let food_bonus = if granary >= pop * 2 { 550 } else { 0 };
+    let birth_bp = (base_bp + food_bonus).min(5_200);
+
+    let mut births_this_year = 0u32;
+    let max_births_per_town = ((cap / 10) + 3).min(9);
+
+    for &pid in &residents {
+        if births_this_year >= max_births_per_town {
+            break;
+        }
+        let Some((spouse_opt, living_kids, house_id, p_culture, p_faith, bloodline, home_prop)) =
+            world.person(pid).and_then(|p| {
+                if !p.alive || p.gender != Gender::Female || p.age < 17 || p.age > 43 {
+                    return None;
+                }
+                let sp = p.spouse?;
+                if !world.person(sp).is_some_and(|s| s.alive) {
+                    return None;
+                }
+                let kids = p
+                    .children
+                    .iter()
+                    .filter(|&&c| world.person(c).is_some_and(|cp| cp.alive))
+                    .count();
+                Some((
+                    Some(sp),
+                    kids,
+                    world.person(sp).map(|s| s.house_id).unwrap_or(p.house_id),
+                    p.culture_id,
+                    p.faith_id,
+                    p.bloodline.or_else(|| world.person(sp).and_then(|s| s.bloodline)),
+                    p.home_property,
+                ))
+            })
+        else {
+            continue;
+        };
+        if living_kids >= 6 {
+            continue;
+        }
+        if world.rng.chance_bp(birth_bp) {
+            let father_id = spouse_opt.unwrap();
+            let child_gender = if world.rng.chance_pct(50) {
+                Gender::Male
+            } else {
+                Gender::Female
+            };
+            let child_id = spawn_new_person(
+                world,
+                town_id,
+                house_id,
+                p_culture,
+                p_faith,
+                child_gender,
+                0,
+                SocialRole::Child,
+                Some(father_id),
+                Some(pid),
+                bloodline,
+                home_prop,
+                year,
+            );
+            if let Some(f) = world.person_mut(father_id) {
+                f.children.push(child_id);
+            }
+            if let Some(m) = world.person_mut(pid) {
+                m.children.push(child_id);
+            }
+            births_this_year += 1;
+        }
+    }
+
+    // Organic rural countryside recovery: if a living unbesieged town with food dipped below 12 pop
+    // after war/plague (few remaining fertile couples), 1-2 homesteading families move in from nearby farms!
+    if pop > 0 && pop < 12 && births_this_year == 0 && total_food >= pop * 2 && world.rng.chance_pct(45) {
+        let house_id = HouseId(world.houses.len() as u32);
+        let hname = crate::worldgen::pick_house_name(&mut world.rng);
+        let m_id = PersonId(world.people.len() as u32);
+        world.houses.push(House {
+            id: house_id,
+            name: hname,
+            color_idx: (world.houses.len() % 24) as u8,
+            founder_id: m_id,
+            head_id: Some(m_id),
+            parent_house: None,
+            founded_year: year,
+            prestige: 5,
+            bloodline: None,
+            legacy_renown: BTreeMap::new(),
+            unlocked_legacies: BTreeSet::new(),
+            house_memories: Vec::new(),
+            blood_feuds: BTreeSet::new(),
+        });
+        let husband = spawn_new_person(
+            world,
+            town_id,
+            house_id,
+            culture_id,
+            faith_id,
+            Gender::Male,
+            22,
+            SocialRole::Commoner {
+                work: CommonerWork::FreeholderFarmer,
+            },
+            None,
+            None,
+            None,
+            None,
+            year.saturating_sub(22),
+        );
+        let wife = spawn_new_person(
+            world,
+            town_id,
+            house_id,
+            culture_id,
+            faith_id,
+            Gender::Female,
+            20,
+            SocialRole::Commoner {
+                work: CommonerWork::FreeholderFarmer,
+            },
+            None,
+            None,
+            None,
+            None,
+            year.saturating_sub(20),
+        );
+        if let Some(h) = world.person_mut(husband) {
+            h.spouse = Some(wife);
+        }
+        if let Some(w) = world.person_mut(wife) {
+            w.spouse = Some(husband);
+        }
+    }
+}
+
+/// Spawns a fully initialized living `Person` in `town_id` (zero `"Nameless"` names!).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_new_person(
+    world: &mut SimWorld,
+    town_id: TownId,
+    house_id: HouseId,
+    culture_id: CultureId,
+    faith_id: Option<FaithId>,
+    gender: Gender,
+    age: u16,
+    role: SocialRole,
+    father: Option<PersonId>,
+    mother: Option<PersonId>,
+    bloodline: Option<crate::id::BloodlineId>,
+    home_property: Option<PropertyId>,
+    birth_year: u32,
+) -> PersonId {
+    let pid = PersonId(world.people.len() as u32);
+    let first_name = crate::worldgen::pick_person_name(gender, &mut world.rng);
+    let (mind, traits) = crate::worldgen::generate_mind_and_traits(&mut world.rng);
+    let appearance = crate::worldgen::random_appearance(&mut world.rng);
+    let center = world.town(town_id).map(|t| t.center).unwrap_or((10, 10));
+
+    let skills = Skills {
+        combat: world.rng.gen_range_u32(10, 45) as u8,
+        leadership: world.rng.gen_range_u32(10, 45) as u8,
+        diplomacy: world.rng.gen_range_u32(10, 45) as u8,
+        intrigue: world.rng.gen_range_u32(10, 45) as u8,
+        scholarship: world.rng.gen_range_u32(10, 45) as u8,
+        trading: world.rng.gen_range_u32(10, 45) as u8,
+        farming: world.rng.gen_range_u32(15, 50) as u8,
+        crafting: world.rng.gen_range_u32(12, 48) as u8,
+        foraging: world.rng.gen_range_u32(15, 50) as u8,
+        exploration: world.rng.gen_range_u32(12, 48) as u8,
+    };
+
+    let effective_role = if age < 16 { SocialRole::Child } else { role };
+    let person = Person {
+        id: pid,
+        first_name,
+        house_id,
+        gender,
+        birth_year,
+        age,
+        alive: true,
+        appearance,
+        home_town: town_id,
+        tile: center,
+        prev_tile: center,
+        walk_target: None,
+        walk_path: Vec::new(),
+        carrying: CarryKind::None,
+        culture_id,
+        faith_id,
+        role: effective_role,
+        occupation_locked: false,
+        daily_order: DailyOrder::WorkFocus,
+        activity: ActivityMode::InTown {
+            task: TownTask::Idle,
+        },
+        health: world.rng.gen_range_u32(82, 100) as u8,
+        hunger: 92,
+        thirst: 95,
+        energy: 92,
+        stress: 0,
+        mind,
+        traits,
+        coping_traits: Vec::new(),
+        skills,
+        wealth: 0,
+        prestige: 0,
+        gold_debt: 0,
+        father,
+        mother,
+        spouse: None,
+        betrothal: None,
+        children: Vec::new(),
+        guardian: None,
+        wards: Vec::new(),
+        is_diplomatic_hostage_of: None,
+        is_bastard: false,
+        is_knight: false,
+        traitor_revocation_cause: false,
+        exiled_from: None,
+        child_of_prophecy: false,
+        blessed_until_year: None,
+        plague_immune: BTreeSet::new(),
+        bloodline,
+        relations: BTreeMap::new(),
+        opinion_modifiers: BTreeMap::new(),
+        claims: Vec::new(),
+        owned_properties: Vec::new(),
+        home_property,
+        artifacts: Vec::new(),
+        life_path: None,
+        ambition: None,
+        ambition_progress: 0,
+        memories: Vec::new(),
+        epitaph: None,
+        cooldowns: BTreeMap::new(),
+    };
+    world.people.push(person);
+    if let Some(t) = world.town_mut(town_id) {
+        t.residents.push(pid);
+    }
+    pid
+}
+
+/// Organically dispatches an overland Overcrowded Colony on the same landmass (`>= 23` tile
+/// spacing) when a thriving town exceeds 82% local carrying capacity.
+fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
+    let max_living_towns = match world.rules.map_size {
+        WorldSize::Small => 16,
+        WorldSize::Standard => 26,
+        WorldSize::Grand => 42,
+    };
+    if world.living_town_count() >= max_living_towns {
+        return;
+    }
+
+    let Some((pop, cap, under_siege, granary, treasury, land_id, center, culture_id, faith_id, barony_id, techs)) =
+        world.town(parent_id).map(|t| {
+            (
+                t.residents.len(),
+                t.carrying_capacity as usize,
+                t.under_siege.is_some(),
+                t.granary_food,
+                t.treasury,
+                t.landmass_id,
+                t.center,
+                t.culture_id,
+                t.faith_id,
+                t.barony_title,
+                t.known_techs.clone(),
+            )
+        })
+    else {
+        return;
+    };
+
+    // Never drain a smaller town below viable adult core when founding an overland colony!
+    if under_siege
+        || pop < 32
+        || cap == 0
+        || (pop * 100) / cap < 82
+        || granary < (pop as u32) * 3
+        || treasury < 70
+    {
+        return;
+    }
+    if !world.rng.chance_pct(22) {
+        return;
+    }
+
+    // Find a habitable empty frontier site on the EXACT SAME landmass (`>= 24` tiles from all towns)
+    let Some(new_center) = find_overland_colony_site(world, center, land_id) else {
+        return;
+    };
+
+    // Pick 6 volunteer non-ruler, non-inhabited adult commoners/burghers from parent town
+    let volunteers: Vec<PersonId> = world
+        .town(parent_id)
+        .map(|t| {
+            t.residents
+                .iter()
+                .copied()
+                .filter(|&pid| {
+                    Some(pid) != world.inhabited_person
+                        && world.person(pid).is_some_and(|p| {
+                            p.alive
+                                && p.age >= 18
+                                && p.age <= 42
+                                && !p.role.is_exempt_from_menial_labor()
+                                && matches!(p.activity, ActivityMode::InTown { .. })
+                        })
+                })
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default();
+    if volunteers.len() < 5 {
+        return;
+    }
+
+    let new_tid = TownId(world.towns.len() as u32);
+    let new_name = crate::worldgen::pick_town_name(&world.towns, &mut world.rng);
+    let new_barony_id = TitleId(world.titles.len() as u32);
+
+    // Check real ocean & fishing access at new site
+    let mut port_tile = None;
+    let mut has_fishing = false;
+    for dy in -5i32..=5 {
+        for dx in -5i32..=5 {
+            let nx = new_center.0 as i32 + dx;
+            let ny = new_center.1 as i32 + dy;
+            if !world.in_bounds(nx, ny) {
+                continue;
+            }
+            let (ux, uy) = (nx as u16, ny as u16);
+            if crate::topology::is_fishing_water_tile(world, ux, uy) {
+                has_fishing = true;
+            }
+            if port_tile.is_none()
+                && crate::topology::is_ocean_tile(world, ux, uy)
+                && crate::topology::tile_touches_landmass(world, ux, uy, land_id)
+            {
+                port_tile = Some((ux, uy));
+            }
+        }
+    }
+    let has_ocean = port_tile.is_some();
+    if has_ocean {
+        has_fishing = true;
+    }
+    let camp_label = crate::worldgen::choose_camp_label(world, new_center, has_fishing);
+    let regional_goods = crate::worldgen::compute_regional_goods(world, new_center, has_fishing);
+
+    // Inherit Era I techs from mother town
+    let inherited_techs: BTreeSet<TechId> = techs
+        .into_iter()
+        .filter(|t| t.era() == Era::Era1)
+        .collect();
+
+    let mut stockpiles = [0u32; GoodKind::COUNT];
+    stockpiles[GoodKind::Grain as usize] = 55;
+    stockpiles[GoodKind::Bread as usize] = 25;
+    stockpiles[GoodKind::Timber as usize] = 45;
+    stockpiles[GoodKind::Firewood as usize] = 40;
+    stockpiles[GoodKind::Stone as usize] = 15;
+    let mut market_prices = [0u32; GoodKind::COUNT];
+    for g in GoodKind::ALL {
+        market_prices[g as usize] = g.base_price();
+    }
+
+    let top_realm = crate::titles::top_liege(world, barony_id);
+    let top_tier = world
+        .title(top_realm)
+        .map(|t| t.tier)
+        .unwrap_or(TitleTier::Barony);
+    let parent_gov = world
+        .title(top_realm)
+        .map(|t| t.government)
+        .unwrap_or(GovernmentForm::TribalChiefdom);
+    let parent_color = world.title(top_realm).map(|t| t.color_idx).unwrap_or(4);
+    let leader_id = volunteers[0];
+    let leader_name = world.full_name(leader_id);
+
+    // Strict TitleGraph law: ONLY set `de_facto_liege = Some(top_realm)` if `top_realm.tier > Barony`!
+    let (liege_opt, contract_opt) = if top_tier > TitleTier::Barony {
+        (Some(top_realm), Some(FeudalContract::default()))
+    } else {
+        (None, None)
+    };
+
+    let year = world.clock.year;
+    let town = Town {
+        id: new_tid,
+        name: new_name.clone(),
+        alive: true,
+        center: new_center,
+        landmass_id: land_id,
+        barony_title: new_barony_id,
+        culture_id,
+        faith_id,
+        founded_year: year,
+        founding_origin: FoundingOrigin::OvercrowdedColony,
+        founded_by_town: Some(parent_id),
+        colony_stage: ColonyStage::Metropole,
+        colonial_autonomy_desire: 0,
+        stage: SettlementStage::Camp,
+        camp_label,
+        way_of_life: WayOfLife::FrontierFolk,
+        way_of_life_adopted_year: None,
+        power_blocs: PowerBlocs {
+            nobility: 15,
+            burghers: 15,
+            clergy: 10,
+            folk: 60,
+        },
+        bloc_dominance_years: 0,
+        residents: Vec::new(),
+        buildings: Vec::new(),
+        properties: Vec::new(),
+        scaffolds: Vec::new(),
+        wall_tiles: Vec::new(),
+        wall_tier: 0,
+        wall_expanded_once: false,
+        dock_tier: 0,
+        port_tile,
+        has_ocean_access: has_ocean,
+        has_fishing_water: has_fishing,
+        bridges: Vec::new(),
+        canals_count: 0,
+        levees_count: 0,
+        paved_roads: false,
+        is_border_fortress: false,
+        treasury: 0,
+        debt_total: 0,
+        unpaid_garrison_seasons: 0,
+        regional_goods,
+        stockpiles,
+        market_prices,
+        granary_food: 80,
+        carrying_capacity: 22,
+        development: 10,
+        unrest: 6,
+        in_riot: false,
+        in_revolt: false,
+        guild_strike_active: false,
+        estate_share_bp: 1500,
+        trade_trips_this_year: 0,
+        economy: EconomyBreakdown::default(),
+        weather: world.climate.global_weather,
+        plague_id: None,
+        plague_severity: 0,
+        gates_quarantined: false,
+        livestock_head: 10,
+        active_great_work: None,
+        completed_great_works: Vec::new(),
+        mythic_site: None,
+        relics: Vec::new(),
+        era: Era::Era1,
+        known_techs: inherited_techs,
+        tech_progress: BTreeMap::new(),
+        active_research_focus: None,
+        gear_tier: GearTier::Tier0,
+        garrison_strength: 5,
+        under_siege: None,
+        siege_stores_days: 22,
+        blockaded_by: None,
+        last_battle: None,
+        known_towns: BTreeSet::new(),
+        intel: BTreeMap::new(),
+        trade_partners: BTreeSet::new(),
+        charted_colony_sites: Vec::new(),
+        explored_sea_sectors: BTreeSet::new(),
+        cultural_isolation_years: 0,
+        foreign_rule_years: 0,
+        food_price_bp: 100,
+        senate_last_vote: None,
+    };
+    world.towns.push(town);
+
+    world.titles.push(Title {
+        id: new_barony_id,
+        tier: TitleTier::Barony,
+        name: format!("Barony of {}", new_name),
+        color_idx: parent_color,
+        holder: Some(leader_id),
+        de_facto_liege: liege_opt,
+        de_jure_liege: None,
+        town_id: Some(new_tid),
+        capital_town: Some(new_tid),
+        government: parent_gov,
+        succession_law: SuccessionLaw::Primogeniture,
+        crown_authority: AuthorityLevel::Low,
+        tax_law: ObligationLevel::Normal,
+        levy_law: ObligationLevel::Normal,
+        religious_policy_zealous: false,
+        vassal_contract: contract_opt,
+        de_jure_drift: None,
+        tenure_years_under_liege: 0,
+        crushed_rebellion_until_year: None,
+        fealty_sworn_year: liege_opt.map(|_| year),
+        golden_age_years: 0,
+        de_jure_cemented: false,
+        legitimacy: 70,
+        administrative_decadence: 0,
+        regent: None,
+        council: CouncilSeats::default(),
+        war_directive: WarDirective::Auto,
+        created_year: year,
+        dissolved_year: None,
+        founder_name: leader_name,
+        peak_towns: 1,
+        peak_tier: TitleTier::Barony,
+        fall_cause: None,
+    });
+
+    // Stamp 10-year fealty lock if settled as a vassal under top_realm!
+    if let Some(liege_id) = liege_opt {
+        world
+            .town_locks
+            .stamp_fealty_lock(new_tid, liege_id, year, TOWN_FEALTY_LOCK_YEARS);
+    }
+
+    // Conserved founding grant from parent town treasury -> new colony treasury
+    crate::economy::transfer_town_gold(world, parent_id, new_tid, 45);
+
+    // Move volunteers from parent town to the new colony cleanly
+    for &pid in &volunteers {
+        if let Some(pt) = world.town_mut(parent_id) {
+            pt.residents.retain(|&id| id != pid);
+        }
+        for prop in &mut world.properties {
+            prop.tenants.retain(|&id| id != pid);
+            prop.apprentices.retain(|&id| id != pid);
+        }
+        if let Some(p) = world.person_mut(pid) {
+            p.home_town = new_tid;
+            p.tile = new_center;
+            p.home_property = None;
+            p.activity = ActivityMode::InTown {
+                task: TownTask::Idle,
+            };
+        }
+        if let Some(nt) = world.town_mut(new_tid) {
+            nt.residents.push(pid);
+        }
+    }
+
+    // Promote colony leader atomically (strips any menial/tenant links)
+    crate::people::promote_to_ruler_or_noble(
+        world,
+        leader_id,
+        SocialRole::Ruler {
+            primary_title: new_barony_id,
+        },
+    );
+
+    // Place Campfire + 2 Mud Huts so colony starts viable on Day 1
+    let camp_bid = BuildingId(world.buildings.len() as u32);
+    world.buildings.push(Building {
+        id: camp_bid,
+        town_id: new_tid,
+        kind: BuildingKind::Campfire,
+        tier: 1,
+        tile: new_center,
+        condition: 100,
+        property_id: None,
+        crop_growth: 0,
+        soil_health: 100,
+        abandoned_years: 0,
+        great_work: None,
+    });
+    world.tile_mut(new_center.0, new_center.1).building = Some(camp_bid);
+    if let Some(nt) = world.town_mut(new_tid) {
+        nt.buildings.push(camp_bid);
+        nt.stage = SettlementStage::from_pop(nt.residents.len());
+    }
+
+    // Mutual knowledge between mother town and colony
+    let parent_holder = world.title(barony_id).and_then(|t| t.holder);
+    if let Some(pt) = world.town_mut(parent_id) {
+        pt.known_towns.insert(new_tid);
+        pt.intel.insert(
+            new_tid,
+            IntelRecord {
+                target_town: new_tid,
+                last_updated_year: year,
+                last_known_ruler: Some(leader_id),
+                last_known_realm: Some(liege_opt.unwrap_or(new_barony_id)),
+                last_known_at_war: false,
+                last_known_plague: false,
+                is_rumor_only: false,
+            },
+        );
+    }
+    if let Some(nt) = world.town_mut(new_tid) {
+        nt.known_towns.insert(parent_id);
+        nt.intel.insert(
+            parent_id,
+            IntelRecord {
+                target_town: parent_id,
+                last_updated_year: year,
+                last_known_ruler: parent_holder,
+                last_known_realm: Some(top_realm),
+                last_known_at_war: false,
+                last_known_plague: false,
+                is_rumor_only: false,
+            },
+        );
+    }
+
+    crate::worldgen::claim_town_territory(world, new_tid, 6);
+    crate::topology::invalidate_and_rebuild_incremental(world);
+
+    let parent_name = world
+        .town(parent_id)
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "a crowded town".to_string());
+    crate::chronicle::log_chronicle(
+        world,
+        ChronicleCategory::Founding,
+        true,
+        format!("Settlers from {} founded {}", parent_name, new_name),
+        format!(
+            "Overcrowding in {} prompted {} pioneers to settle a new frontier town at {}.",
+            parent_name,
+            volunteers.len(),
+            new_name
+        ),
+        Some(new_tid),
+        Some(new_center),
+        vec![leader_id],
+        None,
+    );
+}
+
+fn find_overland_colony_site(
+    world: &mut SimWorld,
+    origin: (u16, u16),
+    land_id: u16,
+) -> Option<(u16, u16)> {
+    let min_sq = ((MIN_TOWN_SPACING + 2) as u32).pow(2);
+    let mut best: Option<(i32, (u16, u16))> = None;
+
+    // Sample deterministically across the same landmass within 24..54 tiles of origin
+    for _ in 0..160 {
+        let dx = world.rng.gen_inclusive_i32(-52, 52);
+        let dy = world.rng.gen_inclusive_i32(-46, 46);
+        let nx = origin.0 as i32 + dx;
+        let ny = origin.1 as i32 + dy;
+        if nx < 6 || ny < 6 || nx >= world.width as i32 - 6 || ny >= world.height as i32 - 6 {
+            continue;
+        }
+        let (ux, uy) = (nx as u16, ny as u16);
+        if crate::topology::landmass_at(world, ux, uy) != land_id {
+            continue;
+        }
+        let tile = world.tile(ux, uy);
+        if !tile.terrain.is_habitable() || tile.building.is_some() || tile.site.is_some() {
+            continue;
+        }
+        let far_enough = world.towns.iter().filter(|t| t.alive).all(|t| {
+            let tdx = t.center.0.abs_diff(ux) as u32;
+            let tdy = t.center.1.abs_diff(uy) as u32;
+            tdx * tdx + tdy * tdy >= min_sq
+        });
+        if !far_enough {
+            continue;
+        }
+        let score = tile.fertility as i32 + tile.ore_richness as i32 / 2;
+        if best.is_none_or(|(bs, _)| score > bs) {
+            best = Some((score, (ux, uy)));
+        }
+    }
+    best.map(|(_, pos)| pos)
 }

@@ -26,6 +26,20 @@ pub struct RuntimeCounters {
     pub zero_convert_chronicle_spam: u32,
     pub rebel_redeclared_within_12yrs: u32,
     pub prisoner_started_faction_or_war: u32,
+    #[serde(default)]
+    pub illegal_town_independence: u32,
+    #[serde(default)]
+    pub war_score_100_snapback: u32,
+    #[serde(default)]
+    pub siege_without_active_war: u32,
+    #[serde(default)]
+    pub adult_under_child_regent: u32,
+    #[serde(default)]
+    pub traitor_remains_heir: u32,
+    #[serde(default)]
+    pub peace_driver_while_at_war: u32,
+    #[serde(default)]
+    pub vassal_foreign_war_drift: u32,
 
     // Liveness counters
     pub starting_ancestral_cultures: u32,
@@ -47,6 +61,24 @@ pub struct RuntimeCounters {
     pub higher_gear_battles: u32,
     pub higher_gear_wins: u32,
     pub next_dilemma_id: u32,
+    #[serde(default)]
+    pub alliance_calls_honoured: u32,
+    #[serde(default)]
+    pub allied_armies_fought: u32,
+    #[serde(default)]
+    pub allied_siege_reliefs: u32,
+    #[serde(default)]
+    pub intra_realm_relief_shipments: u32,
+    #[serde(default)]
+    pub crown_infra_grants: u32,
+    #[serde(default)]
+    pub new_world_intra_colony_trades: u32,
+    #[serde(default)]
+    pub archipelago_colonies_by_y100: u32,
+    #[serde(default)]
+    pub higher_power_battles: u32,
+    #[serde(default)]
+    pub higher_power_wins: u32,
 }
 
 /// Complete, lossless, deterministic world state for Genesis: Civilisation Simulator.
@@ -56,6 +88,8 @@ pub struct SimWorld {
     pub seed: u64,
     pub requested_preset: WorldPreset,
     pub preset: WorldPreset, // Resolved concrete preset (never "Random" after worldgen!)
+    #[serde(default)]
+    pub rules: WorldRules,
     pub starting_camps: u8,
     pub rng: SimRng,
     pub clock: SimClock,
@@ -68,6 +102,18 @@ pub struct SimWorld {
     pub regions: Vec<BiomeRegion>,
     pub climate: ClimateState,
     pub deer_herds: Vec<DeerHerd>,
+    /// Flat `width * height` cached contiguous BFS/Voronoi territory ownership grid.
+    #[serde(default)]
+    pub territory_owner: Vec<Option<TownId>>,
+    /// Biomes/terrains physically discovered by scouts or settlers.
+    #[serde(default)]
+    pub discovered_terrains: BTreeSet<TerrainKind>,
+    /// Flat `width * height` organic foot/cart road wear intensity (`0..=255`).
+    #[serde(default)]
+    pub road_wear: Vec<u8>,
+    /// Ephemeral visual-only event scenes rendered at 1x–5x (excluded from `state_hash()` & saves).
+    #[serde(skip)]
+    pub active_scenes: Vec<VisualScene>,
 
     // Single-Source-of-Truth Feudal & Social Graphs
     pub titles: Vec<Title>,
@@ -103,6 +149,8 @@ pub struct SimWorld {
     pub active_wars: Vec<War>,
     pub past_wars: Vec<War>,
     pub truces: Vec<Truce>,
+    #[serde(default)]
+    pub town_locks: TownLockLedger,
     pub armies: Vec<Army>,
     pub sieges: Vec<Siege>,
     pub ships: Vec<Ship>,
@@ -131,10 +179,25 @@ pub struct SimWorld {
 }
 
 impl SimWorld {
-    /// Generates a brand-new deterministic world ready at Year 1 Spring Day 1 Dawn
-    /// with synced non-zero town populations and precomputed topology.
+    /// Generates a brand-new deterministic world using explicit `WorldRules` (map size, mysticism mode,
+    /// optional starting camps), ready at Year 1 Spring Day 1 Dawn with synced non-zero town populations.
+    pub fn new_with_rules(seed: u64, preset: WorldPreset, rules: WorldRules) -> Self {
+        crate::worldgen::generate_world_with_rules(seed, preset, rules)
+    }
+
+    /// Generates a brand-new deterministic world with default Grand Empire rules (`224x160`, `Grounded`)
+    /// and the specified starting camp count.
     pub fn new(seed: u64, preset: WorldPreset, starting_camps: u8) -> Self {
-        crate::worldgen::generate_world(seed, preset, starting_camps.clamp(1, 8))
+        let rules = WorldRules {
+            starting_camps: Some(starting_camps.clamp(1, 12)),
+            ..WorldRules::default()
+        };
+        Self::new_with_rules(seed, preset, rules)
+    }
+
+    /// Convenience constructor delegating directly to `WorldRules::default()`.
+    pub fn new_default(seed: u64, preset: WorldPreset) -> Self {
+        Self::new_with_rules(seed, preset, WorldRules::default())
     }
 
     // ------------------------------------------------------------------------
@@ -244,6 +307,24 @@ impl SimWorld {
     // Unified Discrete Tick Orchestrator (Identical Math Across 1x..100x!)
     // ------------------------------------------------------------------------
 
+    /// Advances visual-only smooth subtick walking and ephemeral scene lifetimes at `1x–5x`.
+    /// Never called at `10x–100x` and NEVER perturbs `SimRng`, guaranteeing bit-exact `1x` vs `100x` determinism.
+    pub fn step_subtick_visual(&mut self) {
+        crate::people::step_subtick_walking(self);
+        for scene in &mut self.active_scenes {
+            scene.ttl_subticks = scene.ttl_subticks.saturating_sub(1);
+        }
+        self.active_scenes.retain(|s| s.ttl_subticks > 0);
+    }
+
+    /// Pushes an ephemeral visual-only scene (capped at 64 concurrent scenes for frame-time safety).
+    pub fn push_visual_scene(&mut self, scene: VisualScene) {
+        if self.active_scenes.len() >= 64 {
+            self.active_scenes.remove(0);
+        }
+        self.active_scenes.push(scene);
+    }
+
     /// Advances simulation by 1 DayPhase (4 phases/day, 32 days/year).
     pub fn step_phase(&mut self) {
         self.clock.total_phases += 1;
@@ -290,6 +371,12 @@ impl SimWorld {
                 self.step_year_internal();
             }
         }
+
+        // Keep wars, regencies, town economy breakdowns, and milestones 100% reconciled
+        // at end of every day so live frames AND Tick-0 Save->Reload stay bit-exact!
+        self.reconcile_wars_and_regencies();
+        crate::economy::recompute_all_town_economies(self);
+        crate::chronicle::update_milestones(self);
     }
 
     fn step_season_internal(&mut self) {
@@ -313,6 +400,85 @@ impl SimWorld {
         crate::buildings::step_year_ecology_and_ruins(self);
         crate::mystic::step_year_mystic(self);
         crate::chronicle::step_year_history(self);
+        if self.clock.year > 1 && self.clock.year % 50 == 0 {
+            self.archive_old_history();
+        }
+    }
+
+    /// Invoked every 50 years to keep 500–1000+ year saves and ticks lean: compacts bulky
+    /// transient fields (`memories`, `opinion_modifiers`, `relations`, `walk_path`, `cooldowns`)
+    /// on ancient dead non-notable commoners while strictly preserving Dynasty Tree parent/child
+    /// links, Rulers, Heroes, Notable Houses, Epitaphs, Wars, Named Ages, and Ruins.
+    pub fn archive_old_history(&mut self) {
+        let cutoff_year = self.clock.year.saturating_sub(40);
+        let mut protected: BTreeSet<PersonId> = BTreeSet::new();
+        for t in &self.titles {
+            if let Some(h) = t.holder {
+                protected.insert(h);
+            }
+        }
+        for h in &self.houses {
+            protected.insert(h.founder_id);
+            if let Some(head) = h.head_id {
+                protected.insert(head);
+            }
+        }
+        for b in &self.bloodlines {
+            protected.insert(b.founder_id);
+        }
+        for f in &self.faiths {
+            if let Some(pid) = f.founder_id {
+                protected.insert(pid);
+            }
+            if let Some(pid) = f.head_of_faith {
+                protected.insert(pid);
+            }
+        }
+        for r in &self.relics {
+            if let Some(pid) = r.subject_person {
+                protected.insert(pid);
+            }
+        }
+        for a in &self.artifacts {
+            if let Some(pid) = a.owner_id {
+                protected.insert(pid);
+            }
+        }
+
+        for p in &mut self.people {
+            if p.alive {
+                continue;
+            }
+            let death_year = match p.activity {
+                ActivityMode::Dead { year, .. } => year,
+                _ => continue,
+            };
+            if death_year > cutoff_year {
+                continue;
+            }
+            let is_notable = protected.contains(&p.id)
+                || p.epitaph.is_some()
+                || p.child_of_prophecy
+                || p.is_knight
+                || p.bloodline.is_some()
+                || p.prestige >= 50
+                || !p.claims.is_empty()
+                || matches!(
+                    p.role,
+                    SocialRole::Ruler { .. }
+                        | SocialRole::Clergy { .. }
+                        | SocialRole::LandedNoble { .. }
+                );
+            if !is_notable {
+                p.memories.clear();
+                p.opinion_modifiers.clear();
+                p.relations.clear();
+                p.walk_path.clear();
+                p.walk_target = None;
+                p.cooldowns.clear();
+                p.plague_immune.clear();
+            }
+        }
     }
 
     pub fn step_days(&mut self, days: u32) {
@@ -326,12 +492,79 @@ impl SimWorld {
         self.step_days(years.saturating_mul(DAYS_PER_YEAR));
     }
 
-    /// Recomputes derived caches immediately after worldgen or Save -> Load (Tick 0 sync).
+    /// Recomputes derived caches & reconciles wars, regencies (`age >= 16` exit), economy,
+    /// and milestones immediately after worldgen or Save -> Load (Tick 0 sync).
     pub fn sync_derived_state(&mut self) {
-        crate::topology::rebuild_topology(self);
+        let expected_tiles = (self.width as usize).saturating_mul(self.height as usize);
+        let topology_intact = self.topology.width == self.width
+            && self.topology.height == self.height
+            && self.topology.landmass_id.len() == expected_tiles
+            && self.topology.water_body_id.len() == expected_tiles;
+        if !topology_intact {
+            crate::topology::rebuild_topology(self);
+        }
+        self.reconcile_wars_and_regencies();
         crate::titles::reconcile_all_titles(self);
         crate::economy::recompute_all_town_economies(self);
         crate::chronicle::update_milestones(self);
+    }
+
+    /// Idempotent Tick-0 reconciliation for active wars, orphaned sieges, adult regency exits,
+    /// and expired town-level truce/fealty/rebellion locks. Never perturbs `SimRng`.
+    pub fn reconcile_wars_and_regencies(&mut self) {
+        let year = self.clock.year;
+        self.town_locks.prune_expired(year);
+
+        // Exit regencies immediately once holder reaches adulthood (age >= 16) and is not imprisoned,
+        // or if the regent themselves is dead or a child (< 16).
+        for idx in 0..self.titles.len() {
+            let clear_regent = {
+                let title = &self.titles[idx];
+                if title.dissolved_year.is_some() {
+                    title.regent.is_some()
+                } else if let Some(reg) = &title.regent {
+                    let regent_invalid = !self
+                        .people
+                        .get(reg.regent_id.index())
+                        .is_some_and(|rp| rp.alive && rp.age >= 16);
+                    let holder_is_free_adult = title
+                        .holder
+                        .and_then(|hid| self.people.get(hid.index()))
+                        .is_some_and(|hp| {
+                            hp.alive
+                                && hp.age >= 16
+                                && !matches!(hp.activity, ActivityMode::Imprisoned { .. })
+                        });
+                    regent_invalid || holder_is_free_adult
+                } else {
+                    false
+                }
+            };
+            if clear_regent {
+                self.titles[idx].regent = None;
+            }
+        }
+
+        // Remove finished/malformed wars from active_wars and strip orphaned sieges/blockades.
+        self.active_wars
+            .retain(|w| w.outcome.is_none() && !w.attackers.is_empty() && !w.defenders.is_empty());
+        let active_war_ids: BTreeSet<WarId> = self.active_wars.iter().map(|w| w.id).collect();
+        self.sieges.retain(|s| {
+            active_war_ids.contains(&s.war_id)
+                && self
+                    .towns
+                    .get(s.town_id.index())
+                    .is_some_and(|t| t.alive)
+        });
+        for town in &mut self.towns {
+            if let Some(wid) = town.under_siege {
+                if !active_war_ids.contains(&wid) || !town.alive {
+                    town.under_siege = None;
+                    town.blockaded_by = None;
+                }
+            }
+        }
+        crate::war::reconcile_war_truce_and_prisoner_factions(self);
     }
 
     // ------------------------------------------------------------------------
@@ -356,6 +589,14 @@ impl SimWorld {
 
     pub fn from_binary_save(bytes: &[u8]) -> Result<Self, SaveError> {
         crate::save::from_binary_save(bytes)
+    }
+
+    pub fn to_portable_code(&self) -> Result<String, SaveError> {
+        crate::save::to_portable_code(self)
+    }
+
+    pub fn from_portable_code(code: &str) -> Result<Self, SaveError> {
+        crate::save::from_portable_code(code)
     }
 
     pub fn state_hash(&self) -> u64 {

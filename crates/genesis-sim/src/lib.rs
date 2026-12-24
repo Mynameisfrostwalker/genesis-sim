@@ -42,5 +42,8 @@ pub mod save;
 
 pub use id::*;
 pub use rng::SimRng;
-pub use types::*;
+pub use types::{
+    CarryKind, MysticismMode, TownLockLedger, VisualScene, VisualSceneKind, WorldRules, WorldSize,
+    *,
+};
 pub use world::{RuntimeCounters, SimWorld};
