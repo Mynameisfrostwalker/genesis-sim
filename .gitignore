@@ -1,0 +1,25 @@
+# Rust build artifacts
+/target
+**/target/
+**/*.rs.bk
+*.pdb
+*.dwp
+
+# WASM / web packaging outputs
+/dist
+/pkg
+
+# Temporary / probe / QA artifacts & save dumps
+*.log
+*.tmp
+/saves/*.json
+/saves/*.bin
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
