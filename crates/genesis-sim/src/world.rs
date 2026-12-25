@@ -159,6 +159,11 @@ pub struct RuntimeCounters {
     pub last_ambient_card_kind: String,
     #[serde(default)]
     pub ambient_card_cooldowns: std::collections::BTreeMap<String, u32>,
+    // v7 inland colony liveness & role interaction safety counters
+    #[serde(default)]
+    pub inland_colonies_founded: u32,
+    #[serde(default)]
+    pub role_leaked_interactions: u32,
 }
 
 /// Complete, lossless, deterministic world state for Genesis: Civilisation Simulator.

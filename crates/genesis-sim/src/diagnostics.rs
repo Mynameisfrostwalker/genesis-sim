@@ -1190,13 +1190,108 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
         }
     }
 
+    // --- v7 Hard Forbidden Checks (ALL MUST == 0!) ---
+    d.inland_colonies_founded = world.counters.inland_colonies_founded;
+    d.role_leaked_interactions = world.counters.role_leaked_interactions;
+
+    // 1. Active unembarked non-besieging armies must not remain stalled for >= 16 daytime phases
+    for army in &world.armies {
+        if !army.active || army.embarked_ship.is_some() {
+            continue;
+        }
+        let is_besieging = world
+            .sieges
+            .iter()
+            .any(|s| s.besieger_army == army.id);
+        if !is_besieging && army.stuck_phases >= 16 {
+            d.stuck_armies = d.stuck_armies.saturating_add(1);
+        }
+    }
+
+    // 2. Living towns on the same physical continent (connected across non-water tiles)
+    // must share a valid non-zero walkable landmass_id (catches mountain-cage splits & stale IDs).
+    let living_town_ids: Vec<(TownId, (u16, u16), u16)> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive)
+        .map(|t| (t.id, t.center, t.landmass_id))
+        .collect();
+    if living_town_ids.len() >= 2 {
+        let w = world.width as usize;
+        let h = world.height as usize;
+        let mut continent_id = vec![0u16; w * h];
+        let mut next_cid = 0u16;
+        let mut queue = std::collections::VecDeque::new();
+        for &(_, (tx, ty), _) in &living_town_ids {
+            if !world.in_bounds(tx as i32, ty as i32) {
+                continue;
+            }
+            let start = world.tile_idx(tx, ty);
+            if continent_id[start] != 0 {
+                continue;
+            }
+            next_cid = next_cid.saturating_add(1);
+            continent_id[start] = next_cid;
+            queue.clear();
+            queue.push_back((tx, ty));
+            while let Some((cx, cy)) = queue.pop_front() {
+                for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = cx as i32 + dx;
+                    let ny = cy as i32 + dy;
+                    if !world.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    let nidx = world.tile_idx(nx as u16, ny as u16);
+                    if continent_id[nidx] != 0 {
+                        continue;
+                    }
+                    let nt = world.tiles[nidx];
+                    let land_or_bridge = !nt.terrain.is_water()
+                        || matches!(nt.bridge, BridgeMaterial::Timber | BridgeMaterial::StoneArch);
+                    if land_or_bridge {
+                        continent_id[nidx] = next_cid;
+                        queue.push_back((nx as u16, ny as u16));
+                    }
+                }
+            }
+        }
+        for i in 0..living_town_ids.len() {
+            let (_a, (ax, ay), al_stored) = living_town_ids[i];
+            let ac = if world.in_bounds(ax as i32, ay as i32) {
+                continent_id[world.tile_idx(ax, ay)]
+            } else {
+                0
+            };
+            let al = crate::topology::nearest_walkable_tile(world, (ax, ay), 3)
+                .map(|(px, py)| crate::topology::landmass_at(world, px, py))
+                .unwrap_or(al_stored);
+            for j in (i + 1)..living_town_ids.len() {
+                let (_b, (bx, by), bl_stored) = living_town_ids[j];
+                let bc = if world.in_bounds(bx as i32, by as i32) {
+                    continent_id[world.tile_idx(bx, by)]
+                } else {
+                    0
+                };
+                if ac != 0 && ac == bc {
+                    let bl = crate::topology::nearest_walkable_tile(world, (bx, by), 3)
+                        .map(|(px, py)| crate::topology::landmass_at(world, px, py))
+                        .unwrap_or(bl_stored);
+                    if al == 0 || bl == 0 || al != bl {
+                        d.disconnected_same_landmass_towns =
+                            d.disconnected_same_landmass_towns.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
     d
 }
 
 /// Formats a concise multi-line audit report listing any non-zero forbidden counters + liveness summary.
 pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
     let mut lines = Vec::new();
-    let checks: [(&str, u32); 65] = [
+    let checks: [(&str, u32); 68] = [
         ("water_walking_entities", d.water_walking_entities),
         ("ships_blocked_by_islands", d.ships_blocked_by_islands),
         ("landlocked_trade_ports", d.landlocked_trade_ports),
@@ -1310,6 +1405,12 @@ pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
         ),
         ("outlaw_inside_town", d.outlaw_inside_town),
         ("wall_on_mythic_site", d.wall_on_mythic_site),
+        ("stuck_armies", d.stuck_armies),
+        (
+            "disconnected_same_landmass_towns",
+            d.disconnected_same_landmass_towns,
+        ),
+        ("role_leaked_interactions", d.role_leaked_interactions),
     ];
 
     lines.push(format!(
@@ -1334,7 +1435,7 @@ pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
         d.sacred_city_share_pct
     ));
     lines.push(format!(
-        "History/War/Sea: era={} milestones={}/7 duchies={} empires={} revocations={} PUs={} schemes={}/{} sieges={} camps={} forages={} colonies={} naval={} ships={}",
+        "History/War/Sea: era={} milestones={}/7 duchies={} empires={} revocations={} PUs={} schemes={}/{} sieges={} camps={} forages={} colonies={} (inland={}) naval={} ships={}",
         d.highest_era_reached,
         d.milestones_unlocked,
         d.de_jure_duchies_created,
@@ -1347,6 +1448,7 @@ pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
         d.army_field_camps,
         d.army_forages,
         d.overseas_colonies_founded,
+        d.inland_colonies_founded,
         d.naval_battles_fought,
         d.active_ships
     ));

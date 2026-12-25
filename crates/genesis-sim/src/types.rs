@@ -1281,6 +1281,7 @@ pub enum FoundingOrigin {
     FirstSettlement,
     OvercrowdedColony,
     ResourceOutpost,
+    TradeOutpost,
     MonasticShrine,
     RoyalBorderFortress,
     ExileHereticRefuge,
@@ -1294,6 +1295,7 @@ impl FoundingOrigin {
             Self::FirstSettlement => "a First Settlement",
             Self::OvercrowdedColony => "an Overcrowded Colony",
             Self::ResourceOutpost => "a Resource Outpost",
+            Self::TradeOutpost => "a Trade Outpost",
             Self::MonasticShrine => "a Monastic Shrine",
             Self::RoyalBorderFortress => "a Royal Border Fortress",
             Self::ExileHereticRefuge => "an Exile Refuge",
@@ -1494,6 +1496,8 @@ pub struct Town {
     pub intel: BTreeMap<TownId, IntelRecord>,
     pub trade_partners: BTreeSet<TownId>,
     pub charted_colony_sites: Vec<(u16, u16)>,
+    #[serde(default)]
+    pub charted_inland_sites: Vec<(u16, u16, FoundingOrigin)>,
     pub explored_sea_sectors: BTreeSet<u16>,
     pub cultural_isolation_years: u16,
     pub foreign_rule_years: u16,
@@ -2539,6 +2543,8 @@ pub struct Person {
     pub appearance: CharacterAppearance,
 
     pub home_town: TownId,
+    #[serde(default)]
+    pub visited_towns: BTreeSet<TownId>,
     pub tile: (u16, u16),
     #[serde(default)]
     pub prev_tile: (u16, u16),
@@ -3549,6 +3555,8 @@ pub struct Army {
     pub rations_days: u16,
     pub camped_tonight: bool,
     pub days_since_landing: u16,
+    #[serde(default)]
+    pub stuck_phases: u16,
     pub active: bool,
 }
 
@@ -4140,6 +4148,41 @@ pub struct DeerHerd {
     pub vis: DeerVisState,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum SignatureOrderKind {
+    SenateElectionBribe,
+    CharterTradeEnclave,
+    HirePrivateers,
+    ClanRaidingExpedition,
+    HonorDuelLeadership,
+    ExcommunicateRuler,
+    SponsorMissionaryVoyage,
+}
+
+impl SignatureOrderKind {
+    pub const ALL: [SignatureOrderKind; 7] = [
+        Self::SenateElectionBribe,
+        Self::CharterTradeEnclave,
+        Self::HirePrivateers,
+        Self::ClanRaidingExpedition,
+        Self::HonorDuelLeadership,
+        Self::ExcommunicateRuler,
+        Self::SponsorMissionaryVoyage,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SenateElectionBribe => "Senate Election Bribe",
+            Self::CharterTradeEnclave => "Charter Trade Enclave",
+            Self::HirePrivateers => "Hire Privateers",
+            Self::ClanRaidingExpedition => "Clan Raiding Expedition",
+            Self::HonorDuelLeadership => "Honor Duel for Leadership",
+            Self::ExcommunicateRuler => "Excommunicate Ruler",
+            Self::SponsorMissionaryVoyage => "Sponsor Missionary Voyage",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum PlayerCommand {
     NewWorld {
@@ -4258,6 +4301,42 @@ pub enum PlayerCommand {
     },
     FormHybridCulture {
         target_culture: CultureId,
+    },
+    // v7 Property, Life Path, Inland Colony & Signature Realm Order Commands
+    BuyOrCommissionProperty {
+        town_id: TownId,
+        kind: BuildingKind,
+        existing_property: Option<PropertyId>,
+    },
+    BuyPersonalTradeShip {
+        town_id: TownId,
+    },
+    EnlistInWatchOrCompany {
+        town_id: TownId,
+    },
+    FoundAdventurerOrMercBand {
+        kind: CampKind,
+    },
+    BuyMayorCharterOrEnnoblement {
+        town_id: TownId,
+    },
+    GoOnPilgrimage {
+        target_town: TownId,
+    },
+    TendPlagueOrPreach {
+        town_id: TownId,
+    },
+    FoundOrJoinOrder {
+        town_id: TownId,
+    },
+    FoundInlandColony {
+        site: (u16, u16),
+        origin: FoundingOrigin,
+    },
+    SignatureRealmOrder {
+        order: SignatureOrderKind,
+        target_town: Option<TownId>,
+        target_person: Option<PersonId>,
     },
 }
 
@@ -4507,6 +4586,18 @@ pub struct SimDiagnostics {
     pub outlaw_inside_town: u32,
     #[serde(default)]
     pub wall_on_mythic_site: u32,
+
+    // --- v7 Hard Forbidden Counters (ALL MUST == 0!) ---
+    #[serde(default)]
+    pub stuck_armies: u32,
+    #[serde(default)]
+    pub disconnected_same_landmass_towns: u32,
+    #[serde(default)]
+    pub role_leaked_interactions: u32,
+
+    // --- v7 Liveness Metrics ---
+    #[serde(default)]
+    pub inland_colonies_founded: u32,
 }
 
 impl SimDiagnostics {
@@ -4576,5 +4667,8 @@ impl SimDiagnostics {
             + self.camp_inside_town_or_on_road
             + self.outlaw_inside_town
             + self.wall_on_mythic_site
+            + self.stuck_armies
+            + self.disconnected_same_landmass_towns
+            + self.role_leaked_interactions
     }
 }
