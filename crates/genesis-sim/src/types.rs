@@ -1107,6 +1107,28 @@ fn default_food_price_bp() -> u16 {
     100
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum CropKind {
+    #[default]
+    Wheat,
+    Flax,
+    Barley,
+    Rice,
+    Rye,
+}
+
+impl CropKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wheat => "Wheat",
+            Self::Flax => "Flax",
+            Self::Barley => "Barley",
+            Self::Rice => "Rice",
+            Self::Rye => "Rye",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Building {
     pub id: BuildingId,
@@ -1118,6 +1140,8 @@ pub struct Building {
     pub property_id: Option<PropertyId>,
     #[serde(default)]
     pub crop_growth: u8,
+    #[serde(default)]
+    pub crop_kind: CropKind,
     #[serde(default = "default_soil_health")]
     pub soil_health: u8,
     #[serde(default)]
@@ -2093,6 +2117,27 @@ pub struct FieldMission {
     pub rations_days: u16,
     pub camped_tonight: bool,
     pub sponsor_id: Option<PersonId>, // Noble/Ruler patron sponsoring a delve
+    #[serde(default)]
+    pub returning_home: bool,
+    #[serde(default)]
+    pub path: Vec<(u16, u16)>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum InhabitGateAction {
+    Migrate,
+    LeadSettlers,
+    TradeTrip,
+    SendEnvoy,
+    WarAndPeace,
+    VassalCharter,
+    JoinFaction,
+    RivalAction,
+    Enlist,
+    Delve,
+    WarDirective,
+    CultureHybrid,
+    FoundColony,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -2470,6 +2515,10 @@ pub struct AmbientWorldLife {
     pub last_pasture_count: usize,
 }
 
+fn default_company_need() -> u8 {
+    75
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Person {
     pub id: PersonId,
@@ -2506,6 +2555,8 @@ pub struct Person {
     pub hunger: u8,       // 0..=100 (100 = full)
     pub thirst: u8,       // 0..=100 (100 = hydrated)
     pub energy: u8,       // 0..=100 (100 = rested)
+    #[serde(default = "default_company_need")]
+    pub company: u8,      // 0..=100 (100 = socialized)
     pub stress: u8,       // 0..=100
     pub mind: MindAxes,
     pub traits: Vec<Trait>, // 2..=3 traits
@@ -3556,6 +3607,12 @@ pub struct Caravan {
     pub gold_carried: u32,
     pub returning: bool,
     pub active: bool,
+    #[serde(skip)]
+    pub vis_x: f32,
+    #[serde(skip)]
+    pub vis_y: f32,
+    #[serde(skip)]
+    pub vis_initialized: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4412,6 +4469,24 @@ pub struct SimDiagnostics {
     pub puritan_reformations: u32,
     #[serde(default)]
     pub border_syncretisms: u32,
+
+    // --- v5 Sprint 31-32 Forbidden Counters (ALL MUST == 0!) ---
+    #[serde(default)]
+    pub noble_land_without_fields: u32,
+    #[serde(default)]
+    pub lingering_battle_anims: u32,
+    #[serde(default)]
+    pub duplicate_or_malformed_realm_names: u32,
+    #[serde(default)]
+    pub contradictory_bloc_nature: u32,
+    #[serde(default)]
+    pub insult_card_spam: u32,
+    #[serde(default)]
+    pub fake_teleported_contacts: u32,
+
+    // --- v5 Liveness Metrics ---
+    #[serde(default)]
+    pub physical_first_contacts: u32,
 }
 
 impl SimDiagnostics {
@@ -4470,5 +4545,11 @@ impl SimDiagnostics {
             + self.late_first_field_spam
             + self.besieged_or_revolting_towns_booming
             + self.indebted_town_booming
+            + self.noble_land_without_fields
+            + self.lingering_battle_anims
+            + self.duplicate_or_malformed_realm_names
+            + self.contradictory_bloc_nature
+            + self.insult_card_spam
+            + self.fake_teleported_contacts
     }
 }

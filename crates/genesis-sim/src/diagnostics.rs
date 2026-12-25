@@ -1050,13 +1050,104 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
     d.puritan_reformations = world.counters.puritan_reformations;
     d.border_syncretisms = world.counters.border_syncretisms;
 
+    // v5 Sprint 31-32 invariants
+    d.physical_first_contacts = world.counters.physical_first_contacts;
+    d.fake_teleported_contacts = world.counters.fake_teleported_contacts;
+    d.insult_card_spam = world.counters.insult_card_spam_events;
+
+    // 1. noble_land_without_fields: no town with 0 FarmPlots or lacking Agriculture may have noble FarmPlot estates
+    for tw in &world.towns {
+        if !tw.alive {
+            continue;
+        }
+        let has_ag = tw.known_techs.contains(&TechId::Agriculture);
+        let farm_count = tw
+            .buildings
+            .iter()
+            .filter(|bid| {
+                world
+                    .buildings
+                    .get(bid.index())
+                    .is_some_and(|b| b.kind == BuildingKind::FarmPlot && b.abandoned_years == 0)
+            })
+            .count();
+        if farm_count == 0 || !has_ag {
+            let bad_estates = tw
+                .properties
+                .iter()
+                .filter(|pid| {
+                    world.properties.get(pid.index()).is_some_and(|pr| {
+                        pr.is_noble_estate && pr.kind == BuildingKind::FarmPlot
+                    })
+                })
+                .count() as u32;
+            d.noble_land_without_fields = d.noble_land_without_fields.saturating_add(bad_estates);
+        }
+    }
+
+    // 2. lingering_battle_anims: combat/siege VFX must not persist when wars/sieges are inactive or ttl == 0
+    let any_siege = world.towns.iter().any(|t| t.alive && t.under_siege.is_some());
+    for sc in &world.active_scenes {
+        let is_combat = matches!(
+            sc.kind,
+            VisualSceneKind::FieldClash | VisualSceneKind::SiegeAssault
+        );
+        if is_combat
+            && (sc.ttl_subticks == 0
+                || (world.active_wars.is_empty() && !any_siege))
+        {
+            d.lingering_battle_anims = d.lingering_battle_anims.saturating_add(1);
+        }
+    }
+
+    // 3. duplicate_or_malformed_realm_names: unique clean names, no parenthetical duplicates or doubled prefixes
+    let mut seen_realm_names: BTreeSet<String> = BTreeSet::new();
+    for title in &world.titles {
+        if title.dissolved_year.is_some() || title.de_facto_liege.is_some() {
+            continue;
+        }
+        let nm = title.name.trim();
+        let malformed = nm.contains(" (")
+            || nm.contains("Kingdom of Kingdom")
+            || nm.contains("Duchy of Duchy")
+            || nm.contains("Empire of Empire")
+            || nm.contains("Barony of Barony");
+        if malformed || !seen_realm_names.insert(nm.to_string()) {
+            d.duplicate_or_malformed_realm_names =
+                d.duplicate_or_malformed_realm_names.saturating_add(1);
+        }
+    }
+
+    // 4. contradictory_bloc_nature: bloc >= 65% for >= 6 years must not sit in contradictory gov form
+    for tw in &world.towns {
+        if !tw.alive || tw.bloc_dominance_years < 6 {
+            continue;
+        }
+        let Some(top_r) = crate::titles::town_top_realm(world, tw.id) else {
+            continue;
+        };
+        if crate::titles::realm_capital_town(world, top_r) != Some(tw.id) {
+            continue;
+        }
+        let Some(gov) = world.title(top_r).map(|t| t.government) else {
+            continue;
+        };
+        let b = tw.power_blocs;
+        let bad = (b.nobility >= 65 && gov == GovernmentForm::FreeCharteredCity)
+            || (b.burghers >= 65 && gov == GovernmentForm::TribalChiefdom)
+            || (b.clergy >= 65 && matches!(gov, GovernmentForm::MaritimeRepublic | GovernmentForm::TribalChiefdom));
+        if bad {
+            d.contradictory_bloc_nature = d.contradictory_bloc_nature.saturating_add(1);
+        }
+    }
+
     d
 }
 
 /// Formats a concise multi-line audit report listing any non-zero forbidden counters + liveness summary.
 pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
     let mut lines = Vec::new();
-    let checks: [(&str, u32); 54] = [
+    let checks: [(&str, u32); 60] = [
         ("water_walking_entities", d.water_walking_entities),
         ("ships_blocked_by_islands", d.ships_blocked_by_islands),
         ("landlocked_trade_ports", d.landlocked_trade_ports),
@@ -1150,6 +1241,15 @@ pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
             d.besieged_or_revolting_towns_booming,
         ),
         ("indebted_town_booming", d.indebted_town_booming),
+        ("noble_land_without_fields", d.noble_land_without_fields),
+        ("lingering_battle_anims", d.lingering_battle_anims),
+        (
+            "duplicate_or_malformed_realm_names",
+            d.duplicate_or_malformed_realm_names,
+        ),
+        ("contradictory_bloc_nature", d.contradictory_bloc_nature),
+        ("insult_card_spam", d.insult_card_spam),
+        ("fake_teleported_contacts", d.fake_teleported_contacts),
     ];
 
     lines.push(format!(

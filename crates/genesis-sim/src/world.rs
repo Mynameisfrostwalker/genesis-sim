@@ -146,6 +146,19 @@ pub struct RuntimeCounters {
     pub puritan_reformations: u32,
     #[serde(default)]
     pub border_syncretisms: u32,
+    // v5 physical contact & ambient cooldown tracking
+    #[serde(default)]
+    pub physical_first_contacts: u32,
+    #[serde(default)]
+    pub fake_teleported_contacts: u32,
+    #[serde(default)]
+    pub insult_card_spam_events: u32,
+    #[serde(default)]
+    pub last_ambient_card_day: u32,
+    #[serde(default)]
+    pub last_ambient_card_kind: String,
+    #[serde(default)]
+    pub ambient_card_cooldowns: std::collections::BTreeMap<String, u32>,
 }
 
 /// Complete, lossless, deterministic world state for Genesis: Civilisation Simulator.
