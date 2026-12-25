@@ -1393,6 +1393,14 @@ pub struct Town {
     pub guild_strike_active: bool,
     pub estate_share_bp: u16, // 0..=10000 (% noble estates vs freehold)
     pub trade_trips_this_year: u16,
+    #[serde(default)]
+    pub trade_trips_last_year: u16,
+    #[serde(default)]
+    pub last_season_revenue: u32,
+    #[serde(default)]
+    pub last_season_upkeep: u32,
+    #[serde(default)]
+    pub iron_deficit_seasons: u8,
     pub economy: EconomyBreakdown,
     #[serde(default)]
     pub senate_last_vote: Option<String>,
@@ -3159,6 +3167,18 @@ pub struct BattleRecord {
     pub defender_name: String,
     pub attacker_count: u16,
     pub defender_count: u16,
+    #[serde(default)]
+    pub attacker_inf: u16,
+    #[serde(default)]
+    pub attacker_cav: u16,
+    #[serde(default)]
+    pub attacker_arch: u16,
+    #[serde(default)]
+    pub defender_inf: u16,
+    #[serde(default)]
+    pub defender_cav: u16,
+    #[serde(default)]
+    pub defender_arch: u16,
     pub attacker_power_x10: u32,
     pub defender_power_x10: u32,
     pub attacker_gear: GearTier,

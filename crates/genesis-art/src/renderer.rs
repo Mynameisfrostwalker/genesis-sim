@@ -498,16 +498,42 @@ pub fn render_world(
                     let b_var = (tile_hash(tx as u32, ty as u32, 333) & 1) as u8;
                     let is_abandoned =
                         bldg.kind == BuildingKind::Dwelling && bldg.abandoned_years > 0;
-                    let sp = if let Some(gw) = bldg.great_work {
-                        sprites.get_great_work(gw)
-                    } else if bldg.kind == BuildingKind::FarmPlot {
-                        sprites.get_farm_by_growth(bldg.crop_growth, season)
-                    } else if is_abandoned {
-                        sprites.get_abandoned_dwelling(bldg.tier)
+                    if bldg.kind == BuildingKind::Dock {
+                        // Detect adjacent coastal water direction (0=N, 1=E, 2=S, 3=W) and draw a
+                        // crisp directional pier extending out OVER the adjacent sea tile!
+                        let dirs: [(i32, i32, u8); 4] = [(0, -1, 0), (1, 0, 1), (0, 1, 2), (-1, 0, 3)];
+                        let water_dir = dirs.iter().copied().find(|&(dx, dy, _)| {
+                            let nx = tx + dx;
+                            let ny = ty + dy;
+                            world.in_bounds(nx, ny)
+                                && world.tile(nx as u16, ny as u16).terrain.is_water()
+                        });
+                        if let Some((dx, dy, dir_idx)) = water_dir {
+                            let land_sp = sprites.get_building(bldg.kind, bldg.tier, season, lit, anim_frame, b_var);
+                            buf.blit_sprite_anchored_nearest(land_sp, sx0, sy0, zoom);
+                            let pier_sp = sprites.get_dock_pier_dir(dir_idx);
+                            let wx0 = tile_screen_x(tx + dx);
+                            let wy0 = tile_screen_y(ty + dy);
+                            // Draw half-overlap pier jutting cleanly onto coastal water
+                            let px0 = sx0 + (wx0 - sx0) * 3 / 4;
+                            let py0 = sy0 + (wy0 - sy0) * 3 / 4;
+                            buf.blit_sprite_exact(pier_sp, px0, py0, sw, sh);
+                        } else {
+                            let sp = sprites.get_building(bldg.kind, bldg.tier, season, lit, anim_frame, b_var);
+                            buf.blit_sprite_anchored_nearest(sp, sx0, sy0, zoom);
+                        }
                     } else {
-                        sprites.get_building(bldg.kind, bldg.tier, season, lit, anim_frame, b_var)
-                    };
-                    buf.blit_sprite_anchored_nearest(sp, sx0, sy0, zoom);
+                        let sp = if let Some(gw) = bldg.great_work {
+                            sprites.get_great_work(gw)
+                        } else if bldg.kind == BuildingKind::FarmPlot {
+                            sprites.get_farm_by_growth(bldg.crop_growth, season)
+                        } else if is_abandoned {
+                            sprites.get_abandoned_dwelling(bldg.tier)
+                        } else {
+                            sprites.get_building(bldg.kind, bldg.tier, season, lit, anim_frame, b_var)
+                        };
+                        buf.blit_sprite_anchored_nearest(sp, sx0, sy0, zoom);
+                    }
 
                     // Warm circular night torchlight around lit occupied buildings, Great Works, hearths & forges!
                     let emit_night = lit
@@ -596,7 +622,7 @@ pub fn render_world(
         buf.fill_rect_blend(bx, by, fill_w.max(1), bar_h, [86, 224, 110, 255]);
     }
 
-    // 3e. Harbor Blockade Iron Chains + Crimson Crossed-Anchor Pennant on Blockaded Ports!
+    // 3e. Harbor Blockade Iron Chains + Offshore Red-Pennant Blockade Galley!
     for town in &world.towns {
         if !town.alive || town.blockaded_by.is_none() {
             continue;
@@ -609,6 +635,21 @@ pub fn render_world(
             let sw = (tile_screen_x(bx as i32 + 1) - sx0).max(1);
             let sh = (tile_screen_y(by as i32 + 1) - sy0).max(1);
             buf.blit_sprite_exact(&sprites.blockade_chain, sx0, sy0, sw, sh);
+
+            // If no active WarGalley is already rendered within 2 tiles of the port, show a crisp offshore blockade ship!
+            let has_ship_near = world.ships.iter().any(|s| {
+                s.active
+                    && matches!(s.kind, ShipKind::WarGalley | ShipKind::TroopTransport)
+                    && s.tile.0.abs_diff(bx) <= 2
+                    && s.tile.1.abs_diff(by) <= 2
+            });
+            if !has_ship_near {
+                let (ox, oy) = find_adjacent_water_tile(world, bx, by).unwrap_or((bx, by));
+                let bob = ((opts.anim_time_secs * 2.6).sin() * zoom).round() as i32;
+                let gs_x = tile_screen_x(ox as i32);
+                let gs_y = tile_screen_y(oy as i32) + bob;
+                buf.blit_sprite_exact(sprites.get_ship(ShipKind::WarGalley), gs_x, gs_y, sw, sh);
+            }
         }
     }
 
@@ -751,7 +792,36 @@ pub fn render_world(
                 buf.blit_sprite_anchored_nearest(&sprites.siege_trebuchet, trx, smy, zoom);
                 buf.blit_sprite_exact(&sprites.siege_ram, smx, smy, sw, sh);
             }
-            buf.blit_sprite_exact(&sprites.siege_smoke[anim_frame as usize], smx, smy - (sh / 3), sw, sh);
+            // Render breach smoke on nearest wall tile once progress >= 20 or breach_level >= 1
+            if siege.progress >= 20 || siege.breach_level >= 1 {
+                let wall_pos = town
+                    .wall_tiles
+                    .iter()
+                    .copied()
+                    .min_by_key(|&(wx, wy)| {
+                        let dx = wx as i32 - stx;
+                        let dy = wy as i32 - sty;
+                        dx * dx + dy * dy
+                    })
+                    .unwrap_or((stx as u16, sty as u16));
+                let bwx = tile_screen_x(wall_pos.0 as i32);
+                let bwy = tile_screen_y(wall_pos.1 as i32);
+                buf.blit_sprite_exact(
+                    &sprites.siege_smoke[anim_frame as usize],
+                    bwx,
+                    bwy - (sh / 3),
+                    sw,
+                    sh,
+                );
+            } else {
+                buf.blit_sprite_exact(
+                    &sprites.siege_smoke[anim_frame as usize],
+                    smx,
+                    smy - (sh / 3),
+                    sw,
+                    sh,
+                );
+            }
 
             lights.push(LightEmitter {
                 sx: smx + sw / 2,

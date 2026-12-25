@@ -623,16 +623,30 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
         }
     } else {
         // Returned home to origin: deposit conserved coin & return cargo!
+        // Profit split: 35% merchant, 15% guild chest (if town has chapter), 50% town treasury!
         let mut merchant_cut = 0u32;
+        let mut guild_cut = 0u32;
         if let Some(mid) = merchant_id {
-            if world.person(mid).is_some_and(|p| p.alive) && gold_carried >= 6 {
-                merchant_cut = (gold_carried / 4).min(18);
+            if world.person(mid).is_some_and(|p| p.alive) && gold_carried >= 4 {
+                merchant_cut = ((gold_carried * 35) / 100).max(2);
                 if let Some(p) = world.person_mut(mid) {
                     p.wealth = p.wealth.saturating_add(merchant_cut);
                 }
             }
         }
-        let to_treasury = gold_carried.saturating_sub(merchant_cut);
+        let guild_id = world
+            .guilds
+            .iter()
+            .find(|g| g.chapters.contains(&origin))
+            .map(|g| g.id);
+        if let Some(gid) = guild_id {
+            let rem = gold_carried.saturating_sub(merchant_cut);
+            guild_cut = ((gold_carried * 15) / 100).min(rem);
+            if let Some(g) = world.guilds.get_mut(gid.index()) {
+                g.treasury = g.treasury.saturating_add(guild_cut);
+            }
+        }
+        let to_treasury = gold_carried.saturating_sub(merchant_cut + guild_cut);
         if let Some(o) = world.town_mut(origin) {
             o.treasury = o.treasury.saturating_add(to_treasury);
             if amount > 0 {
@@ -860,8 +874,33 @@ pub fn settle_sea_trade_arrival(
             world.economy_ledger.total_tolls_collected += port_toll as u64;
         }
         let net_origin = paid.saturating_sub(port_toll);
+        // Profit split: 35% captain, 15% guild chest, 50% town treasury!
+        let captain_id = world.ships.get(ship_id.index()).and_then(|s| s.captain_id);
+        let mut cap_cut = 0u32;
+        let mut guild_cut = 0u32;
+        if let Some(cid) = captain_id {
+            if world.person(cid).is_some_and(|p| p.alive) && net_origin >= 4 {
+                cap_cut = ((net_origin * 35) / 100).max(2);
+                if let Some(p) = world.person_mut(cid) {
+                    p.wealth = p.wealth.saturating_add(cap_cut);
+                }
+            }
+        }
+        if let Some(gid) = world
+            .guilds
+            .iter()
+            .find(|g| g.chapters.contains(&origin))
+            .map(|g| g.id)
+        {
+            let rem = net_origin.saturating_sub(cap_cut);
+            guild_cut = ((net_origin * 15) / 100).min(rem);
+            if let Some(g) = world.guilds.get_mut(gid.index()) {
+                g.treasury = g.treasury.saturating_add(guild_cut);
+            }
+        }
+        let town_cut = net_origin.saturating_sub(cap_cut + guild_cut);
         if let Some(o) = world.town_mut(origin) {
-            o.treasury = o.treasury.saturating_add(net_origin);
+            o.treasury = o.treasury.saturating_add(town_cut);
             o.trade_trips_this_year = o.trade_trips_this_year.saturating_add(1);
             o.trade_partners.insert(dest);
         }

@@ -442,10 +442,10 @@ pub fn continuous_day_ambient(day_time_01: f32, fast_forward_mode: bool) -> [f32
     if fast_forward_mode {
         return [1.0, 1.0, 1.0];
     }
-    const DAWN: [f32; 3] = [0.93, 0.88, 0.85];
+    const DAWN: [f32; 3] = [0.95, 0.90, 0.87];
     const DAY: [f32; 3] = [1.00, 1.00, 1.00];
-    const DUSK: [f32; 3] = [0.96, 0.85, 0.75];
-    const NIGHT: [f32; 3] = [0.58, 0.62, 0.78];
+    const DUSK: [f32; 3] = [0.98, 0.87, 0.76];
+    const NIGHT: [f32; 3] = [0.62, 0.68, 0.84];
 
     let t = day_time_01.rem_euclid(1.0);
     if t < 0.33 {

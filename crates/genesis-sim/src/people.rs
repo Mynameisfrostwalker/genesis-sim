@@ -304,6 +304,7 @@ pub fn step_subtick_walking(world: &mut SimWorld) {
             )
         };
         if !alive || (town_task_opt.is_none() && !is_field) {
+            world.people[idx].prev_tile = cur_tile;
             continue;
         }
         world.people[idx].prev_tile = cur_tile;

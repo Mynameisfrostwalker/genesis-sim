@@ -255,7 +255,12 @@ pub fn build_wooden_pier_immediate(world: &mut SimWorld, town_id: TownId) -> Opt
         abandoned_years: 0,
         great_work: None,
     });
-    world.tile_mut(tile.0, tile.1).building = Some(bid);
+    let wt = world.tile_mut(tile.0, tile.1);
+    wt.building = Some(bid);
+    if wt.wall != WallKind::None {
+        wt.wall = WallKind::None;
+        wt.wall_owner_town = None;
+    }
     if let Some(t) = world.town_mut(town_id) {
         t.buildings.push(bid);
         t.dock_tier = t.dock_tier.max(1);
@@ -616,7 +621,21 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
         t.development = t.development.saturating_add(3);
         if sc.kind == BuildingKind::Dock {
             t.dock_tier = t.dock_tier.max(sc.target_tier);
+            // Guarantee shoreline dock is never trapped behind a wall!
+            if world.in_bounds(sc.tile.0 as i32, sc.tile.1 as i32) {
+                let wtile = world.tile_mut(sc.tile.0, sc.tile.1);
+                if wtile.wall != WallKind::None {
+                    wtile.wall = WallKind::None;
+                    wtile.wall_owner_town = None;
+                }
+            }
         }
+    }
+    if sc.kind == BuildingKind::Dwelling {
+        sync_household_housing(world, sc.town_id);
+    }
+    if sc.kind == BuildingKind::TownHall {
+        paint_central_plaza(world, sc.town_id);
     }
 
     // Log authentic early personal milestones when first hut or first field is completed!
@@ -699,67 +718,140 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         }
     }
 
-    // Terrain-aware contour wall radius wrapping actual inner town buildings (radius 5..=9, max 1 expansion!)
+    // Terrain-aware CLOSED contour wall perimeter around inner town buildings (excluding FarmPlot, Pasture, Dock)!
+    // Never places disconnected floating watchtowers in open ocean!
     let max_b_dist = inner_buildings
         .iter()
         .map(|&(bx, by)| bx.abs_diff(center.0).max(by.abs_diff(center.1)) as i32)
         .max()
         .unwrap_or(3);
     let radius: i32 = if stone && !already_expanded {
-        (max_b_dist + 2).clamp(5, 9)
+        (max_b_dist + 2).clamp(5, 7)
     } else if stone {
-        (max_b_dist + 1).clamp(5, 8)
-    } else {
         (max_b_dist + 1).clamp(4, 7)
+    } else {
+        (max_b_dist + 1).clamp(4, 6)
     };
 
-    let mut new_walls = Vec::new();
-    let mut gate_count = 0usize;
+    let dock_tile = world.town(town_id).and_then(|t| {
+        t.buildings.iter().find_map(|bid| {
+            world.buildings.get(bid.index()).and_then(|b| {
+                if b.kind == BuildingKind::Dock {
+                    Some(b.tile)
+                } else {
+                    None
+                }
+            })
+        })
+    });
+
+    let is_interior = |wx: i32, wy: i32| -> bool {
+        if !world.in_bounds(wx, wy) {
+            return false;
+        }
+        let dx = (wx - center.0 as i32).abs();
+        let dy = (wy - center.1 as i32).abs();
+        if dx > radius || dy > radius {
+            return false;
+        }
+        let ux = wx as u16;
+        let uy = wy as u16;
+        let terr = world.tile(ux, uy).terrain;
+        if matches!(
+            terr,
+            TerrainKind::DeepOcean | TerrainKind::ShallowWater | TerrainKind::Mountain
+        ) {
+            return false;
+        }
+        if terr != TerrainKind::River && land_id != 0 {
+            let l = crate::topology::landmass_at(world, ux, uy);
+            if l != 0 && l != land_id {
+                return false;
+            }
+        }
+        true
+    };
+
+    let mut boundary_tiles: Vec<(u16, u16)> = Vec::new();
     for dy in -radius..=radius {
         for dx in -radius..=radius {
-            if dx.abs() != radius && dy.abs() != radius {
+            let wx = center.0 as i32 + dx;
+            let wy = center.1 as i32 + dy;
+            if !is_interior(wx, wy) {
                 continue;
             }
-            let nx = center.0 as i32 + dx;
-            let ny = center.1 as i32 + dy;
-            if !world.in_bounds(nx, ny) {
-                continue;
-            }
-            let (ux, uy) = (nx as u16, ny as u16);
-            let terrain = world.tile(ux, uy).terrain;
-            if matches!(
-                terrain,
-                TerrainKind::DeepOcean | TerrainKind::ShallowWater | TerrainKind::Mountain
-            ) {
-                continue;
-            }
+            let ux = wx as u16;
+            let uy = wy as u16;
             if world.tile(ux, uy).building.is_some() {
                 continue;
             }
-            if terrain != TerrainKind::River && land_id != 0 {
-                let l = crate::topology::landmass_at(world, ux, uy);
-                if l != 0 && l != land_id {
-                    continue;
-                }
+            // Place wall ONLY on tiles bordering non-interior walkable land or rivers (clean contour hugging coastlines!)
+            let borders_outer_land = [(0, -1), (1, 0), (0, 1), (-1, 0)].iter().any(|&(ox, oy)| {
+                let nx = wx + ox;
+                let ny = wy + oy;
+                world.in_bounds(nx, ny)
+                    && !is_interior(nx, ny)
+                    && !matches!(
+                        world.tile(nx as u16, ny as u16).terrain,
+                        TerrainKind::DeepOcean | TerrainKind::ShallowWater
+                    )
+            });
+            let is_square_edge_on_land = (dx.abs() == radius || dy.abs() == radius)
+                && ![(0, -1), (1, 0), (0, 1), (-1, 0)].iter().all(|&(ox, oy)| {
+                    let nx = wx + ox;
+                    let ny = wy + oy;
+                    !world.in_bounds(nx, ny)
+                        || matches!(
+                            world.tile(nx as u16, ny as u16).terrain,
+                            TerrainKind::DeepOcean | TerrainKind::ShallowWater
+                        )
+                });
+            if borders_outer_land || is_square_edge_on_land {
+                boundary_tiles.push((ux, uy));
             }
-            let has_road = world.tile(ux, uy).road != RoadTier::None;
-            let kind = if terrain == TerrainKind::River {
-                WallKind::WaterGate
-            } else if dx.abs() == radius && dy.abs() == radius {
-                WallKind::Watchtower
-            } else if dx == 0 || dy == 0 || has_road {
-                gate_count += 1;
-                WallKind::Gatehouse
-            } else if stone {
-                WallKind::StoneWall
-            } else {
-                WallKind::TimberPalisade
-            };
-            let tile = world.tile_mut(ux, uy);
-            tile.wall = kind;
-            tile.wall_owner_town = Some(town_id);
-            new_walls.push((ux, uy));
         }
+    }
+
+    // Only keep boundary tiles connected to a neighbor on the contour (no floating watchtowers!)
+    let boundary_set: std::collections::BTreeSet<(u16, u16)> =
+        boundary_tiles.iter().copied().collect();
+    let mut new_walls = Vec::new();
+    let mut gate_count = 0usize;
+    for &(ux, uy) in &boundary_tiles {
+        let terrain = world.tile(ux, uy).terrain;
+        let dx = ux as i32 - center.0 as i32;
+        let dy = uy as i32 - center.1 as i32;
+        let adj_wall_cnt = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+            .iter()
+            .filter(|&&(ox, oy)| {
+                let nx = ux as i32 + ox;
+                let ny = uy as i32 + oy;
+                nx >= 0 && ny >= 0 && boundary_set.contains(&(nx as u16, ny as u16))
+            })
+            .count();
+        if adj_wall_cnt == 0 {
+            continue;
+        }
+        let has_road = world.tile(ux, uy).road != RoadTier::None;
+        let near_dock =
+            dock_tile.is_some_and(|dt| dt.0.abs_diff(ux) <= 1 && dt.1.abs_diff(uy) <= 1);
+        let is_corner = dx.abs() == radius && dy.abs() == radius && adj_wall_cnt >= 2;
+        let kind = if terrain == TerrainKind::River {
+            WallKind::WaterGate
+        } else if near_dock || dx == 0 || dy == 0 || has_road {
+            gate_count += 1;
+            WallKind::Gatehouse
+        } else if is_corner {
+            WallKind::Watchtower
+        } else if stone {
+            WallKind::StoneWall
+        } else {
+            WallKind::TimberPalisade
+        };
+        let tile = world.tile_mut(ux, uy);
+        tile.wall = kind;
+        tile.wall_owner_town = Some(town_id);
+        new_walls.push((ux, uy));
     }
 
     // Guarantee at least 1 walkable Gatehouse so solid walls never trap villagers inside!
@@ -825,7 +917,22 @@ pub fn step_season_buildings_and_works(world: &mut SimWorld) {
     // 1. Advance 4 seasonal crop growth stages & soil health on all FarmPlots
     step_seasonal_crop_stages(world);
 
+    let is_spring = world.clock.season == Season::Spring;
     for tid in town_ids {
+        // 1b. Keep household housing occupancy strictly accurate (once/yr on Spring + on Dwelling completion!)
+        if is_spring {
+            sync_household_housing(world, tid);
+        }
+        if world.town(tid).is_some_and(|t| {
+            t.residents.len() >= 12
+                && world.tile(t.center.0, t.center.1).road != RoadTier::Cobble
+                && world.tile(t.center.0, t.center.1).road != RoadTier::PavedHighway
+                && (t.known_techs.contains(&TechId::Carpentry)
+                    || t.known_techs.contains(&TechId::Masonry))
+        }) {
+            paint_central_plaza(world, tid);
+        }
+
         // 2. Advance active Great Work
         advance_great_work(world, tid);
 
@@ -834,6 +941,144 @@ pub fn step_season_buildings_and_works(world: &mut SimWorld) {
 
         // 4. Organic Road Evolution (Dirt -> Cobble -> PavedHighway) & Canals/Levees
         evolve_local_roads_and_engineering(world, tid);
+    }
+}
+
+/// Paints a clean 3x3 cobble civic plaza around `town.center` once established.
+pub fn paint_central_plaza(world: &mut SimWorld, town_id: TownId) {
+    let Some(center) = world.town(town_id).map(|t| t.center) else {
+        return;
+    };
+    for dy in -1i32..=1 {
+        for dx in -1i32..=1 {
+            let nx = center.0 as i32 + dx;
+            let ny = center.1 as i32 + dy;
+            if !world.in_bounds(nx, ny) {
+                continue;
+            }
+            let (ux, uy) = (nx as u16, ny as u16);
+            if !crate::topology::is_passable_on_foot(world, ux, uy) {
+                continue;
+            }
+            let is_farm = world.tile(ux, uy).building.is_some_and(|bid| {
+                world
+                    .buildings
+                    .get(bid.index())
+                    .is_some_and(|b| matches!(b.kind, BuildingKind::FarmPlot | BuildingKind::Pasture))
+            });
+            if is_farm {
+                continue;
+            }
+            let tile = world.tile_mut(ux, uy);
+            if tile.road == RoadTier::None || tile.road == RoadTier::Dirt {
+                tile.road = RoadTier::Cobble;
+            }
+        }
+    }
+}
+
+/// Synchronizes `home_property` across all living residents of `town_id` so families share homes,
+/// dwellings hold real multi-person capacity (`t1=4, t2=6, t3+=8`), and occupied cottages NEVER
+/// falsely decay as overgrown ruins (`abandoned_years = 0`).
+pub fn sync_household_housing(world: &mut SimWorld, town_id: TownId) {
+    let Some((residents, building_ids)) = world
+        .town(town_id)
+        .map(|t| (t.residents.clone(), t.buildings.clone()))
+    else {
+        return;
+    };
+
+    let mut dwellings: Vec<(PropertyId, BuildingId, usize, usize)> = Vec::new();
+    for bid in building_ids {
+        if let Some(b) = world.buildings.get(bid.index()) {
+            if b.kind == BuildingKind::Dwelling && b.condition > 0 {
+                if let Some(prid) = b.property_id {
+                    let cap = match b.tier {
+                        1 => 4,
+                        2 => 6,
+                        _ => 8,
+                    };
+                    dwellings.push((prid, bid, cap, 0));
+                }
+            }
+        }
+    }
+    if dwellings.is_empty() {
+        return;
+    }
+
+    let find_slot = |dwellings: &[(PropertyId, BuildingId, usize, usize)], prid: PropertyId| {
+        dwellings.iter().position(|d| d.0 == prid)
+    };
+
+    for &pid in &residents {
+        let Some((alive, home_opt)) = world.person(pid).map(|p| (p.alive, p.home_property)) else {
+            continue;
+        };
+        if !alive {
+            continue;
+        }
+        if let Some(prid) = home_opt {
+            if let Some(slot) = find_slot(&dwellings, prid) {
+                if dwellings[slot].3 < dwellings[slot].2 {
+                    dwellings[slot].3 += 1;
+                    continue;
+                }
+            }
+            if let Some(p) = world.person_mut(pid) {
+                p.home_property = None;
+            }
+        }
+    }
+
+    for &pid in &residents {
+        let Some((alive, home_opt, spouse, father, mother)) = world
+            .person(pid)
+            .map(|p| (p.alive, p.home_property, p.spouse, p.father, p.mother))
+        else {
+            continue;
+        };
+        if !alive || home_opt.is_some() {
+            continue;
+        }
+        let family_home = spouse
+            .and_then(|s| world.person(s).and_then(|p| p.home_property))
+            .or_else(|| father.and_then(|f| world.person(f).and_then(|p| p.home_property)))
+            .or_else(|| mother.and_then(|m| world.person(m).and_then(|p| p.home_property)));
+        if let Some(prid) = family_home {
+            if let Some(slot) = find_slot(&dwellings, prid) {
+                if dwellings[slot].3 < dwellings[slot].2 {
+                    dwellings[slot].3 += 1;
+                    if let Some(p) = world.person_mut(pid) {
+                        p.home_property = Some(prid);
+                    }
+                }
+            }
+        }
+    }
+
+    for &pid in &residents {
+        let Some((alive, home_opt)) = world.person(pid).map(|p| (p.alive, p.home_property)) else {
+            continue;
+        };
+        if !alive || home_opt.is_some() {
+            continue;
+        }
+        if let Some(slot) = dwellings.iter().position(|d| d.3 < d.2) {
+            let prid = dwellings[slot].0;
+            dwellings[slot].3 += 1;
+            if let Some(p) = world.person_mut(pid) {
+                p.home_property = Some(prid);
+            }
+        }
+    }
+
+    for &(_, bid, _, occ) in &dwellings {
+        if occ > 0 {
+            if let Some(b) = world.buildings.get_mut(bid.index()) {
+                b.abandoned_years = 0;
+            }
+        }
     }
 }
 
@@ -1370,17 +1615,18 @@ fn plan_town_construction(world: &mut SimWorld, town_id: TownId) {
     }
 
     // Priority 6: Strict Tech-Gated & Stone-Checked Civic & Craft Buildings
+    // (Prioritize Market, Smithy, Library, Windmill early once techs unlock!)
     let tier1_queue = [
-        (BuildingKind::Well, None, 8usize),
-        (BuildingKind::Weaver, None, 15),
-        (BuildingKind::Tavern, None, 15),
+        (BuildingKind::Market, Some(TechId::Mathematics), 14usize), // STRICT Mathematics gate!
+        (BuildingKind::Smithy, Some(TechId::Metallurgy), 12),
+        (BuildingKind::Library, Some(TechId::Writing), 12),
+        (BuildingKind::Well, None, 8),
         (BuildingKind::Temple, None, 12),
+        (BuildingKind::Weaver, None, 14),
+        (BuildingKind::Tavern, None, 14),
         (BuildingKind::Apothecary, Some(TechId::Herbalism), 12),
         (BuildingKind::Guardhouse, Some(TechId::Palisades), 14),
         (BuildingKind::Graveyard, None, 14),
-        (BuildingKind::Smithy, Some(TechId::Metallurgy), 14),
-        (BuildingKind::Library, Some(TechId::Writing), 14),
-        (BuildingKind::Market, Some(TechId::Mathematics), 16), // STRICT Mathematics gate!
         (BuildingKind::Kiln, Some(TechId::Pottery), 14),
     ];
     for (kind, req, min_pop) in tier1_queue {
@@ -1733,8 +1979,8 @@ fn material_cost(kind: BuildingKind, tier: u8) -> (u16, u16) {
 }
 
 /// Concentric organic sprawl placement:
-/// - Inner homes & civic workshops at `r = 1..=9`
-/// - Outer farms & pastures at `r = 3..=11` (never crowding the town square!)
+/// - Inner homes & civic workshops strictly inside urban core (`r = 2..=6`, keeping center plaza clean!)
+/// - Outer farms & pastures strictly outside inner walls (`r = 5..=12`, preferring fertile plains!)
 fn find_build_tile_for_kind(
     world: &SimWorld,
     town_id: TownId,
@@ -1744,9 +1990,24 @@ fn find_build_tile_for_kind(
     let center = town.center;
     let land_id = town.landmass_id;
     let (r_min, r_max) = match kind {
-        BuildingKind::FarmPlot | BuildingKind::Pasture => (3i32, 11i32),
-        _ => (1i32, 9i32),
+        BuildingKind::FarmPlot | BuildingKind::Pasture => (5i32, 12i32),
+        _ => (2i32, 6i32),
     };
+    // O(active): pre-collect ONLY this town's active scaffold tiles instead of scanning ALL historical scaffolds!
+    let active_sc_tiles: Vec<(u16, u16)> = town
+        .scaffolds
+        .iter()
+        .filter_map(|sid| {
+            world.scaffolds.get(sid.index()).and_then(|s| {
+                if s.progress < 100 && !s.is_wall {
+                    Some(s.tile)
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    let mut best_farm: Option<(i32, (u16, u16))> = None;
     for r in r_min..=r_max {
         for dy in -r..=r {
             for dx in -r..=r {
@@ -1766,12 +2027,46 @@ fn find_build_tile_for_kind(
                     && tile.site.is_none()
                     && tile.wall == WallKind::None
                 {
-                    let taken_by_scaffold = world
-                        .scaffolds
-                        .iter()
-                        .any(|s| s.progress < 100 && !s.is_wall && s.tile == (ux, uy));
-                    if !taken_by_scaffold {
-                        return Some((ux, uy));
+                    if !active_sc_tiles.contains(&(ux, uy)) {
+                        if matches!(kind, BuildingKind::FarmPlot | BuildingKind::Pasture) {
+                            let fert = tile.fertility as i32 - r * 2;
+                            if best_farm.is_none_or(|(bf, _)| fert > bf) {
+                                best_farm = Some((fert, (ux, uy)));
+                            }
+                        } else {
+                            return Some((ux, uy));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, pos)) = best_farm {
+        return Some(pos);
+    }
+    if !matches!(kind, BuildingKind::FarmPlot | BuildingKind::Pasture) {
+        for r in [1i32, 7, 8, 9] {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dy.abs() != r {
+                        continue;
+                    }
+                    let nx = center.0 as i32 + dx;
+                    let ny = center.1 as i32 + dy;
+                    if !world.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    let (ux, uy) = (nx as u16, ny as u16);
+                    let tile = world.tile(ux, uy);
+                    if crate::topology::is_passable_on_foot(world, ux, uy)
+                        && (land_id == 0 || crate::topology::landmass_at(world, ux, uy) == land_id)
+                        && tile.building.is_none()
+                        && tile.site.is_none()
+                        && tile.wall == WallKind::None
+                    {
+                        if !active_sc_tiles.contains(&(ux, uy)) {
+                            return Some((ux, uy));
+                        }
                     }
                 }
             }

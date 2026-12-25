@@ -1078,7 +1078,9 @@ fn spawn_starting_civilizations(world: &mut SimWorld) {
 }
 
 fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16, u16)> {
-    let mut candidates: Vec<(i32, (u16, u16))> = Vec::new();
+    let mut coastal_candidates: Vec<(i32, (u16, u16))> = Vec::new();
+    let mut inland_candidates: Vec<(i32, (u16, u16))> = Vec::new();
+    let mut all_candidates: Vec<(i32, (u16, u16))> = Vec::new();
     let max_x = if world.preset == WorldPreset::OldWorldAndNewWorld {
         // STRICT: Old World western continent ONLY — eastern New World 100% empty at Year 1!
         ((world.width as f32) * 0.44) as u16
@@ -1093,7 +1095,8 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
             if !t.terrain.is_habitable() || !crate::topology::is_passable_on_foot(world, x, y) {
                 continue;
             }
-            if crate::topology::landmass_at(world, x, y) == 0 {
+            let lid = crate::topology::landmass_at(world, x, y);
+            if lid == 0 {
                 continue;
             }
             let mut land_neighbors = 0i32;
@@ -1120,33 +1123,93 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
             if land_neighbors < 11 {
                 continue;
             }
+            let is_coastal = find_initial_port_tile(world, (x, y), lid).is_some();
             let mut score = t.fertility as i32 * 2 + land_neighbors * 3;
-            if near_ocean {
-                score += 24;
-            }
             if near_river {
-                score += 18;
+                score += 22;
             }
             if t.terrain == TerrainKind::FertileFloodplain {
                 score += 22;
             }
+            if !is_coastal && !near_ocean {
+                if matches!(t.terrain, TerrainKind::Hills | TerrainKind::MountainPass) || t.ore_richness >= 45 {
+                    score += 14;
+                }
+                if matches!(t.terrain, TerrainKind::Forest | TerrainKind::Oasis) {
+                    score += 10;
+                }
+            }
             let jitter = (hash_u64(((x as u64) << 16) ^ (y as u64) ^ world.seed) % 35) as i32;
-            candidates.push((score + jitter, (x, y)));
+            let entry = (score + jitter, (x, y));
+            all_candidates.push(entry);
+            if is_coastal {
+                coastal_candidates.push(entry);
+            } else if !near_ocean {
+                inland_candidates.push(entry);
+            }
         }
     }
 
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    coastal_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    inland_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    all_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut chosen: Vec<(u16, u16)> = Vec::new();
     let min_sq_strict = ((MIN_TOWN_SPACING + 2) as u32).pow(2);
     let min_sq_hard = (MIN_TOWN_SPACING as u32).pow(2);
 
-    if world.preset == WorldPreset::TwinContinentsStrait && desired >= 2 {
+    let is_maritime_preset = matches!(
+        world.preset,
+        WorldPreset::ShatteredArchipelago
+            | WorldPreset::FracturedFjordsNorth
+            | WorldPreset::InlandSeaRing
+    );
+
+    if world.preset == WorldPreset::ShatteredArchipelago {
+        let mut used_islands: BTreeSet<u16> = BTreeSet::new();
+        for &(_, pos) in &all_candidates {
+            if chosen.len() >= desired {
+                break;
+            }
+            let lid = crate::topology::landmass_at(world, pos.0, pos.1);
+            if used_islands.contains(&lid) {
+                continue;
+            }
+            if site_respects_spacing(pos, &chosen, min_sq_strict) {
+                chosen.push(pos);
+                used_islands.insert(lid);
+            }
+        }
+    } else if world.preset == WorldPreset::TwinContinentsStrait && desired >= 2 {
+        // Balance west & east continents AND guarantee a healthy inland + coastal mix!
+        let target_coastal = (desired * 2 / 5).max(2).min(desired.saturating_sub(1));
         let mut need_west = desired.div_ceil(2);
         let mut need_east = desired - need_west;
         let west_cap = mid_w.saturating_sub(4);
         let east_min = mid_w.saturating_add(4);
-        for &(_, pos) in &candidates {
+        let mut coastal_picked = 0usize;
+
+        for &(_, pos) in &coastal_candidates {
+            if coastal_picked >= target_coastal || chosen.len() >= desired {
+                break;
+            }
+            let is_west = pos.0 < west_cap;
+            let is_east = pos.0 > east_min;
+            if (is_west && need_west == 0) || (is_east && need_east == 0) || (!is_west && !is_east) {
+                continue;
+            }
+            if site_respects_spacing(pos, &chosen, min_sq_strict) {
+                chosen.push(pos);
+                coastal_picked += 1;
+                if is_west {
+                    need_west -= 1;
+                } else {
+                    need_east -= 1;
+                }
+            }
+        }
+        // Fill remaining sites strictly from inland_candidates first (true inland cities!)
+        for &(_, pos) in &inland_candidates {
             if chosen.len() >= desired {
                 break;
             }
@@ -1164,45 +1227,58 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
                 }
             }
         }
-    }
-
-    if world.preset == WorldPreset::ShatteredArchipelago {
-        let mut used_islands: BTreeSet<u16> = BTreeSet::new();
-        for &(_, pos) in &candidates {
+        for &(_, pos) in &all_candidates {
             if chosen.len() >= desired {
                 break;
             }
-            let lid = crate::topology::landmass_at(world, pos.0, pos.1);
-            if used_islands.contains(&lid) {
+            let is_west = pos.0 < west_cap;
+            let is_east = pos.0 > east_min;
+            if (is_west && need_west == 0) || (is_east && need_east == 0) || (!is_west && !is_east) {
                 continue;
             }
             if site_respects_spacing(pos, &chosen, min_sq_strict) {
                 chosen.push(pos);
-                used_islands.insert(lid);
+                if is_west {
+                    need_west -= 1;
+                } else {
+                    need_east -= 1;
+                }
             }
         }
-    }
-
-    // For OldWorldAndNewWorld, guarantee >= 50% of starting camps have coastal ocean access
-    // within 6 tiles so maritime exploration & New World colonies bloom reliably!
-    if world.preset == WorldPreset::OldWorldAndNewWorld && desired >= 2 {
-        let target_coastal = desired.div_ceil(2);
+    } else if !is_maritime_preset && desired >= 2 {
+        // Continental presets (Old World, Pangaea, Riverlands, Steppe, Classic, Three Crowns):
+        // Guarantee >= 2 coastal ports (~40%) AND fill remaining ~60% strictly inland first!
+        let target_coastal = (desired * 2 / 5).max(2).min(desired.saturating_sub(1));
         let mut coastal_picked = 0usize;
-        for &(_, pos) in &candidates {
+        for &(_, pos) in &coastal_candidates {
             if coastal_picked >= target_coastal || chosen.len() >= desired {
                 break;
             }
-            let lid = crate::topology::landmass_at(world, pos.0, pos.1);
-            if find_initial_port_tile(world, pos, lid).is_some()
-                && site_respects_spacing(pos, &chosen, min_sq_strict)
-            {
+            if site_respects_spacing(pos, &chosen, min_sq_strict) {
                 chosen.push(pos);
                 coastal_picked += 1;
             }
         }
+        for &(_, pos) in &inland_candidates {
+            if chosen.len() >= desired {
+                break;
+            }
+            if site_respects_spacing(pos, &chosen, min_sq_strict) {
+                chosen.push(pos);
+            }
+        }
+        // Relax spacing slightly for inland before falling back to coastal!
+        for &(_, pos) in &inland_candidates {
+            if chosen.len() >= desired {
+                break;
+            }
+            if site_respects_spacing(pos, &chosen, min_sq_hard) {
+                chosen.push(pos);
+            }
+        }
     }
 
-    for &(_, pos) in &candidates {
+    for &(_, pos) in &all_candidates {
         if chosen.len() >= desired {
             break;
         }
@@ -1211,7 +1287,7 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
         }
     }
 
-    for &(_, pos) in &candidates {
+    for &(_, pos) in &all_candidates {
         if chosen.len() >= desired {
             break;
         }
@@ -1221,7 +1297,7 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
     }
 
     if chosen.is_empty() {
-        if let Some(&(_, pos)) = candidates.first() {
+        if let Some(&(_, pos)) = all_candidates.first() {
             chosen.push(pos);
         }
     }
@@ -1355,6 +1431,10 @@ fn create_starting_town(
         guild_strike_active: false,
         estate_share_bp: 1500,
         trade_trips_this_year: 0,
+        trade_trips_last_year: 0,
+        last_season_revenue: 0,
+        last_season_upkeep: 0,
+        iron_deficit_seasons: 0,
         economy: EconomyBreakdown::default(),
         weather: WeatherKind::Clear,
         plague_id: None,

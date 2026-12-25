@@ -310,6 +310,20 @@ impl SimWorld {
     /// Advances visual-only smooth subtick walking and ephemeral scene lifetimes at `1x–5x`.
     /// Never called at `10x–100x` and NEVER perturbs `SimRng`, guaranteeing bit-exact `1x` vs `100x` determinism.
     pub fn step_subtick_visual(&mut self) {
+        // Sync prev_tile -> tile for discrete movers so subtick_alpha cycling never rubber-bands.
+        for d in &mut self.deer_herds {
+            d.prev_tile = d.tile;
+        }
+        for a in &mut self.armies {
+            if a.active {
+                a.prev_tile = a.tile;
+            }
+        }
+        for s in &mut self.ships {
+            if s.active {
+                s.prev_tile = s.tile;
+            }
+        }
         crate::people::step_subtick_walking(self);
         crate::trade::step_subtick_caravans(self);
         for scene in &mut self.active_scenes {

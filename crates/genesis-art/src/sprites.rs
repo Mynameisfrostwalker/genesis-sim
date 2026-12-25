@@ -428,6 +428,8 @@ pub struct SpriteAtlas {
     pub temples: [[Sprite; 2]; 4],
     /// Docks `[tier 0..3][lit 0..2]`
     pub docks: [[Sprite; 2]; 3],
+    /// Directional Wooden Pier head `[0=N, 1=E, 2=S, 3=W]` jutting out over coastal water!
+    pub dock_piers_dir: [Sprite; 4],
     /// Seasonal farms `[season 0..4]`
     pub farms: [Sprite; 4],
     /// 4 distinct crop growth stages (`0..25` tilled, `25..55` sprouts, `55..85` lush, `85..=100` golden ripe)
@@ -478,6 +480,12 @@ impl SpriteAtlas {
         let town_halls = std::array::from_fn(|t| [bake_town_hall(t as u8 + 1, false), bake_town_hall(t as u8 + 1, true)]);
         let temples = std::array::from_fn(|t| [bake_temple(t as u8 + 1, false), bake_temple(t as u8 + 1, true)]);
         let docks = std::array::from_fn(|t| [bake_dock(t as u8 + 1, false), bake_dock(t as u8 + 1, true)]);
+        let dock_piers_dir = [
+            bake_dock_pier_dir(0), // North into water
+            bake_dock_pier_dir(1), // East into water
+            bake_dock_pier_dir(2), // South into water
+            bake_dock_pier_dir(3), // West into water
+        ];
         let farms = [
             bake_farm(Season::Spring),
             bake_farm(Season::Summer),
@@ -523,6 +531,7 @@ impl SpriteAtlas {
             town_halls,
             temples,
             docks,
+            dock_piers_dir,
             farms,
             farm_stages,
             great_works,
@@ -589,6 +598,11 @@ impl SpriteAtlas {
             BuildingKind::Dock => &self.docks[t3][l],
             BuildingKind::Graveyard => &self.graveyard,
         }
+    }
+
+    #[inline]
+    pub fn get_dock_pier_dir(&self, dir: u8) -> &Sprite {
+        &self.dock_piers_dir[(dir as usize) & 3]
     }
 
     #[inline]
@@ -1022,6 +1036,57 @@ fn bake_temple(tier: u8, lit: bool) -> Sprite {
             s
         }
     }
+}
+
+fn bake_dock_pier_dir(dir: u8) -> Sprite {
+    let mut s = Sprite::new(16, 16);
+    let wood = [156, 108, 60];
+    let wood_dk = [104, 68, 36];
+    let post = [74, 48, 28];
+    match dir {
+        0 => {
+            // Jutting NORTH (bottom edge connects to land, extends toward top)
+            s.fill_rect(4, 3, 8, 13, rgb_to_rgba(wood, 255));
+            for y in (5..16).step_by(3) {
+                s.hline(4, 11, y, rgb_to_rgba(wood_dk, 255));
+            }
+            s.fill_rect(4, 3, 2, 2, rgb_to_rgba(post, 255));
+            s.fill_rect(10, 3, 2, 2, rgb_to_rgba(post, 255));
+            s.fill_rect(6, 7, 4, 3, [196, 154, 88, 255]);
+        }
+        1 => {
+            // Jutting EAST (left edge connects to land, extends toward right)
+            s.fill_rect(0, 4, 13, 8, rgb_to_rgba(wood, 255));
+            for x in (0..13).step_by(3) {
+                s.vline(x, 4, 11, rgb_to_rgba(wood_dk, 255));
+            }
+            s.fill_rect(11, 4, 2, 2, rgb_to_rgba(post, 255));
+            s.fill_rect(11, 10, 2, 2, rgb_to_rgba(post, 255));
+            s.fill_rect(4, 6, 3, 4, [196, 154, 88, 255]);
+        }
+        2 => {
+            // Jutting SOUTH (top edge connects to land, extends toward bottom)
+            s.fill_rect(4, 0, 8, 13, rgb_to_rgba(wood, 255));
+            for y in (0..13).step_by(3) {
+                s.hline(4, 11, y, rgb_to_rgba(wood_dk, 255));
+            }
+            s.fill_rect(4, 11, 2, 2, rgb_to_rgba(post, 255));
+            s.fill_rect(10, 11, 2, 2, rgb_to_rgba(post, 255));
+            s.fill_rect(6, 5, 4, 3, [196, 154, 88, 255]);
+        }
+        _ => {
+            // Jutting WEST (right edge connects to land, extends toward left)
+            s.fill_rect(3, 4, 13, 8, rgb_to_rgba(wood, 255));
+            for x in (5..16).step_by(3) {
+                s.vline(x, 4, 11, rgb_to_rgba(wood_dk, 255));
+            }
+            s.fill_rect(3, 4, 2, 2, rgb_to_rgba(post, 255));
+            s.fill_rect(3, 10, 2, 2, rgb_to_rgba(post, 255));
+            s.fill_rect(8, 6, 3, 4, [196, 154, 88, 255]);
+        }
+    }
+    s.add_outline(OUTLINE_DARK);
+    s
 }
 
 fn bake_dock(tier: u8, lit: bool) -> Sprite {

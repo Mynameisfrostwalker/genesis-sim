@@ -1089,6 +1089,207 @@ fn sim_inhabit_mode_contracts() {
 }
 
 // ============================================================================
+// 5. v3.0 Unity Spark Parity & Root-Cause Bugfix Regression Tests
+// ============================================================================
+
+#[test]
+fn v3_inland_and_coastal_starting_distribution() {
+    let presets = [
+        WorldPreset::OldWorldAndNewWorld,
+        WorldPreset::TwinContinentsStrait,
+        WorldPreset::MountainSpinePangaea,
+    ];
+    for preset in presets {
+        let rules = WorldRules {
+            map_size: WorldSize::Grand,
+            mysticism: MysticismMode::Grounded,
+            starting_camps: Some(6),
+        };
+        let world = SimWorld::new_with_rules(314_159, preset, rules);
+        let living: Vec<&Town> = world.towns.iter().filter(|t| t.alive).collect();
+        let total = living.len();
+        let inland = living.iter().filter(|t| !t.has_ocean_access).count();
+        let coastal = living.iter().filter(|t| t.has_ocean_access).count();
+        assert!(
+            total > 0 && inland * 100 >= total * 35,
+            "{:?}: expected >= 35% strictly inland starting towns, got {}/{} ({:.1}%)",
+            preset,
+            inland,
+            total,
+            if total > 0 {
+                (inland as f32 * 100.0) / total as f32
+            } else {
+                0.0
+            }
+        );
+        assert!(
+            coastal >= 2,
+            "{:?}: expected >= 2 coastal starting towns, got {}",
+            preset,
+            coastal
+        );
+    }
+}
+
+#[test]
+fn v3_housing_sanity_and_occupancy() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+    };
+    let mut world = SimWorld::new_with_rules(314_159, WorldPreset::OldWorldAndNewWorld, rules);
+    world.step_years(45);
+
+    for town in world.towns.iter().filter(|t| t.alive) {
+        let dwelling_count = world
+            .buildings
+            .iter()
+            .filter(|b| b.town_id == town.id && b.kind == BuildingKind::Dwelling)
+            .count();
+        if dwelling_count < 4 {
+            continue;
+        }
+        let living_res: Vec<PersonId> = town
+            .residents
+            .iter()
+            .copied()
+            .filter(|&pid| world.person(pid).is_some_and(|p| p.alive))
+            .collect();
+        if living_res.is_empty() {
+            continue;
+        }
+        let housed = living_res
+            .iter()
+            .filter(|&&pid| world.person(pid).is_some_and(|p| p.home_property.is_some()))
+            .count();
+        assert!(
+            housed * 100 >= living_res.len() * 75,
+            "Town {} ({} dwellings): expected >= 75% residents housed, got {}/{}",
+            town.name,
+            dwelling_count,
+            housed,
+            living_res.len()
+        );
+        for b in world
+            .buildings
+            .iter()
+            .filter(|b| b.town_id == town.id && b.kind == BuildingKind::Dwelling)
+        {
+            if let Some(prop_id) = b.property_id {
+                let occupied = living_res.iter().any(|&pid| {
+                    world
+                        .person(pid)
+                        .is_some_and(|p| p.home_property == Some(prop_id))
+                });
+                if occupied {
+                    assert_eq!(
+                        b.abandoned_years, 0,
+                        "Occupied dwelling {:?} in {} must have abandoned_years == 0",
+                        b.id, town.name
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn v3_stone_and_masonry_progression() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+    };
+    let mut world = SimWorld::new_with_rules(314_159, WorldPreset::OldWorldAndNewWorld, rules);
+    world.step_years(60);
+
+    let masonry_towns: Vec<&Town> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive && t.known_techs.contains(&TechId::Masonry))
+        .collect();
+    assert!(
+        !masonry_towns.is_empty(),
+        "Expected at least one town with Masonry by Year 60"
+    );
+    let progressed = masonry_towns
+        .iter()
+        .filter(|t| {
+            t.wall_tier >= 2
+                || world.buildings.iter().any(|b| {
+                    b.town_id == t.id
+                        && matches!(
+                            b.kind,
+                            BuildingKind::Market | BuildingKind::Smithy | BuildingKind::Library
+                        )
+                })
+        })
+        .count();
+    assert!(
+        progressed * 2 >= masonry_towns.len(),
+        "Expected >= 50% of Masonry towns to have Stone Walls or stone civic buildings, got {}/{}",
+        progressed,
+        masonry_towns.len()
+    );
+}
+
+#[test]
+fn v3_wealth_stratification() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+    };
+    let mut world = SimWorld::new_with_rules(314_159, WorldPreset::OldWorldAndNewWorld, rules);
+    world.step_years(60);
+
+    let living: Vec<&Person> = world.people.iter().filter(|p| p.alive).collect();
+    let commoner_well_off = living.iter().filter(|p| p.wealth >= 25).count();
+    let notables_or_magnates = living.iter().filter(|p| p.wealth >= 120).count();
+    assert!(
+        commoner_well_off >= 2,
+        "Expected multiple living citizens with wealth >= 25 at Y60, got {}",
+        commoner_well_off
+    );
+    assert!(
+        notables_or_magnates >= 1,
+        "Expected at least one Notable (wealth >= 120) or Magnate (wealth >= 400) at Y60, got {}",
+        notables_or_magnates
+    );
+}
+
+#[test]
+fn v3_deer_prev_tile_sanity() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+    };
+    let mut world = SimWorld::new_with_rules(314_159, WorldPreset::OldWorldAndNewWorld, rules);
+    genesis_sim::climate::step_season_climate(&mut world);
+    for herd in &world.deer_herds {
+        let dx = herd.prev_tile.0.abs_diff(herd.tile.0);
+        let dy = herd.prev_tile.1.abs_diff(herd.tile.1);
+        let dist = dx.max(dy);
+        assert!(
+            dist <= 2,
+            "DeerHerd moved too far in one season: prev={:?} cur={:?} dist={}",
+            herd.prev_tile,
+            herd.tile,
+            dist
+        );
+    }
+    world.step_subtick_visual();
+    for herd in &world.deer_herds {
+        assert_eq!(
+            herd.prev_tile, herd.tile,
+            "step_subtick_visual must sync DeerHerd prev_tile == tile"
+        );
+    }
+}
+
+// ============================================================================
 // Helper: Self-Contained Valid Minimal World for Pure Unit Tests
 // ============================================================================
 
@@ -1273,6 +1474,10 @@ fn make_minimal_valid_world() -> SimWorld {
             guild_strike_active: false,
             estate_share_bp: 1500,
             trade_trips_this_year: 0,
+            trade_trips_last_year: 0,
+            last_season_revenue: 0,
+            last_season_upkeep: 0,
+            iron_deficit_seasons: 0,
             economy: EconomyBreakdown::default(),
             senate_last_vote: None,
             weather: WeatherKind::Clear,

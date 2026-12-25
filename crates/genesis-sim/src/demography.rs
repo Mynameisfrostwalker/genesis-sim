@@ -480,8 +480,15 @@ fn arrange_local_marriages(world: &mut SimWorld, town_id: TownId) {
             continue;
         }
         if world.rng.chance_pct(76) {
+            let m_home = world.people[m.index()].home_property;
+            let f_home = world.people[f.index()].home_property;
+            let shared_home = m_home.or(f_home);
             world.people[m.index()].spouse = Some(f);
             world.people[f.index()].spouse = Some(m);
+            if shared_home.is_some() {
+                world.people[m.index()].home_property = shared_home;
+                world.people[f.index()].home_property = shared_home;
+            }
         }
     }
 }
@@ -974,6 +981,10 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
         guild_strike_active: false,
         estate_share_bp: 1500,
         trade_trips_this_year: 0,
+        trade_trips_last_year: 0,
+        last_season_revenue: 0,
+        last_season_upkeep: 0,
+        iron_deficit_seasons: 0,
         economy: EconomyBreakdown::default(),
         weather: world.climate.global_weather,
         plague_id: None,
@@ -1195,7 +1206,25 @@ fn find_overland_colony_site(
         if !far_enough {
             continue;
         }
-        let score = tile.fertility as i32 + tile.ore_richness as i32 / 2;
+        let near_ocean = (-4i32..=4).any(|ody| {
+            (-4i32..=4).any(|odx| {
+                world.in_bounds(nx + odx, ny + ody)
+                    && crate::topology::is_ocean_tile(world, (nx + odx) as u16, (ny + ody) as u16)
+            })
+        });
+        let near_river = (-3i32..=3).any(|rdy| {
+            (-3i32..=3).any(|rdx| {
+                world.in_bounds(nx + rdx, ny + rdy)
+                    && world.tile((nx + rdx) as u16, (ny + rdy) as u16).terrain == TerrainKind::River
+            })
+        });
+        let mut score = tile.fertility as i32 + tile.ore_richness as i32 / 2;
+        if !near_ocean {
+            score += 12;
+        }
+        if near_river {
+            score += 10;
+        }
         if best.is_none_or(|(bs, _)| score > bs) {
             best = Some((score, (ux, uy)));
         }

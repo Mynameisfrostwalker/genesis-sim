@@ -977,11 +977,25 @@ fn handle_ship_arrival(world: &mut SimWorld, ship_id: ShipId) {
             let enemy_has_port = world
                 .town(enemy_town)
                 .is_some_and(|t| t.has_ocean_access && t.dock_tier > 0);
+            let blockade_port_tile = if enemy_has_port {
+                world
+                    .town(enemy_town)
+                    .and_then(|t| t.port_tile)
+                    .filter(|&pt| crate::topology::is_navigable_by_ship(world, pt.0, pt.1))
+            } else {
+                None
+            };
             if let Some(s) = world.ships.get_mut(ship_id.index()) {
                 s.carrying_army = None;
-                // Automatically station blockade if coastal town!
+                // Automatically station blockade directly on the water tile adjacent to port_tile!
                 if enemy_has_port {
                     s.blockading_town = Some(enemy_town);
+                    if let Some(pt) = blockade_port_tile {
+                        s.prev_tile = pt;
+                        s.tile = pt;
+                        s.target_tile = pt;
+                        s.path.clear();
+                    }
                 } else {
                     s.returning = true;
                 }
@@ -1927,6 +1941,10 @@ pub fn found_settlement_from_expedition(
         guild_strike_active: false,
         estate_share_bp: 2000,
         trade_trips_this_year: 0,
+        trade_trips_last_year: 0,
+        last_season_revenue: 0,
+        last_season_upkeep: 0,
+        iron_deficit_seasons: 0,
         economy: crate::types::EconomyBreakdown::default(),
         weather: world.climate.global_weather,
         plague_id: None,

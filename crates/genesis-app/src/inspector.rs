@@ -306,7 +306,7 @@ fn draw_town_overview(
         }
     });
 
-    // 3. Regional Goods & Infrastructure (with crisp pipe separators!)
+    // 3. Regional Goods, Workshops, Ledger, Fleet & Infrastructure
     theme::section_card(ui, |ui| {
         let reg_goods: Vec<&str> = town.regional_goods.iter().map(|g| g.label()).collect();
         let reg_text = if reg_goods.is_empty() {
@@ -314,7 +314,52 @@ fn draw_town_overview(
         } else {
             reg_goods.join(", ")
         };
-        ui.label(RichText::new(format!("Region makes: {}", reg_text)).size(12.0));
+        let mut workshop_goods: Vec<&str> = Vec::new();
+        for bid in &town.buildings {
+            if let Some(b) = app.world.buildings.get(bid.index()) {
+                match b.kind {
+                    BuildingKind::Weaver => {
+                        if !workshop_goods.contains(&"cloth") {
+                            workshop_goods.push("cloth");
+                        }
+                    }
+                    BuildingKind::Smithy => {
+                        if !workshop_goods.contains(&"tools") {
+                            workshop_goods.push("tools");
+                        }
+                        if !workshop_goods.contains(&"arms") {
+                            workshop_goods.push("arms");
+                        }
+                    }
+                    BuildingKind::Tavern => {
+                        if !workshop_goods.contains(&"ale") {
+                            workshop_goods.push("ale");
+                        }
+                    }
+                    BuildingKind::Kiln => {
+                        if !workshop_goods.contains(&"luxuries") {
+                            workshop_goods.push("luxuries");
+                        }
+                    }
+                    BuildingKind::Windmill => {
+                        if !workshop_goods.contains(&"bread") {
+                            workshop_goods.push("bread");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let region_line = if workshop_goods.is_empty() {
+            format!("Region makes {}", reg_text)
+        } else {
+            format!(
+                "Region makes {}; its workshops make {}",
+                reg_text,
+                workshop_goods.join(", ")
+            )
+        };
+        ui.label(RichText::new(region_line).size(12.0));
 
         let port_str = match town.dock_tier {
             0 => "None",
@@ -345,6 +390,59 @@ fn draw_town_overview(
             .size(11.5),
         );
 
+        let iron_status = if town.iron_deficit_seasons > 0 {
+            format!("Deficit ({}s)", town.iron_deficit_seasons)
+        } else if town.stockpiles[GoodKind::IronOre as usize] + town.stockpiles[GoodKind::Arms as usize] > 0 {
+            "Supplied".to_string()
+        } else {
+            "Low".to_string()
+        };
+        ui.label(
+            RichText::new(format!(
+                "Ledger: +{}g rev / -{}g upkeep | Iron: {}",
+                town.last_season_revenue, town.last_season_upkeep, iron_status
+            ))
+            .color(if town.iron_deficit_seasons >= 2 { theme::BAD_RED } else { theme::TEXT_MUTED })
+            .size(11.0),
+        );
+
+        // Persistent Fleet roster (when coastal or ships owned)
+        let mut cogs = 0usize;
+        let mut caravels = 0usize;
+        let mut galleys = 0usize;
+        let mut boats = 0usize;
+        for s in &app.world.ships {
+            if s.active && s.owner_town == Some(town.id) {
+                match s.kind {
+                    genesis_sim::ShipKind::TradeCog => cogs += 1,
+                    genesis_sim::ShipKind::ExplorerCaravel => caravels += 1,
+                    genesis_sim::ShipKind::WarGalley | genesis_sim::ShipKind::TroopTransport => galleys += 1,
+                    _ => boats += 1,
+                }
+            }
+        }
+        if town.has_ocean_access || (cogs + caravels + galleys + boats > 0) {
+            ui.label(
+                RichText::new(format!(
+                    "Fleet: {} Cogs, {} Caravels, {} War Galleys, {} Boats",
+                    cogs, caravels, galleys, boats
+                ))
+                .color(theme::TEXT_MUTED)
+                .size(11.0),
+            );
+        }
+
+        if town.colony_stage != genesis_sim::ColonyStage::Metropole {
+            ui.label(
+                RichText::new(format!(
+                    "Colony: {:?} (Autonomy {}%)",
+                    town.colony_stage, town.colonial_autonomy_desire
+                ))
+                .color(theme::WARN_AMBER)
+                .size(11.0),
+            );
+        }
+
         if town.is_border_fortress {
             ui.label(RichText::new("Border Fortress (+defense & patrol levy)").color(theme::GOLD).size(11.5));
         }
@@ -374,12 +472,22 @@ fn draw_town_overview(
                         .color(ecol)
                         .strong(),
                 );
+                let shown_trips = town.trade_trips_this_year.max(town.trade_trips_last_year);
+                let trips_note = if town.trade_trips_last_year > 0
+                    && town.trade_trips_this_year != town.trade_trips_last_year
+                {
+                    format!(
+                        "{} ({} last yr)",
+                        text::plural(shown_trips as usize, "trip", "trips"),
+                        town.trade_trips_last_year
+                    )
+                } else {
+                    text::plural(shown_trips as usize, "trip", "trips")
+                };
                 ui.label(
                     RichText::new(format!(
                         "| Dev {} | Unrest {} | Trade {}",
-                        town.development,
-                        town.unrest,
-                        text::plural(town.trade_trips_this_year as usize, "trip", "trips")
+                        town.development, town.unrest, trips_note
                     ))
                     .color(theme::TEXT_MUTED)
                     .size(11.5),
@@ -513,16 +621,22 @@ fn draw_town_overview(
             ui.label(RichText::new(format!("Last Battle (Y{} {})", b.year, b.season.short())).color(theme::GOLD).strong().size(11.5));
             ui.label(
                 RichText::new(format!(
-                    "Power {:.1} vs {:.1} | {}: {} ({}, Cmd {:+}%, Roll {:+}%) vs {}: {} ({}, Cmd {:+}%, Walls {:+}%, Terrain {:+}%, Roll {:+}%)",
+                    "Power {:.1} vs {:.1} | {}: {} (Inf {} / Cav {} / Arch {}, {}, Cmd {:+}%, Roll {:+}%) vs {}: {} (Inf {} / Cav {} / Arch {}, {}, Cmd {:+}%, Walls {:+}%, Terrain {:+}%, Roll {:+}%)",
                     b.attacker_power_x10 as f32 / 10.0,
                     b.defender_power_x10 as f32 / 10.0,
                     b.attacker_name,
                     b.attacker_count,
+                    b.attacker_inf,
+                    b.attacker_cav,
+                    b.attacker_arch,
                     b.attacker_gear.short_label(),
                     b.attacker_cmd_bonus_pct,
                     b.attacker_roll_pct,
                     b.defender_name,
                     b.defender_count,
+                    b.defender_inf,
+                    b.defender_cav,
+                    b.defender_arch,
                     b.defender_gear.short_label(),
                     b.defender_cmd_bonus_pct,
                     b.wall_bonus_pct,
@@ -730,9 +844,43 @@ fn draw_town_overview(
         ui.painter().rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, theme::BORDER), StrokeKind::Inside);
     });
 
-    // 10. Environment & Trade Partners
+    // 10. Market, Guild, Environment & Trade Partners
     let mut jump_partner: Option<TownId> = None;
     theme::section_card(ui, |ui| {
+        let mut exports: Vec<&str> = Vec::new();
+        let mut demands: Vec<&str> = Vec::new();
+        for &g in GoodKind::ALL.iter() {
+            let stk = town.stockpiles[g as usize];
+            if stk >= 30 && exports.len() < 3 {
+                exports.push(g.label());
+            } else if stk <= 2 && demands.len() < 3 {
+                demands.push(g.label());
+            }
+        }
+        ui.label(
+            RichText::new(format!(
+                "Market: exports {}; in demand {}",
+                if exports.is_empty() { "none".to_string() } else { exports.join(", ") },
+                if demands.is_empty() { "none".to_string() } else { demands.join(", ") }
+            ))
+            .size(11.5),
+        );
+
+        for g in &app.world.guilds {
+            if g.chapters.contains(&town.id) {
+                ui.label(
+                    RichText::new(format!(
+                        "Guild: {} ({} chapters, chest {}g)",
+                        g.name,
+                        g.chapters.len(),
+                        g.treasury
+                    ))
+                    .color(theme::GOLD)
+                    .size(11.0),
+                );
+            }
+        }
+
         let health_str = if town.plague_id.is_some() {
             format!("Plague (severity {})", town.plague_severity)
         } else {
@@ -960,6 +1108,45 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
                         select_person = Some(holder_id);
                     }
                 });
+                // Clickable Heir row (eldest living child or dynasty member)
+                let heir_opt = app.world.person(holder_id).and_then(|hp| {
+                    hp.children
+                        .iter()
+                        .copied()
+                        .find(|&cid| app.world.person(cid).is_some_and(|c| c.alive))
+                });
+                if let Some(heir_id) = heir_opt {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Heir:").strong().size(11.5));
+                        if ui.link(RichText::new(app.world.full_name(heir_id)).size(11.5)).clicked() {
+                            select_person = Some(heir_id);
+                        }
+                    });
+                }
+                let on_council = app.world.title(top_id).is_some_and(|top| {
+                    genesis_sim::CouncilSeat::ALL
+                        .iter()
+                        .any(|&s| top.council.get(s) == Some(holder_id))
+                });
+                let council_note = if !is_crown_domain && !on_council && town.residents.len() >= 25 {
+                    " (powerful vassal, left off the council)"
+                } else {
+                    ""
+                };
+                ui.label(
+                    RichText::new(format!("Title: {}, held by {}{}", barony.name, h_name, council_note))
+                        .color(if council_note.is_empty() { theme::TEXT_MUTED } else { theme::WARN_AMBER })
+                        .size(11.0),
+                );
+                if let Some(until_yr) = barony.crushed_rebellion_until_year {
+                    if until_yr > app.world.clock.year {
+                        ui.label(
+                            RichText::new(format!("Crushed Rebellion (pacified until Y{})", until_yr))
+                                .color(theme::GOOD_GREEN)
+                                .size(11.0),
+                        );
+                    }
+                }
             }
             if !is_crown_domain {
                 if let Some(contract) = &barony.vassal_contract {
@@ -1095,15 +1282,30 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
         );
 
         let (known_other, total_other) = app.world.known_world_counts(town.id);
-        ui.label(
-            RichText::new(format!(
+        let active_explorer = app.world.people.iter().find(|p| {
+            p.alive
+                && matches!(
+                    &p.activity,
+                    ActivityMode::InFieldMission { mission }
+                        if mission.origin_town == town.id
+                            && matches!(mission.kind, FieldMissionKind::LandExplore | FieldMissionKind::SeaExplore)
+                )
+        });
+        let known_line = if let Some(exp) = active_explorer {
+            format!(
+                "Known world: knows of {} of {}; {} is out exploring",
+                known_other,
+                text::plural(total_other, "other town", "other towns"),
+                app.world.full_name(exp.id)
+            )
+        } else {
+            format!(
                 "Known world: knows of {} of {}",
                 known_other,
                 text::plural(total_other, "other town", "other towns")
-            ))
-            .color(theme::TEXT_MUTED)
-            .size(11.5),
-        );
+            )
+        };
+        ui.label(RichText::new(known_line).color(theme::TEXT_MUTED).size(11.5));
 
         if let Some(wy) = town.way_of_life_adopted_year {
             ui.label(
@@ -1113,10 +1315,29 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
             );
         } else {
             ui.label(
-                RichText::new(format!("Way of life: {} (unsettled frontier)", town.way_of_life.label()))
-                    .color(theme::TEXT_MUTED)
-                    .size(11.5),
+                RichText::new(format!(
+                    "Way of life: {} (no settled identity yet). Still wanting: thriving market & guilds (Merchant City); stone walls & watch (Fortress); great temple under a priest (Sacred City).",
+                    town.way_of_life.label()
+                ))
+                .color(theme::TEXT_MUTED)
+                .size(11.0),
             );
+        }
+
+        // Diplomatic Pacts (non-aggression / alliances / trade charters)
+        let pacts: Vec<String> = app
+            .world
+            .pacts
+            .iter()
+            .filter(|pk| pk.realm_a == top_id || pk.realm_b == top_id)
+            .filter_map(|pk| {
+                let other = if pk.realm_a == top_id { pk.realm_b } else { pk.realm_a };
+                let oname = app.world.title(other).map(|t| t.name.as_str()).unwrap_or("Realm");
+                Some(format!("{:?} with {}", pk.kind, oname))
+            })
+            .collect();
+        if !pacts.is_empty() {
+            ui.label(RichText::new(format!("Pacts: {}", pacts.join("; "))).color(theme::GOLD).size(11.0));
         }
     });
 
@@ -1779,11 +2000,21 @@ fn draw_targeted_actions_panel(
                     by_cat.entry(opt.category.clone()).or_default().push(opt);
                 }
                 for (cat, opts) in by_cat {
-                    ui.collapsing(RichText::new(cat).color(theme::GOLD).size(11.5), |ui| {
+                    egui::CollapsingHeader::new(RichText::new(cat).color(theme::GOLD).size(11.5))
+                        .default_open(true)
+                        .show(ui, |ui| {
                         for opt in opts {
                             let mut btn_txt = opt.label.clone();
                             if let Some(acc) = opt.acceptance_pct {
-                                btn_txt.push_str(&format!(" ({}%)", acc.clamp(0, 100)));
+                                let clamped = acc.clamp(0, 100);
+                                let verdict = if clamped >= 65 {
+                                    "Likely"
+                                } else if clamped >= 35 {
+                                    "Uncertain"
+                                } else {
+                                    "Unlikely"
+                                };
+                                btn_txt.push_str(&format!(" [{} {}%]", verdict, clamped));
                             }
                             if opt.gold_cost > 0 {
                                 btn_txt.push_str(&format!(" | {}g", opt.gold_cost));
@@ -2428,13 +2659,14 @@ pub fn describe_activity(world: &genesis_sim::SimWorld, person: &Person) -> Stri
             FieldMissionKind::CampMarch(_) => "Marching with their landless company".to_string(),
         },
         ActivityMode::InTown { task } => match task {
+            TownTask::Sleeping => "Sleeping, because night has fallen".to_string(),
             TownTask::Working(bid) => {
                 let b = world
                     .buildings
                     .get(bid.index())
                     .map(|b| b.kind.label())
                     .unwrap_or("workplace");
-                format!("Working at the {}", b)
+                format!("Working at the {}, earning their daily keep", b)
             }
             TownTask::InspectingEstate(bid) => {
                 let b = world
@@ -2442,8 +2674,18 @@ pub fn describe_activity(world: &genesis_sim::SimWorld, person: &Person) -> Stri
                     .get(bid.index())
                     .map(|b| b.kind.label())
                     .unwrap_or("estate");
-                format!("Inspecting their {}", b)
+                format!("Inspecting their {}, because a landlord sees to what they own", b)
             }
+            TownTask::Hauling => "Hauling timber & stone to the scaffold, because the town is building".to_string(),
+            TownTask::Foraging => "Foraging in the wilds, because the hearth needs stores".to_string(),
+            TownTask::ChoppingWood => "Felling timber in the woods, because hearths and builders need wood".to_string(),
+            TownTask::Playing => "Playing outdoors with town children".to_string(),
+            TownTask::Exploring => "Scouting the surrounding frontier".to_string(),
+            TownTask::Governing => "Holding court in the hall, tending to realm affairs".to_string(),
+            TownTask::Preaching => "Preaching to the faithful in the temple".to_string(),
+            TownTask::Socializing => "Sharing tales and ale at dusk".to_string(),
+            TownTask::Feasting => "Feasting with courtiers in the hall".to_string(),
+            TownTask::Patrolling => "Patrolling the streets and gates on night watch".to_string(),
             other => other.describe().to_string(),
         },
     }

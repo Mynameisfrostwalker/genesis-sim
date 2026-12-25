@@ -46,10 +46,10 @@ impl SimSpeed {
     pub fn phases_per_sec(self) -> f64 {
         match self {
             Self::Paused => 0.0,
-            Self::X1 => 2.5,
-            Self::X2 => 5.5,
-            Self::X5 => 15.0,
-            Self::X10 => 36.0,
+            Self::X1 => 0.85,
+            Self::X2 => 1.8,
+            Self::X5 => 6.0,
+            Self::X10 => 24.0,
             Self::X100 => 480.0,
         }
     }
@@ -742,15 +742,15 @@ impl GenesisApp {
         self.opts.inhabited_person = self.world.inhabited_person;
         self.opts.anim_time_secs = self.elapsed_secs() as f32;
         self.opts.subtick_alpha = self.subtick_alpha;
-        let ff = matches!(self.speed, SimSpeed::X10 | SimSpeed::X100);
+        let ff = matches!(self.speed, SimSpeed::X5 | SimSpeed::X10 | SimSpeed::X100);
         self.opts.fast_forward_mode = ff;
-        self.opts.day_time_01 = if ff || self.speed == SimSpeed::Paused {
-            0.5
-        } else {
+        if ff {
+            self.opts.day_time_01 = 0.5;
+        } else if self.speed != SimSpeed::Paused {
             let phase_idx = self.world.clock.phase as u8 as f32;
             let phase_progress = (self.phase_accum + self.subtick_alpha as f64 * 0.25).clamp(0.0, 1.0) as f32;
-            ((phase_idx + phase_progress) / 4.0).fract()
-        };
+            self.opts.day_time_01 = ((phase_idx + phase_progress) / 4.0).fract();
+        }
     }
 
     /// Interpolates a moving entity's world coordinate between `prev_tile` and `tile`.
@@ -1335,14 +1335,20 @@ impl GenesisApp {
             }
         }
 
-        // Active Army Banners (collision-avoided cleanly away from town banners!)
+        // Active Army Banners (offset +22px clear above nearby town banners!)
         for army in &self.world.armies {
             if !army.active || army.soldiers.is_empty() {
                 continue;
             }
+            let near_town = self.world.towns.iter().any(|t| {
+                t.alive
+                    && t.center.0.abs_diff(army.tile.0) <= 5
+                    && t.center.1.abs_diff(army.tile.1) <= 5
+            });
+            let y_off = if near_town { -2.6 } else { -1.1 };
             let anchor = self.world_to_screen(
                 army.tile.0 as f32 + 0.5,
-                army.tile.1 as f32 - 1.1,
+                army.tile.1 as f32 + y_off,
             );
             if !safe_rect.contains(anchor) {
                 continue;
@@ -1497,10 +1503,31 @@ impl GenesisApp {
         }
 
         // Subtle labels for active visual street scenes at 1x-5x zoomed in
+        // (Suppress duplicate Siege/Battle/Raid labels near towns or active armies so banners NEVER stack!)
         if self.cam.zoom >= 1.25 && matches!(self.speed, SimSpeed::X1 | SimSpeed::X2 | SimSpeed::X5 | SimSpeed::Paused) {
             for sc in &self.world.active_scenes {
                 if sc.label.is_empty() {
                     continue;
+                }
+                let lbl_lc = sc.label.to_ascii_lowercase();
+                let is_war_scene = lbl_lc.contains("siege")
+                    || lbl_lc.contains("battle")
+                    || lbl_lc.contains("raid")
+                    || lbl_lc.contains(" vs ");
+                if is_war_scene {
+                    let near_besieged_or_army = self.world.towns.iter().any(|t| {
+                        t.alive
+                            && t.under_siege.is_some()
+                            && t.center.0.abs_diff(sc.tile.0) <= 6
+                            && t.center.1.abs_diff(sc.tile.1) <= 6
+                    }) || self.world.armies.iter().any(|a| {
+                        a.active
+                            && a.tile.0.abs_diff(sc.tile.0) <= 6
+                            && a.tile.1.abs_diff(sc.tile.1) <= 6
+                    });
+                    if near_besieged_or_army {
+                        continue;
+                    }
                 }
                 let anchor = self.world_to_screen(sc.tile.0 as f32 + 0.5, sc.tile.1 as f32 - 0.85);
                 if !safe_rect.contains(anchor) {

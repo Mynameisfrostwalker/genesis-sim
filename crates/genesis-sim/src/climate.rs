@@ -394,11 +394,12 @@ pub fn step_season_climate(world: &mut SimWorld) {
     // Gently roam deer herds across nearby walkable tiles (never onto water!)
     let herd_count = world.deer_herds.len();
     for i in 0..herd_count {
-        let (hx, hy) = world.deer_herds[i].tile;
+        let cur = world.deer_herds[i].tile;
+        world.deer_herds[i].prev_tile = cur;
         let dx = world.rng.gen_inclusive_i32(-2, 2);
         let dy = world.rng.gen_inclusive_i32(-2, 2);
-        let nx = hx as i32 + dx;
-        let ny = hy as i32 + dy;
+        let nx = cur.0 as i32 + dx;
+        let ny = cur.1 as i32 + dy;
         if world.in_bounds(nx, ny)
             && crate::topology::is_passable_on_foot(world, nx as u16, ny as u16)
             && world.tile(nx as u16, ny as u16).building.is_none()

@@ -377,8 +377,17 @@ pub fn step_day_economy(world: &mut SimWorld) {
                         town.stockpiles[GoodKind::Brew as usize].saturating_add(2);
                 }
 
-                if has_kiln > 0 && town.stockpiles[GoodKind::Stone as usize] >= 1 {
-                    town.stockpiles[GoodKind::Stone as usize] -= 1;
+                if has_kiln > 0 {
+                    // Kilns burn Timber/Firewood for pottery & bricks (only draw Stone when abundant >= 80)
+                    // so Era II towns are NEVER stone-starved out of Stone Walls, Markets, or Cottages!
+                    if town.stockpiles[GoodKind::Timber as usize] >= 1 {
+                        town.stockpiles[GoodKind::Timber as usize] -= 1;
+                    } else if town.stockpiles[GoodKind::Firewood as usize] >= 1 {
+                        town.stockpiles[GoodKind::Firewood as usize] -= 1;
+                    }
+                    if town.stockpiles[GoodKind::Stone as usize] >= 80 {
+                        town.stockpiles[GoodKind::Stone as usize] -= 1;
+                    }
                     town.stockpiles[GoodKind::Luxuries as usize] =
                         town.stockpiles[GoodKind::Luxuries as usize].saturating_add(1);
                 }
@@ -555,24 +564,49 @@ pub fn step_season_economy(world: &mut SimWorld) {
             .and_then(|sid| world.mythic_sites.get(sid.index()))
             .map(|s| s.kind);
 
-        // Explicit coin minting (Coinage tech or rich highland ore/silver)
-        let mut mint_amt = 0u32;
-        if known_techs.contains(&TechId::Coinage) {
-            mint_amt += 6 + (pop / 15).min(8);
+        // Explicit prosperity coin minting (Coinage, artisan workshops, & silver/ore veins)
+        // so per-capita money supply scales cleanly (~35-70g/capita) instead of deflating to 1g!
+        let mut workshop_cnt = 0u32;
+        for bid in &b_ids {
+            if let Some(b) = world.buildings.get(bid.index()) {
+                if matches!(
+                    b.kind,
+                    BuildingKind::Smithy
+                        | BuildingKind::Weaver
+                        | BuildingKind::Windmill
+                        | BuildingKind::Tavern
+                        | BuildingKind::Kiln
+                        | BuildingKind::Market
+                ) {
+                    workshop_cnt += b.tier as u32;
+                }
+            }
         }
-        if tile.ore_richness >= 65 {
-            mint_amt += 4;
+        let mut mint_amt = 4 + workshop_cnt * 3 + (pop / 8).min(12);
+        if known_techs.contains(&TechId::Coinage) {
+            mint_amt += 8 + (pop / 10).min(10);
+        }
+        if tile.ore_richness >= 50 {
+            mint_amt += 6;
         }
         if mint_amt > 0 && !under_siege {
             mint_gold_to_town(world, tid, mint_amt);
         }
 
         if let Some(town) = world.town_mut(tid) {
-            // Every living town gathers a small local fieldstone/cobble trickle (+2/season)
-            // so plains & coastal settlements steadily accumulate stone for Era II+ masonry.
+            // Healthy seasonal Stone quarrying (+5 baseline, +12 with Hills/Ore or Masonry)
+            // so Era II+ towns reliably raise Stone Walls, Markets, Libraries, and Stone Cottages!
             if !under_siege {
+                let stone_gain = if town.regional_goods.contains(&GoodKind::Stone)
+                    || tile.ore_richness >= 40
+                    || town.known_techs.contains(&TechId::Masonry)
+                {
+                    12
+                } else {
+                    5
+                };
                 town.stockpiles[GoodKind::Stone as usize] =
-                    town.stockpiles[GoodKind::Stone as usize].saturating_add(2);
+                    town.stockpiles[GoodKind::Stone as usize].saturating_add(stone_gain);
             }
 
             // Spring-Autumn Harvest ONLY (Winter yields 0 Grain!)
@@ -737,9 +771,10 @@ pub fn step_season_economy(world: &mut SimWorld) {
         update_town_gear_tier(world, tid);
     }
 
-    // Reset annual trade trip counter on Spring
+    // Rotate annual trade trip counters on Spring (keep last year visible for Spring inspections!)
     if season == Season::Spring {
         for town in &mut world.towns {
+            town.trade_trips_last_year = town.trade_trips_this_year;
             town.trade_trips_this_year = 0;
         }
     }
@@ -781,9 +816,11 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
             }
         }
     }
+    let mut upkeep_total = 0u32;
+    let mut revenue_total = 0u32;
     let wage_budget = world
         .town(town_id)
-        .map(|t| (t.treasury / 6).min((workers.len() as u32) * 3))
+        .map(|t| (t.treasury / 4).min((workers.len() as u32) * 4))
         .unwrap_or(0);
     if wage_budget > 0 && !workers.is_empty() {
         let per_worker = (wage_budget / (workers.len() as u32)).max(1);
@@ -795,7 +832,42 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
             let paid = transfer_person_town_gold(world, pid, town_id, per_worker, false);
             paid_total += paid;
         }
+        upkeep_total += paid_total;
         world.economy_ledger.total_wages_paid += paid_total as u64;
+    }
+
+    // A2. Seasonal workshop & estate profits flow to real property owners (80% owner / 20% town treasury!)
+    if !under_siege {
+        for &prop_id in &prop_ids {
+            let Some((owner_opt, kind, is_estate)) = world
+                .properties
+                .get(prop_id.index())
+                .map(|p| (p.owner_id, p.kind, p.is_noble_estate))
+            else {
+                continue;
+            };
+            let profit: u32 = match kind {
+                BuildingKind::Smithy | BuildingKind::Market => 14,
+                BuildingKind::Weaver | BuildingKind::Windmill | BuildingKind::Tavern | BuildingKind::Kiln => 10,
+                BuildingKind::Pasture => if is_estate { 9 } else { 6 },
+                BuildingKind::FarmPlot => if is_estate { 7 } else { 5 },
+                _ => 0,
+            };
+            if profit > 0 {
+                let Some(owner) = owner_opt else { continue };
+                if !world.person(owner).is_some_and(|p| p.alive) {
+                    continue;
+                }
+                let civic_cut = (profit / 5).max(1);
+                let owner_cut = profit.saturating_sub(civic_cut);
+                // Conserved mint backed by real artisan production & harvest sale!
+                let paid_from_treasury = transfer_person_town_gold(world, owner, town_id, owner_cut, false);
+                if paid_from_treasury > 0 {
+                    upkeep_total += paid_from_treasury;
+                    revenue_total += civic_cut;
+                }
+            }
+        }
     }
 
     // B. Property Rents (tenants pay owners — conserved person-to-person transfer!)
@@ -821,7 +893,7 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
         }
     }
 
-    // C. Realm Taxes from working/propertied households -> Town Treasury
+    // C. Progressive Realm Taxes (exempt poor citizens < 20g so wealth stratifies naturally!)
     let top_id = crate::titles::top_liege(world, barony_id);
     let tax_law = world
         .title(top_id)
@@ -844,14 +916,21 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
     if !under_siege {
         for &pid in &workers {
             let wealth = world.person(pid).map(|p| p.wealth).unwrap_or(0);
-            if wealth < 6 {
+            if wealth < 20 {
                 continue;
             }
-            let base_tax = (wealth / 8).clamp(1, 14);
+            let base_tax = if wealth >= 250 {
+                (wealth / 14).clamp(4, 24)
+            } else if wealth >= 80 {
+                (wealth / 18).clamp(2, 10)
+            } else {
+                (wealth / 22).clamp(1, 3)
+            };
             let due = ((base_tax * tax_rate_bp) / 10_000).max(1);
             let paid = transfer_person_town_gold(world, pid, town_id, due, true);
             tax_collected += paid;
         }
+        revenue_total += tax_collected;
         world.economy_ledger.total_taxes_collected += tax_collected as u64;
     }
 
@@ -872,7 +951,8 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
             if let Some(cap_tid) = liege_cap {
                 if cap_tid != town_id && tax_collected > 0 {
                     let tribute = ((tax_collected * share_pct) / 100).max(1);
-                    transfer_town_gold(world, town_id, cap_tid, tribute);
+                    let moved = transfer_town_gold(world, town_id, cap_tid, tribute);
+                    upkeep_total += moved;
                 }
             }
         }
@@ -891,8 +971,9 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
         // Recirculate garrison pay to a resident watchman/ruler so coin stays conserved!
         let payee = workers.first().copied();
         if let Some(p) = payee {
-            transfer_person_town_gold(world, p, town_id, upkeep, false);
-            world.economy_ledger.total_wages_paid += upkeep as u64;
+            let paid = transfer_person_town_gold(world, p, town_id, upkeep, false);
+            upkeep_total += paid;
+            world.economy_ledger.total_wages_paid += paid as u64;
         }
         if let Some(t) = world.town_mut(town_id) {
             t.unpaid_garrison_seasons = 0;
@@ -905,6 +986,11 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
         }
         // Unpaid hired Mercenary Camps risk mutiny!
         check_mercenary_mutiny(world, top_id, town_id);
+    }
+
+    if let Some(t) = world.town_mut(town_id) {
+        t.last_season_revenue = revenue_total;
+        t.last_season_upkeep = upkeep_total;
     }
 }
 
@@ -1367,50 +1453,67 @@ pub fn update_town_gear_tier(world: &mut SimWorld, town_id: TownId) {
         _ => {}
     }
 
-    let (treasury_now, iron_arms_now) = world
+    let (treasury_now, iron_arms_now, prev_deficit) = world
         .town(town_id)
         .map(|t| {
             (
                 t.treasury,
                 t.stockpiles[GoodKind::IronOre as usize] + t.stockpiles[GoodKind::Arms as usize],
+                t.iron_deficit_seasons,
             )
         })
-        .unwrap_or((0, 0));
+        .unwrap_or((0, 0, 0));
 
-    let tier = if upkeep_paid
+    let iron_deficit_now = if cur_tier >= GearTier::Tier2 && !has_mythic_forge && iron_arms_now == 0 {
+        prev_deficit.saturating_add(1)
+    } else {
+        0
+    };
+
+    let mut tier = if upkeep_paid
         && known_techs.contains(&TechId::FieldArtillery)
         && has_smithy
-        && (iron_arms_now >= 14 || (has_mythic_forge && iron_arms_now >= 6))
-        && (treasury_now >= 640 || (has_mythic_forge && treasury_now >= 420))
+        && (iron_arms_now >= 10 || (has_mythic_forge && iron_arms_now >= 4))
+        && (treasury_now >= 520 || (has_mythic_forge && treasury_now >= 340))
     {
         GearTier::T5RoyalArtillery
     } else if upkeep_paid
         && known_techs.contains(&TechId::PikeAndShot)
         && has_smithy
-        && (iron_arms_now >= 12 || (has_mythic_forge && iron_arms_now >= 5))
-        && (treasury_now >= 520 || (has_mythic_forge && treasury_now >= 340))
+        && (iron_arms_now >= 8 || (has_mythic_forge && iron_arms_now >= 3))
+        && (treasury_now >= 400 || (has_mythic_forge && treasury_now >= 260))
     {
         GearTier::T4PikeAndShot
     } else if upkeep_paid
         && known_techs.contains(&TechId::SteelArms)
         && has_smithy
-        && (iron_arms_now >= 10 || (has_mythic_forge && iron_arms_now >= 3))
-        && (treasury_now >= 420 || (has_mythic_forge && treasury_now >= 260))
+        && (iron_arms_now >= 4 || (has_mythic_forge && iron_arms_now >= 2))
+        && (treasury_now >= 200 || (has_mythic_forge && treasury_now >= 140))
     {
         GearTier::Tier3
     } else if known_techs.contains(&TechId::Metallurgy)
         && has_smithy
-        && (iron_arms_now >= 4 || has_mythic_forge)
-        && treasury_now >= 180
+        && (iron_arms_now >= 2 || has_mythic_forge)
+        && treasury_now >= 90
     {
         GearTier::Tier2
     } else if (known_techs.contains(&TechId::Palisades) || known_techs.contains(&TechId::Pottery))
-        && treasury_now >= 60
+        && treasury_now >= 45
     {
         GearTier::Tier1
     } else {
         GearTier::Tier0
     };
+
+    // If a Tier 2+ town suffers >= 2 consecutive seasons with 0 iron/arms, step gear down one tier cleanly.
+    if iron_deficit_now >= 2 && cur_tier >= GearTier::Tier2 {
+        tier = match cur_tier {
+            GearTier::T5RoyalArtillery => GearTier::T4PikeAndShot,
+            GearTier::T4PikeAndShot => GearTier::Tier3,
+            GearTier::Tier3 => GearTier::Tier2,
+            _ => GearTier::Tier1,
+        };
+    }
 
     let has_guard = world.town(town_id).is_some_and(|t| {
         t.buildings.iter().any(|bid| {
@@ -1423,6 +1526,7 @@ pub fn update_town_gear_tier(world: &mut SimWorld, town_id: TownId) {
 
     if let Some(t) = world.town_mut(town_id) {
         t.gear_tier = tier;
+        t.iron_deficit_seasons = iron_deficit_now;
         // Keep garrison strength bounded realistically to population
         let pop = t.residents.len() as u16;
         let target_garrison = ((pop / 4) + 3 + if has_guard { 4 } else { 0 } + (t.wall_tier as u16) * 3)
@@ -1535,9 +1639,10 @@ pub fn recompute_town_economy(world: &mut SimWorld, town_id: TownId) {
         push_driver("Full granaries", 10);
     }
 
-    if t.trade_trips_this_year >= 6 {
+    let trade_trips = t.trade_trips_this_year.max(t.trade_trips_last_year);
+    if trade_trips >= 6 {
         push_driver("Booming caravan & port trade", 16);
-    } else if t.trade_trips_this_year >= 2 {
+    } else if trade_trips >= 2 {
         push_driver("Active regional trade", 8);
     }
 

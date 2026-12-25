@@ -229,10 +229,27 @@ pub fn step_day_sieges(world: &mut SimWorld) {
         }
 
         // Sync besieger army's Siegecraft engines and Naval Blockade status.
-        let has_engines = world
+        // Era II+ besiegers (Engineering / Siegecraft / Masonry) construct on-map catapults & rams after 2 days!
+        let days_next = world.sieges[si].days_elapsed.saturating_add(1);
+        let atk_has_siege_tech = world
+            .title(attacker_realm)
+            .and_then(|t| t.capital_town)
+            .and_then(|tid| world.town(tid))
+            .is_some_and(|t| {
+                t.known_techs.contains(&TechId::Siegecraft)
+                    || t.known_techs.contains(&TechId::Engineering)
+                    || t.known_techs.contains(&TechId::Masonry)
+            });
+        let army_engines = world
             .armies
             .get(army_id.index())
             .is_some_and(|a| a.has_siege_engines);
+        let has_engines = army_engines || (atk_has_siege_tech && days_next >= 2);
+        if has_engines && !army_engines {
+            if let Some(a) = world.armies.get_mut(army_id.index()) {
+                a.has_siege_engines = true;
+            }
+        }
         let has_ocean_port = world
             .town(town_id)
             .is_some_and(|t| t.has_ocean_access && t.dock_tier > 0);
@@ -243,10 +260,10 @@ pub fn step_day_sieges(world: &mut SimWorld) {
         let port_blockaded =
             active_ship_blockade || world.town(town_id).is_some_and(|t| t.blockaded_by.is_some());
 
-        world.sieges[si].days_elapsed = world.sieges[si].days_elapsed.saturating_add(1);
+        world.sieges[si].days_elapsed = days_next;
         world.sieges[si].has_engines = has_engines;
         world.sieges[si].port_blockaded = port_blockaded;
-        let days_elapsed = world.sieges[si].days_elapsed;
+        let days_elapsed = days_next;
 
         // Besieging army forages & camps outside the walls up to 60–90 days!
         if let Some(a) = world.armies.get_mut(army_id.index()) {
@@ -604,6 +621,12 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         defender_name: def_name.clone(),
         attacker_count: atk_count,
         defender_count: def_losses.saturating_add(4),
+        attacker_inf: 0,
+        attacker_cav: 0,
+        attacker_arch: 0,
+        defender_inf: 0,
+        defender_cav: 0,
+        defender_arch: 0,
         attacker_power_x10: (atk_count as u32) * 140,
         defender_power_x10: 550,
         attacker_gear: atk_gear,
