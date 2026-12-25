@@ -450,10 +450,10 @@ fn draw_chronicle_ticker(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rect
     let ticker_x = canvas.center().x - ticker_w * 0.5;
     let mut ticker_y = canvas.min.y + 6.0;
     if app.world.inhabited_person.is_some() {
-        ticker_y += 38.0;
+        ticker_y += 42.0;
     }
     if app.world.auto_slow_alert.is_some() {
-        ticker_y += 34.0;
+        ticker_y += 38.0;
     }
 
     let line_count = if app.ticker_expanded { 10 } else { 3 };
@@ -1467,12 +1467,13 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
         accent = theme::TEXT_PRIMARY;
     }
 
-    // Smart flipping placement: flip LEFT of cursor near right edge, ABOVE cursor near bottom edge
-    // so the tooltip NEVER clamps onto or jumps underneath the cursor!
+    // Smart flipping placement: flip LEFT of cursor near right edge, ABOVE cursor near bottom edge,
+    // and strictly clamped ABOVE the bottom Role/God Bar (`y_max` guard) with zero hover flicker!
     let tip_w = 295.0_f32;
-    let tip_h = 58.0_f32;
+    let tip_h = 62.0_f32;
+    let bottom_bar_ceiling = (canvas.max.y - 62.0).max(canvas.min.y + 42.0);
     let flip_left = cursor.x + 18.0 + tip_w > canvas.max.x - 8.0;
-    let flip_above = cursor.y + 18.0 + tip_h > canvas.max.y - 52.0;
+    let flip_above = cursor.y + 18.0 + tip_h > bottom_bar_ceiling;
     let tip_x = if flip_left {
         (cursor.x - tip_w - 14.0).max(canvas.min.x + 8.0)
     } else {
@@ -1481,7 +1482,7 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
     let tip_y = if flip_above {
         (cursor.y - tip_h - 14.0).max(canvas.min.y + 42.0)
     } else {
-        cursor.y + 16.0
+        (cursor.y + 16.0).min((bottom_bar_ceiling - tip_h).max(canvas.min.y + 42.0))
     };
 
     egui::Area::new(egui::Id::new("rich_tile_hover_tooltip"))

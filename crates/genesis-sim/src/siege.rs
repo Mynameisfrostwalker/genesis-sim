@@ -471,6 +471,7 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         t.under_siege = None;
         t.in_riot = false;
         t.siege_stores_days = 0;
+        t.war_scar_seasons = t.war_scar_seasons.max(8);
         t.garrison_strength = (t.garrison_strength / 3).max(2);
     }
 
@@ -612,6 +613,15 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         "depleted granaries forced an honourable gate surrender"
     };
 
+    let atk_comp = world
+        .armies
+        .get(siege.besieger_army.index())
+        .map(|a| a.composition)
+        .unwrap_or(crate::types::ArmyComposition {
+            infantry: atk_count,
+            cavalry: 0,
+            archers_marines: 0,
+        });
     let battle_rec = BattleRecord {
         year: world.clock.year,
         season: world.clock.season,
@@ -621,10 +631,10 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         defender_name: def_name.clone(),
         attacker_count: atk_count,
         defender_count: def_losses.saturating_add(4),
-        attacker_inf: 0,
-        attacker_cav: 0,
-        attacker_arch: 0,
-        defender_inf: 0,
+        attacker_inf: atk_comp.infantry,
+        attacker_cav: atk_comp.cavalry,
+        attacker_arch: atk_comp.archers_marines,
+        defender_inf: def_losses.saturating_add(4),
         defender_cav: 0,
         defender_arch: 0,
         attacker_power_x10: (atk_count as u32) * 140,

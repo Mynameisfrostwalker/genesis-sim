@@ -11,6 +11,49 @@ use crate::world::SimWorld;
 // Conserved Integer Coin Transfer Primitives
 // ============================================================================
 
+/// Unified Noble Estates share percentage (`0..=100`) derived from real `estate_share_bp` / Properties
+/// for UI parity across Town Inspector and diagnostics.
+#[inline]
+pub fn town_noble_estates_pct(world: &SimWorld, town_id: TownId) -> u8 {
+    world
+        .town(town_id)
+        .map(|t| (t.estate_share_bp / 100).min(100) as u8)
+        .unwrap_or(0)
+}
+
+/// Authoritative check for whether `town_id` currently has an iron/arms supply:
+/// true iff regional goods include IronOre, local tile ore richness >= 50, stockpile has IronOre/Arms,
+/// town holds ObsidianForge/FallenStar, or an active trade partner produces IronOre.
+pub fn has_iron_supply(world: &SimWorld, town_id: TownId) -> bool {
+    let Some(t) = world.town(town_id) else {
+        return false;
+    };
+    if !t.alive {
+        return false;
+    }
+    if t.regional_goods.contains(&GoodKind::IronOre)
+        || t.stockpiles[GoodKind::IronOre as usize] > 0
+        || t.stockpiles[GoodKind::Arms as usize] > 0
+        || world.tile(t.center.0, t.center.1).ore_richness >= 50
+    {
+        return true;
+    }
+    let has_mythic_forge = t
+        .mythic_site
+        .and_then(|sid| world.mythic_sites.get(sid.index()))
+        .is_some_and(|s| matches!(s.kind, SiteKind::ObsidianForge | SiteKind::FallenStar));
+    if has_mythic_forge {
+        return true;
+    }
+    t.trade_partners.iter().any(|&partner_id| {
+        world.town(partner_id).is_some_and(|pt| {
+            pt.alive
+                && (pt.regional_goods.contains(&GoodKind::IronOre)
+                    || pt.stockpiles[GoodKind::IronOre as usize] >= 4)
+        })
+    })
+}
+
 /// Transfers conserved coin between a person and a town treasury (`to_treasury = true` means person -> town).
 pub fn transfer_person_town_gold(
     world: &mut SimWorld,
@@ -252,6 +295,7 @@ pub fn issue_sovereign_loan(
     if let Some(t) = world.town_mut(borrower) {
         t.debt_total = t.debt_total.saturating_add(amount_due);
     }
+    world.counters.sovereign_loans_issued = world.counters.sovereign_loans_issued.saturating_add(1);
     Ok(id)
 }
 
@@ -261,11 +305,17 @@ pub fn issue_sovereign_loan(
 
 pub fn step_day_economy(world: &mut SimWorld) {
     let season = world.clock.season;
+    let is_first_day_of_season = world.clock.day_in_season == 1;
     let town_count = world.towns.len();
 
     for idx in 0..town_count {
         if !world.towns[idx].alive {
             continue;
+        }
+        if is_first_day_of_season {
+            world.towns[idx].seasonal_ledger.toll_income = 0;
+            world.towns[idx].seasonal_ledger.trade_profit = 0;
+            world.towns[idx].seasonal_ledger.food_consumed = 0;
         }
         let tid = world.towns[idx].id;
         let pop = world.towns[idx].residents.len() as u32;
@@ -394,7 +444,8 @@ pub fn step_day_economy(world: &mut SimWorld) {
             }
 
             // 3. Daily Food Consumption (Bread -> Fish -> Grain -> Granary reserves)
-            let mut need = pop.div_ceil(4).max(1);
+            let daily_food_need = pop.div_ceil(4).max(1);
+            let mut need = daily_food_need;
             for food_good in [GoodKind::Bread, GoodKind::Fish, GoodKind::Grain] {
                 let take = need.min(town.stockpiles[food_good as usize]);
                 town.stockpiles[food_good as usize] -= take;
@@ -408,6 +459,9 @@ pub fn step_day_economy(world: &mut SimWorld) {
                 town.granary_food -= take_g;
                 need -= take_g;
             }
+            let consumed = daily_food_need.saturating_sub(need);
+            town.seasonal_ledger.food_consumed =
+                town.seasonal_ledger.food_consumed.saturating_add(consumed as i32);
             if need > 0 {
                 // Real food shortage -> unrest rises
                 town.unrest = town.unrest.saturating_add(4).min(100);
@@ -633,6 +687,7 @@ pub fn step_season_economy(world: &mut SimWorld) {
 
                 town.stockpiles[GoodKind::Grain as usize] =
                     town.stockpiles[GoodKind::Grain as usize].saturating_add(grain_yield);
+                town.seasonal_ledger.food_produced = grain_yield as i32;
 
                 // Pastures produce Wool, Horses & livestock
                 if pastures > 0 {
@@ -771,11 +826,13 @@ pub fn step_season_economy(world: &mut SimWorld) {
         update_town_gear_tier(world, tid);
     }
 
-    // Rotate annual trade trip counters on Spring (keep last year visible for Spring inspections!)
+    // Rotate annual trade trip & transit toll counters on Spring (keep last year visible for Spring inspections!)
     if season == Season::Spring {
         for town in &mut world.towns {
             town.trade_trips_last_year = town.trade_trips_this_year;
             town.trade_trips_this_year = 0;
+            town.transit_tolls_last_year = town.transit_tolls_this_year;
+            town.transit_tolls_this_year = 0;
         }
     }
 
@@ -818,6 +875,8 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
     }
     let mut upkeep_total = 0u32;
     let mut revenue_total = 0u32;
+    let mut civic_wages_paid = 0u32;
+    let mut garrison_wages_paid = 0u32;
     let wage_budget = world
         .town(town_id)
         .map(|t| (t.treasury / 4).min((workers.len() as u32) * 4))
@@ -832,6 +891,7 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
             let paid = transfer_person_town_gold(world, pid, town_id, per_worker, false);
             paid_total += paid;
         }
+        civic_wages_paid = paid_total;
         upkeep_total += paid_total;
         world.economy_ledger.total_wages_paid += paid_total as u64;
     }
@@ -961,8 +1021,10 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
     // E. Garrison Upkeep (2g per 5 garrison strength, paid back to watch/soldiers!)
     let upkeep = ((garrison_str as u32) * 2).div_ceil(5).max(2);
     let treasury_now = world.town(town_id).map(|t| t.treasury).unwrap_or(0);
-    if treasury_now < upkeep {
-        // Attempt Sovereign Debt loan when hitting 0g!
+    let at_war = !world.active_wars.is_empty()
+        && world.active_wars.iter().any(|w| w.involves(top_id));
+    if treasury_now < upkeep + 20 || ((under_siege || at_war) && treasury_now < 55) {
+        // Attempt Sovereign Debt loan during fiscal/war crisis!
         try_auto_borrow_for_town(world, town_id);
     }
 
@@ -972,6 +1034,7 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
         let payee = workers.first().copied();
         if let Some(p) = payee {
             let paid = transfer_person_town_gold(world, p, town_id, upkeep, false);
+            garrison_wages_paid = paid;
             upkeep_total += paid;
             world.economy_ledger.total_wages_paid += paid as u64;
         }
@@ -991,6 +1054,17 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
     if let Some(t) = world.town_mut(town_id) {
         t.last_season_revenue = revenue_total;
         t.last_season_upkeep = upkeep_total;
+        let other_upkeep = upkeep_total.saturating_sub(civic_wages_paid + garrison_wages_paid);
+        t.seasonal_ledger.tax_income = tax_collected as i32;
+        t.seasonal_ledger.civic_wages = civic_wages_paid as i32;
+        t.seasonal_ledger.garrison_wages = garrison_wages_paid as i32;
+        t.seasonal_ledger.upkeep_cost = other_upkeep as i32;
+        t.seasonal_ledger.net_gold_flow = t.seasonal_ledger.tax_income
+            + t.seasonal_ledger.toll_income
+            + t.seasonal_ledger.trade_profit
+            - t.seasonal_ledger.garrison_wages
+            - t.seasonal_ledger.civic_wages
+            - t.seasonal_ledger.upkeep_cost;
     }
 }
 
@@ -1121,6 +1195,8 @@ fn process_sovereign_loans(world: &mut SimWorld) {
         world.loans[i].amount_due = remaining;
         if remaining > 0 {
             world.loans[i].defaulted = true;
+            world.counters.debt_defaults_or_foreclosures =
+                world.counters.debt_defaults_or_foreclosures.saturating_add(1);
             // Creditor gains a Strong Hook on borrower's ruler!
             let borrower_ruler = world
                 .town(borrower)
@@ -1152,8 +1228,35 @@ fn process_sovereign_loans(world: &mut SimWorld) {
                     });
                 }
             }
+            // Foreclosure / Merchant Coup leverage: creditor blocs surge & seize distressed property
             if let Some(t) = world.town_mut(borrower) {
                 t.unrest = t.unrest.saturating_add(12).min(100);
+                t.power_blocs.burghers = t.power_blocs.burghers.saturating_add(12);
+                t.power_blocs.normalize();
+            }
+            if let Some(cp) = creditor_person_id {
+                let foreclose_prop = world.town(borrower).and_then(|t| {
+                    t.properties.iter().copied().find(|&prid| {
+                        world.properties.get(prid.index()).is_some_and(|pr| {
+                            !pr.is_noble_estate && pr.owner_id != Some(cp)
+                        })
+                    })
+                });
+                if let Some(prid) = foreclose_prop {
+                    let old_owner = world.properties[prid.index()].owner_id;
+                    world.properties[prid.index()].owner_id = Some(cp);
+                    world.properties[prid.index()].is_noble_estate = true;
+                    if let Some(oo) = old_owner {
+                        if let Some(op) = world.person_mut(oo) {
+                            op.owned_properties.retain(|&id| id != prid);
+                        }
+                    }
+                    if let Some(np) = world.person_mut(cp) {
+                        if !np.owned_properties.contains(&prid) {
+                            np.owned_properties.push(prid);
+                        }
+                    }
+                }
             }
             let bname = world
                 .town(borrower)
@@ -1208,9 +1311,10 @@ fn process_land_tenure_and_unrest(world: &mut SimWorld, town_id: TownId) {
         return;
     }
 
-    // Famine / hardship buyouts: wealthy Nobles/Rulers buy indebted commoner freeholds
+    // Famine / hardship & aristocratic estate buyouts: wealthy Nobles/Rulers buy distressed commoner freeholds
     let hardship = granary < pop.saturating_mul(2);
-    if hardship && world.rng.chance_pct(24) {
+    let buyout_chance = if hardship { 28 } else { 8 };
+    if world.rng.chance_pct(buyout_chance) {
         let buyer = residents.iter().copied().find(|&pid| {
             world.person(pid).is_some_and(|p| {
                 p.alive
@@ -1258,6 +1362,7 @@ fn process_land_tenure_and_unrest(world: &mut SimWorld, town_id: TownId) {
                     if let Some(b) = world.person_mut(buyer_id) {
                         b.owned_properties.push(prid);
                     }
+                    world.counters.estate_buyouts = world.counters.estate_buyouts.saturating_add(1);
                 }
             }
         }
@@ -1316,6 +1421,10 @@ fn process_land_tenure_and_unrest(world: &mut SimWorld, town_id: TownId) {
     }
 
     if riot_started {
+        if estate_bp >= 7_000 {
+            world.counters.land_concentration_revolts =
+                world.counters.land_concentration_revolts.saturating_add(1);
+        }
         let tname = world
             .town(town_id)
             .map(|t| t.name.clone())
@@ -1513,6 +1622,10 @@ pub fn update_town_gear_tier(world: &mut SimWorld, town_id: TownId) {
             GearTier::Tier3 => GearTier::Tier2,
             _ => GearTier::Tier1,
         };
+    }
+    if tier < cur_tier && cur_tier >= GearTier::Tier2 && (iron_deficit_now >= 2 || !upkeep_paid) {
+        world.counters.supply_starved_gear_degrades =
+            world.counters.supply_starved_gear_degrades.saturating_add(1);
     }
 
     let has_guard = world.town(town_id).is_some_and(|t| {
@@ -1729,9 +1842,9 @@ pub fn recompute_town_economy(world: &mut SimWorld, town_id: TownId) {
     } else if t.guild_strike_active {
         score = score.min(69);
         hard_cap_reason = Some("Capped at Steady during guild strike");
-    } else if t.debt_total > 100 || t.debt_total > t.treasury.saturating_mul(2).saturating_add(150) {
+    } else if t.debt_total > 0 {
         score = score.min(69);
-        hard_cap_reason = Some("Capped at Steady under heavy sovereign debt");
+        hard_cap_reason = Some("Capped at Steady under sovereign debt");
     }
 
     let final_score = score.clamp(0, 100) as u8;

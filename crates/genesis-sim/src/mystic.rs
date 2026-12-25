@@ -543,6 +543,7 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
                 if let Some(tid) = home_town {
                     if let Some(t) = world.town_mut(tid) {
                         t.unrest = t.unrest.saturating_sub(3);
+                        t.war_exhaustion = t.war_exhaustion.saturating_sub(4);
                     }
                 }
             }
@@ -550,6 +551,9 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
                 if let Some(tid) = home_town {
                     if let Some(t) = world.town_mut(tid) {
                         t.treasury = t.treasury.saturating_add(12);
+                        t.seasonal_ledger.trade_profit =
+                            t.seasonal_ledger.trade_profit.saturating_add(12);
+                        t.debt_total = t.debt_total.saturating_sub(5);
                     }
                 }
                 if world.rng.chance_pct(7) {
@@ -588,10 +592,32 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
                 }
             }
             ArtifactKind::LoomOfOaths => {
-                // Upgrades Weak hooks held by owner into Strong hooks!
+                // Upgrades Weak hooks held by owner into Strong hooks and steadies realm oaths!
                 for h in &mut world.hooks {
                     if !h.spent && h.holder_id == owner_id && h.strength == HookStrength::Weak {
                         h.strength = HookStrength::Strong;
+                    }
+                }
+                if let Some(pt) = crate::titles::primary_title(world, owner_id) {
+                    if let Some(title) = world.title_mut(pt) {
+                        title.legitimacy = title.legitimacy.saturating_add(1).min(100);
+                    }
+                    let top = crate::titles::top_liege(world, pt);
+                    let vassal_colonies: Vec<TownId> = world
+                        .towns
+                        .iter()
+                        .filter(|t| {
+                            t.alive
+                                && t.colonial_autonomy_desire > 0
+                                && crate::titles::top_liege(world, t.barony_title) == top
+                        })
+                        .map(|t| t.id)
+                        .collect();
+                    for cid in vassal_colonies {
+                        if let Some(ct) = world.town_mut(cid) {
+                            ct.colonial_autonomy_desire =
+                                ct.colonial_autonomy_desire.saturating_sub(2);
+                        }
                     }
                 }
             }

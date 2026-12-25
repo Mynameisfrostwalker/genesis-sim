@@ -516,6 +516,18 @@ pub fn declare_war(
         }
     }
 
+    if war_type == WarType::ResourceChokepoint {
+        world.counters.resource_or_chokepoint_wars = world
+            .counters
+            .resource_or_chokepoint_wars
+            .saturating_add(1);
+    } else if war_type == WarType::ColonialIndependence {
+        world.counters.colonial_autonomy_revolts = world
+            .counters
+            .colonial_autonomy_revolts
+            .saturating_add(1);
+    }
+
     // Muster pooled multi-town armies for primary belligerents AND all participating allies!
     for &r in &atk_side {
         let _ = muster_realm_army(world, r, war_id, resolved_target);
@@ -1549,12 +1561,18 @@ pub fn resolve_two_phase_battle(
         prisoners_taken,
         attacker_won,
         summary_line: format!(
-            "{} ({}, pwr {}) {} {} ({}, pwr {}) — losses {}-{}, {} captured.",
+            "{} ({}/{}/{} {}, pwr {}) {} {} ({}/{}/{} {}, pwr {}) — losses {}-{}, {} captured.",
             atk_name,
+            atk_army.composition.infantry,
+            atk_army.composition.cavalry,
+            atk_army.composition.archers_marines,
             atk_army.gear_tier.short_label(),
             atk_base_power / 10,
             if attacker_won { "defeated" } else { "fell back from" },
             def_name,
+            def_army.composition.infantry,
+            def_army.composition.cavalry,
+            def_army.composition.archers_marines,
             def_army.gear_tier.short_label(),
             def_base_power / 10,
             atk_losses,
@@ -1562,6 +1580,13 @@ pub fn resolve_two_phase_battle(
             prisoners_taken
         ),
     };
+    world.counters.three_pillar_battles =
+        world.counters.three_pillar_battles.saturating_add(1);
+    if let Some((ntid, _)) = nearby_town {
+        if let Some(nt) = world.town_mut(ntid) {
+            nt.war_scar_seasons = nt.war_scar_seasons.max(4);
+        }
+    }
 
     // Update war score & check for immediate 100% decisive peace (`war_score_100_snapback == 0`)!
     let mut decisive_outcome: Option<WarOutcome> = None;
@@ -1832,6 +1857,7 @@ pub fn end_war(world: &mut SimWorld, war_id: WarId, outcome: WarOutcome) {
                         if let Some(tid) = world.title(atk_title).and_then(|t| t.town_id.or(t.capital_town)) {
                             if let Some(town) = world.town_mut(tid) {
                                 town.colonial_autonomy_desire = 0;
+                                town.colonial_charter_vassal = false;
                                 if town.founding_origin == crate::types::FoundingOrigin::OverseasColony {
                                     town.colony_stage = ColonyStage::SelfSufficientDominion;
                                 }
@@ -2266,7 +2292,30 @@ pub fn step_season_wars(world: &mut SimWorld) {
         }
     }
 
-    // 4. Closed-Loop Ransom Economy Tick (captors ransom non-traitor prisoners after >= 1 season).
+    // 4. Sync per-town `war_exhaustion` & decay `war_scar_seasons` each season.
+    let town_war_states: Vec<(TownId, bool)> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive)
+        .map(|t| {
+            let top = crate::titles::top_liege(world, t.barony_title);
+            (t.id, is_realm_at_war(world, top) || is_realm_at_war(world, t.barony_title))
+        })
+        .collect();
+    for (tid, at_war) in town_war_states {
+        if let Some(t) = world.town_mut(tid) {
+            if at_war {
+                t.war_exhaustion = t.war_exhaustion.saturating_add(4).min(100);
+            } else {
+                t.war_exhaustion = t.war_exhaustion.saturating_sub(6);
+            }
+            if t.under_siege.is_none() && t.war_scar_seasons > 0 {
+                t.war_scar_seasons = t.war_scar_seasons.saturating_sub(1);
+            }
+        }
+    }
+
+    // 4b. Closed-Loop Ransom Economy Tick (captors ransom non-traitor prisoners after >= 1 season).
     process_seasonal_ransoms(world);
 
     // 5. Armed Riot Crackdowns (`Dispersing the mob`) on non-besieged rioting towns with garrisons.
@@ -2374,6 +2423,7 @@ fn process_seasonal_ransoms(world: &mut SimWorld) {
             .economy_ledger
             .total_ransoms_paid
             .saturating_add(ransom as u64);
+        world.counters.ransoms_paid = world.counters.ransoms_paid.saturating_add(1);
         let home_center = crate::travel::safe_town_tile(world, home_town);
         if let Some(p) = world.person_mut(pid) {
             p.tile = home_center;
@@ -2406,6 +2456,12 @@ fn maybe_trigger_organic_ai_wars(world: &mut SimWorld) {
         })
         .collect();
     for (col_barony, liege_top, col_town) in rebel_colonies {
+        if world
+            .town_locks
+            .is_fealty_locked(col_town, liege_top, world.clock.year)
+        {
+            continue;
+        }
         if can_start_or_join_war(world, col_barony, liege_top, WarType::ColonialIndependence).is_ok()
         {
             let _ = declare_war(
@@ -2494,8 +2550,27 @@ fn maybe_trigger_organic_ai_wars(world: &mut SimWorld) {
                     .and_then(|dp| dp.faith_id)
                     .is_some_and(|df| df != af)
             });
+        let atk_cap_id = world.title(atk).and_then(|t| t.capital_town.or(t.town_id));
+        let atk_needs_iron_or_port = atk_cap_id
+            .and_then(|cid| world.town(cid))
+            .is_some_and(|at| {
+                !at.regional_goods.contains(&GoodKind::IronOre) || !at.has_ocean_access
+            });
+        let target_is_chokepoint_or_resource = target_town
+            .and_then(|tid| world.town(tid))
+            .is_some_and(|dt| {
+                dt.regional_goods.contains(&GoodKind::IronOre)
+                    || (dt.has_ocean_access && dt.dock_tier >= 1)
+                    || !dt.bridges.is_empty()
+            });
+        let greedy_or_driven = ambitious >= 0
+            || world
+                .person(atk_holder)
+                .is_some_and(|p| p.traits.contains(&Trait::Greedy));
         let wtype = if diff_faith && zealous >= 20 {
             WarType::HolyWar
+        } else if atk_needs_iron_or_port && target_is_chokepoint_or_resource && greedy_or_driven {
+            WarType::ResourceChokepoint
         } else {
             WarType::Conquest
         };

@@ -729,16 +729,40 @@ fn step_missionary_conversion(world: &mut SimWorld) {
                     .faith(df)
                     .is_some_and(|f| f.holy_site_town == Some(dst_id))
             });
+            // Religious Rootedness: temples, housed relics, and holy sites strongly resist rapid erasure!
+            let (dst_has_temple, dst_has_relics) = world
+                .town(dst_id)
+                .map(|t| {
+                    let has_t = t.buildings.iter().any(|&bid| {
+                        world
+                            .buildings
+                            .get(bid.index())
+                            .is_some_and(|b| b.kind == crate::types::BuildingKind::Temple)
+                    });
+                    (has_t, !t.relics.is_empty())
+                })
+                .unwrap_or((false, false));
             let spread_chance = if dst_faith.is_none() {
                 24
             } else if is_rival_holy_site {
                 1
+            } else if dst_has_temple || dst_has_relics {
+                2
             } else {
                 4
             };
             if !world.rng.chance_pct(spread_chance) {
                 continue;
             }
+            let convert_per_person_pct = if dst_faith.is_none() {
+                35
+            } else if is_rival_holy_site || dst_has_relics {
+                16
+            } else if dst_has_temple {
+                22
+            } else {
+                30
+            };
             let dst_res = world
                 .town(dst_id)
                 .map(|t| t.residents.clone())
@@ -748,7 +772,7 @@ fn step_missionary_conversion(world: &mut SimWorld) {
                 if world
                     .person(pid)
                     .is_some_and(|p| p.alive && p.faith_id != Some(src_faith))
-                    && world.rng.chance_pct(35)
+                    && world.rng.chance_pct(convert_per_person_pct)
                 {
                     if let Some(p) = world.person_mut(pid) {
                         p.faith_id = Some(src_faith);
@@ -822,13 +846,25 @@ fn step_reformations_and_syncretism(world: &mut SimWorld) {
         if towns.len() < min_towns || already_has_living_heresy {
             continue;
         }
-        let wealthy_or_tithe = world
-            .faith(dom_faith)
-            .is_some_and(|f| f.doctrines.contains(&Doctrine::TitheWealth) || f.fervor < 68);
-        if !wealthy_or_tithe && living_faith_cnt >= 3 {
+        let decadent_or_tithe = world.faith(dom_faith).is_some_and(|f| {
+            f.clerical_decadence >= 35
+                || f.doctrines.contains(&Doctrine::TitheWealth)
+                || f.fervor < 68
+        });
+        if !decadent_or_tithe && living_faith_cnt >= 3 {
             continue;
         }
-        let reform_pct = if living_faith_cnt <= 1 { 34 } else { 16 };
+        let dec_level = world
+            .faith(dom_faith)
+            .map(|f| f.clerical_decadence)
+            .unwrap_or(0);
+        let reform_pct = if living_faith_cnt <= 1 {
+            34
+        } else if dec_level >= 55 {
+            28
+        } else {
+            16
+        };
         if !world.rng.chance_pct(reform_pct) {
             continue;
         }
@@ -843,14 +879,28 @@ fn step_reformations_and_syncretism(world: &mut SimWorld) {
             continue;
         };
         let reformer = world.town(ref_town).and_then(|tw| {
-            tw.residents.iter().copied().find(|&pid| {
-                world.person(pid).is_some_and(|p| {
-                    p.alive
-                        && p.age >= 20
-                        && !crate::titles::is_sitting_ruler(world, pid)
-                        && !crate::people::is_imprisoned(world, pid)
+            tw.residents
+                .iter()
+                .copied()
+                .filter(|&pid| {
+                    world.person(pid).is_some_and(|p| {
+                        p.alive
+                            && p.age >= 20
+                            && !crate::titles::is_sitting_ruler(world, pid)
+                            && !crate::people::is_imprisoned(world, pid)
+                    })
                 })
-            })
+                .max_by_key(|&pid| {
+                    (
+                        crate::people::personality_decision_score(
+                            world,
+                            pid,
+                            None,
+                            crate::people::DecisionKind::Heresy,
+                        ),
+                        std::cmp::Reverse(pid.0),
+                    )
+                })
         });
         let Some(reformer_id) = reformer else {
             continue;
@@ -916,6 +966,13 @@ fn step_reformations_and_syncretism(world: &mut SimWorld) {
         if let Some(tw) = world.town_mut(ref_town) {
             tw.faith_id = Some(new_fid);
         }
+        if let Some(df) = world.faiths.get_mut(dom_faith.index()) {
+            df.clerical_decadence = df.clerical_decadence.saturating_sub(25);
+        }
+        world.counters.puritan_reformations =
+            world.counters.puritan_reformations.saturating_add(1);
+        world.counters.personality_macro_events =
+            world.counters.personality_macro_events.saturating_add(1);
         let tile = world.town(ref_town).map(|t| t.center);
         crate::chronicle::log_chronicle(
             world,
@@ -937,7 +994,62 @@ fn step_reformations_and_syncretism(world: &mut SimWorld) {
         break;
     }
 
-    // 2. Syncretic Faith in peaceful multi-faith trade hubs (year >= 50)
+    // 2. Border Syncretism along peaceful multi-faith trade routes & hubs
+    let mut border_pairs: BTreeSet<(FaithId, FaithId)> = BTreeSet::new();
+    for tw in &world.towns {
+        if !tw.alive {
+            continue;
+        }
+        let Some(fa) = tw.faith_id else {
+            continue;
+        };
+        for &partner in &tw.trade_partners {
+            if !crate::diplomacy::can_towns_interact(world, tw.id, partner, true, false) {
+                continue;
+            }
+            if let Some(fb) = world.town(partner).filter(|p| p.alive).and_then(|p| p.faith_id) {
+                if fa != fb {
+                    let already = world
+                        .faith(fa)
+                        .is_some_and(|f| f.syncretic_with.contains(&fb));
+                    if !already {
+                        border_pairs.insert((fa.min(fb), fa.max(fb)));
+                    }
+                }
+            }
+        }
+    }
+    for (fa, fb) in border_pairs {
+        if world.rng.chance_pct(14) {
+            if let Some(f) = world.faiths.get_mut(fa.index()) {
+                f.syncretic_with.insert(fb);
+            }
+            if let Some(f) = world.faiths.get_mut(fb.index()) {
+                f.syncretic_with.insert(fa);
+            }
+            world.counters.border_syncretisms =
+                world.counters.border_syncretisms.saturating_add(1);
+            let na = world.faith(fa).map(|f| f.name.clone()).unwrap_or_default();
+            let nb = world.faith(fb).map(|f| f.name.clone()).unwrap_or_default();
+            let hs = world.faith(fa).and_then(|f| f.holy_site_town);
+            let tile = hs.and_then(|tid| world.town(tid).map(|t| t.center));
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Faith,
+                false,
+                format!("Border Syncretism: {} and {} adopted mutual concord", na, nb),
+                "Sustained peaceful trade between bordering faithful eased doctrinal hostility."
+                    .to_string(),
+                hs,
+                tile,
+                Vec::new(),
+                None,
+            );
+            break;
+        }
+    }
+
+    // 3. Syncretic Faith in peaceful multi-faith trade hubs (year >= 50)
     if year >= 50 && world.faiths.len() < 10 && world.rng.chance_pct(8) {
         let hub = world
             .towns
@@ -1021,6 +1133,11 @@ fn step_reformations_and_syncretism(world: &mut SimWorld) {
                 if let Some(tw) = world.town_mut(hub_id) {
                     tw.faith_id = Some(new_fid);
                 }
+                if let Some(nf) = world.faiths.get_mut(new_fid.index()) {
+                    nf.syncretic_with.insert(base_fid);
+                }
+                world.counters.border_syncretisms =
+                    world.counters.border_syncretisms.saturating_add(1);
                 let tile = world.town(hub_id).map(|t| t.center);
                 crate::chronicle::log_chronicle(
                     world,
@@ -1078,12 +1195,48 @@ fn step_head_of_faith_and_heresy_trials(world: &mut SimWorld) {
                 }
             }
         }
-        // Gradual fervor equilibrium (wealthy dominant faiths cool slightly -> spurs reformations)
-        if world.faiths[f_idx].doctrines.contains(&Doctrine::TitheWealth)
-            && world.faiths[f_idx].fervor > 50
-            && world.rng.chance_pct(25)
-        {
+        // Gradual fervor equilibrium & clerical decadence accumulation (spurs Puritan Reformations!)
+        let faith_towns: Vec<TownId> = world
+            .towns
+            .iter()
+            .filter(|t| t.alive && t.faith_id == Some(fid))
+            .map(|t| t.id)
+            .collect();
+        let wealthy_towns = faith_towns
+            .iter()
+            .filter(|&&tid| world.town(tid).is_some_and(|t| t.treasury >= 220))
+            .count();
+        let has_tithe = world.faiths[f_idx].doctrines.contains(&Doctrine::TitheWealth);
+        let has_ascetic = world.faiths[f_idx].doctrines.contains(&Doctrine::AsceticVows)
+            || world.faiths[f_idx].doctrines.contains(&Doctrine::MonasticScholars);
+        if has_tithe && world.faiths[f_idx].fervor > 50 && world.rng.chance_pct(25) {
             world.faiths[f_idx].fervor = world.faiths[f_idx].fervor.saturating_sub(1);
+        }
+        let mut dec_delta: i16 = 0;
+        if faith_towns.len() >= 3 {
+            dec_delta += 2;
+        }
+        if has_tithe {
+            dec_delta += 2;
+        }
+        if wealthy_towns >= 2 {
+            dec_delta += 2;
+        }
+        if world.faiths[f_idx].fervor < 65 {
+            dec_delta += 1;
+        }
+        if has_ascetic {
+            dec_delta -= 2;
+        }
+        if dec_delta > 0 {
+            world.faiths[f_idx].clerical_decadence = world.faiths[f_idx]
+                .clerical_decadence
+                .saturating_add(dec_delta as u8)
+                .min(100);
+        } else if dec_delta < 0 {
+            world.faiths[f_idx].clerical_decadence = world.faiths[f_idx]
+                .clerical_decadence
+                .saturating_sub((-dec_delta) as u8);
         }
     }
 

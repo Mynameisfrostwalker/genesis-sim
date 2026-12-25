@@ -2292,13 +2292,28 @@ pub fn step_year_titles(world: &mut SimWorld) {
                 } else {
                     let ambition = rp.mind.ambitious_vs_content;
                     let greed = -rp.mind.generous_vs_greedy;
-                    let gain = (6 + (ambition as i16 / 15) + if rp.traits.contains(&Trait::Ambitious) { 5 } else { 0 })
-                        .clamp(1, 18) as u8;
+                    let betrayal_score = crate::people::personality_decision_score(
+                        world,
+                        rp.id,
+                        holder,
+                        crate::people::DecisionKind::Betrayal,
+                    );
+                    let gain = (6
+                        + (ambition as i16 / 15)
+                        + (betrayal_score / 20)
+                        + if rp.traits.contains(&Trait::Ambitious) { 5 } else { 0 })
+                        .clamp(1, 20) as u8;
+                    let mut new_entrenchment = reg.entrenchment;
                     if let Some(r) = world.titles[idx].regent.as_mut() {
                         r.entrenchment = r.entrenchment.saturating_add(gain).min(100);
+                        new_entrenchment = r.entrenchment;
                     }
                     // Embezzlement risk if Greedy/Deceitful Regent
-                    if greed > 20 || rp.traits.contains(&Trait::Greedy) || rp.traits.contains(&Trait::Deceitful) {
+                    if greed > 15
+                        || betrayal_score >= 18
+                        || rp.traits.contains(&Trait::Greedy)
+                        || rp.traits.contains(&Trait::Deceitful)
+                    {
                         if let Some(cap) = realm_capital_town(world, tid) {
                             let skimming = world
                                 .town(cap)
@@ -2315,15 +2330,69 @@ pub fn step_year_titles(world: &mut SimWorld) {
                                 if let Some(r) = world.titles[idx].regent.as_mut() {
                                     r.embezzled_gold = r.embezzled_gold.saturating_add(moved);
                                 }
+                                world.counters.regency_events_or_coups =
+                                    world.counters.regency_events_or_coups.saturating_add(1);
                                 // Embezzlement creates a real discoverable Secret!
                                 crate::intrigue::ensure_secret(
                                     world,
                                     rp.id,
                                     crate::types::SecretKind::Embezzler,
                                     holder,
-                                    format!("{} embezzled crown treasury during a child regency.", world.full_name(rp.id)),
+                                    format!(
+                                        "{} embezzled crown treasury during a child regency.",
+                                        world.full_name(rp.id)
+                                    ),
                                 );
                             }
+                        }
+                    }
+                    // Entrenched ambitious Regent usurpation coup attempt!
+                    if new_entrenchment >= 75
+                        && betrayal_score >= 22
+                        && world.inhabited_person != holder
+                        && world.rng.chance_pct(24)
+                    {
+                        let r_name = world.full_name(rp.id);
+                        let t_name = world.titles[idx].name.clone();
+                        let cap = realm_capital_town(world, tid);
+                        let tile = cap.and_then(|c| world.town(c).map(|tw| tw.center));
+                        if grant_title(world, tid, rp.id).is_ok() {
+                            world.titles[idx].regent = None;
+                            world.counters.regency_events_or_coups =
+                                world.counters.regency_events_or_coups.saturating_add(1);
+                            world.counters.personality_macro_events =
+                                world.counters.personality_macro_events.saturating_add(1);
+                            if let Some(child_id) = holder {
+                                if let Some(cp) = world.person_mut(child_id) {
+                                    if !cp.claims.iter().any(|c| c.title_id == tid) {
+                                        cp.claims.push(TitleClaim {
+                                            title_id: tid,
+                                            strong: true,
+                                            acquired_year: year,
+                                        });
+                                    }
+                                }
+                                crate::people::add_opinion_modifier(
+                                    world,
+                                    child_id,
+                                    rp.id,
+                                    "Usurped my crown during regency".to_string(),
+                                    -75,
+                                    None,
+                                );
+                            }
+                            crate::chronicle::log_chronicle(
+                                world,
+                                ChronicleCategory::Politics,
+                                true,
+                                format!("Regent {} usurped {}!", r_name, t_name),
+                                "An entrenched regent seized the throne from a child monarch."
+                                    .to_string(),
+                                cap,
+                                tile,
+                                vec![rp.id],
+                                None,
+                            );
                         }
                     }
                 }

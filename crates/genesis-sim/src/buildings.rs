@@ -535,8 +535,11 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
     }
 
     // Track authentic early-game milestone flags (`first_hut_built` / `first_field_sown`)
+    // Strictly gated to founding Y1 camps in early years (`late_first_field_spam == 0`)!
     if sc.kind == BuildingKind::Dwelling {
-        let should_log = world.town(sc.town_id).is_some_and(|t| !t.first_hut_built && world.clock.year <= 10);
+        let should_log = world.town(sc.town_id).is_some_and(|t| {
+            !t.first_hut_built && t.founded_year == 1 && world.clock.year <= 10
+        });
         if let Some(t) = world.town_mut(sc.town_id) {
             t.first_hut_built = true;
         }
@@ -555,7 +558,9 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
             );
         }
     } else if sc.kind == BuildingKind::FarmPlot {
-        let should_log = world.town(sc.town_id).is_some_and(|t| !t.first_field_sown && world.clock.year <= 5);
+        let should_log = world.town(sc.town_id).is_some_and(|t| {
+            !t.first_field_sown && t.founded_year == 1 && world.clock.year <= 5
+        });
         if let Some(t) = world.town_mut(sc.town_id) {
             t.first_field_sown = true;
         }
@@ -1723,9 +1728,14 @@ fn plan_town_construction(world: &mut SimWorld, town_id: TownId) {
 }
 
 fn evolve_local_roads_and_engineering(world: &mut SimWorld, town_id: TownId) {
-    let Some((center, has_masonry, has_eng, has_canals, has_levees)) = world.town(town_id).map(|t| {
+    // Run twice a year (Spring & Autumn) for crisp perf over 500-year sims!
+    if !matches!(world.clock.season, Season::Spring | Season::Autumn) {
+        return;
+    }
+    let Some((center, era, has_masonry, has_eng, has_canals, has_levees)) = world.town(town_id).map(|t| {
         (
             t.center,
+            t.era,
             t.known_techs.contains(&TechId::Masonry),
             t.known_techs.contains(&TechId::Engineering),
             t.canals_count,
@@ -1736,8 +1746,9 @@ fn evolve_local_roads_and_engineering(world: &mut SimWorld, town_id: TownId) {
     };
 
     let mut paved_any = false;
-    for dy in -5i32..=5 {
-        for dx in -5i32..=5 {
+    let mut upgraded_count = 0u32;
+    for dy in -4i32..=4 {
+        for dx in -4i32..=4 {
             let nx = center.0 as i32 + dx;
             let ny = center.1 as i32 + dy;
             if !world.in_bounds(nx, ny) {
@@ -1758,21 +1769,27 @@ fn evolve_local_roads_and_engineering(world: &mut SimWorld, town_id: TownId) {
                 continue;
             }
             if dx.abs() <= 2 && dy.abs() <= 2 {
-                world.tiles[tidx].road_traffic = world.tiles[tidx].road_traffic.saturating_add(2);
+                world.tiles[tidx].road_traffic = world.tiles[tidx].road_traffic.saturating_add(3);
                 if tidx < world.road_wear.len() {
-                    world.road_wear[tidx] = world.road_wear[tidx].saturating_add(4);
+                    world.road_wear[tidx] = world.road_wear[tidx].saturating_add(6);
                 }
             }
             let tile = &mut world.tiles[tidx];
             if tile.road == RoadTier::None && tile.road_traffic >= 8 {
                 tile.road = RoadTier::Dirt;
-            } else if tile.road == RoadTier::Dirt && has_masonry && tile.road_traffic >= 20 {
+            } else if tile.road == RoadTier::Dirt && era >= Era::Era2 && has_masonry && tile.road_traffic >= 20 {
                 tile.road = RoadTier::Cobble;
+                upgraded_count += 1;
             } else if tile.road == RoadTier::Cobble && has_eng && tile.road_traffic >= 42 {
                 tile.road = RoadTier::PavedHighway;
                 paved_any = true;
+                upgraded_count += 1;
             }
         }
+    }
+    if upgraded_count > 0 {
+        world.counters.cobblestone_roads_upgraded =
+            world.counters.cobblestone_roads_upgraded.saturating_add(upgraded_count);
     }
 
     // Engineering unlocks Canals & River Levees

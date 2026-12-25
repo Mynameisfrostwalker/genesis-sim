@@ -103,6 +103,8 @@ pub fn spark_refugee_renaissance(
     if let Some(tech) = target_tech {
         let boost = (tech.cost() / 8).clamp(80, 260);
         grant_experiential_tech_progress(world, town_id, tech, boost);
+        world.counters.refugee_tech_transfers =
+            world.counters.refugee_tech_transfers.saturating_add(1);
     }
     if let Some(t) = world.town_mut(town_id) {
         t.development = t.development.saturating_add(3);

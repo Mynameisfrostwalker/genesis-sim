@@ -845,32 +845,174 @@ fn next_subtick_errand_tile(
 }
 
 /// Visual-only subtick bookkeeping invoked from `SimWorld::step_subtick_visual()` at `1x–5x`.
-/// Strictly deterministic, NEVER touches `world.rng`. Smooth 60-FPS steering now runs inside
-/// `step_visual_kinematics()`, so this only gently records road wear along walked tiles and
-/// prevents discrete tile rubber-banding when `walk_target` updates.
-pub fn step_subtick_walking(world: &mut SimWorld) {
-    let people_len = world.people.len();
-    let total_tiles = (world.width as usize) * (world.height as usize);
-    if total_tiles != world.road_wear.len() {
-        return;
-    }
-    for idx in 0..people_len {
-        let p = &world.people[idx];
-        if !p.alive || !matches!(p.activity, ActivityMode::InTown { .. }) {
-            continue;
+/// Strictly visual-only: NEVER mutates `world.rng`, `world.road_wear`, or any hashed/saved
+/// simulation state, guaranteeing bit-exact `1x` vs `100x` determinism!
+pub fn step_subtick_walking(_world: &mut SimWorld) {
+    // Authoritative road wear is recorded inside `step_phase_villagers()` so 1x and 100x
+    // execute the exact same state transitions.
+}
+
+/// High-level strategic & social decision categories evaluated by `personality_decision_score`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionKind {
+    War,
+    Alliance,
+    Plot,
+    Heresy,
+    Mercy,
+    Betrayal,
+    RegimeReform,
+    Revolt,
+}
+
+/// Deterministic 16-Axis Personality Decision Engine combining all 8 `MindAxes`, `Trait`s,
+/// current `stress`, and `HouseMemory` / `blood_feuds` into a signed score (`-100..=100`).
+pub fn personality_decision_score(
+    world: &SimWorld,
+    actor: PersonId,
+    target: Option<PersonId>,
+    kind: DecisionKind,
+) -> i16 {
+    let Some(p) = world.person(actor) else {
+        return 0;
+    };
+    let m = &p.mind;
+    let mut score: i16 = match kind {
+        DecisionKind::War => {
+            (m.brave_vs_cautious as i16) / 2
+                + (m.ambitious_vs_content as i16) / 2
+                - (m.compassionate_vs_cruel as i16) / 3
+                + (m.zealous_vs_cynical as i16) / 4
+                - (m.generous_vs_greedy as i16) / 5
         }
-        let tile = p.tile;
-        let tidx = world.tile_idx(tile.0, tile.1);
-        let is_farm = world.tiles[tidx]
-            .building
-            .and_then(|bid| world.buildings.get(bid.index()))
-            .is_some_and(|b| matches!(b.kind, BuildingKind::FarmPlot | BuildingKind::Pasture));
-        if !is_farm && world.road_wear[tidx] < 200 {
-            if (world.clock.total_phases as usize + idx) % 4 == 0 {
-                world.road_wear[tidx] = world.road_wear[tidx].saturating_add(1);
+        DecisionKind::Alliance => {
+            (m.gregarious_vs_shy as i16) / 2
+                + (m.honest_vs_deceitful as i16) / 3
+                + (m.compassionate_vs_cruel as i16) / 3
+                + (m.generous_vs_greedy as i16) / 4
+                + (m.just_vs_arbitrary as i16) / 4
+        }
+        DecisionKind::Plot => {
+            -(m.honest_vs_deceitful as i16) / 2
+                + (m.ambitious_vs_content as i16) / 2
+                - (m.compassionate_vs_cruel as i16) / 3
+                - (m.just_vs_arbitrary as i16) / 4
+        }
+        DecisionKind::Heresy => {
+            (m.zealous_vs_cynical as i16) / 2
+                + (m.brave_vs_cautious as i16) / 3
+                + (m.just_vs_arbitrary as i16) / 3
+                + (m.ambitious_vs_content as i16) / 4
+        }
+        DecisionKind::Mercy => {
+            (m.compassionate_vs_cruel as i16) / 2
+                + (m.just_vs_arbitrary as i16) / 3
+                + (m.generous_vs_greedy as i16) / 3
+                - (m.brave_vs_cautious as i16) / 5
+        }
+        DecisionKind::Betrayal => {
+            -(m.honest_vs_deceitful as i16) / 2
+                + (m.ambitious_vs_content as i16) / 2
+                - (m.generous_vs_greedy as i16) / 3
+                - (m.just_vs_arbitrary as i16) / 3
+        }
+        DecisionKind::RegimeReform => {
+            (m.ambitious_vs_content as i16) / 3
+                + (m.just_vs_arbitrary as i16) / 3
+                + (m.gregarious_vs_shy as i16) / 4
+                - (m.zealous_vs_cynical as i16) / 5
+        }
+        DecisionKind::Revolt => {
+            (m.brave_vs_cautious as i16) / 2
+                + (m.ambitious_vs_content as i16) / 2
+                - (m.just_vs_arbitrary as i16) / 4
+                - (m.honest_vs_deceitful as i16) / 5
+        }
+    };
+
+    // Trait modifiers
+    for tr in &p.traits {
+        score += match (kind, tr) {
+            (DecisionKind::War, Trait::Brave | Trait::Wrathful) => 16,
+            (DecisionKind::War, Trait::Zealous | Trait::Ambitious) => 10,
+            (DecisionKind::War, Trait::Cautious | Trait::Compassionate | Trait::Content) => -14,
+            (DecisionKind::Alliance, Trait::Gregarious | Trait::Honest | Trait::Generous) => 14,
+            (DecisionKind::Alliance, Trait::Deceitful | Trait::Cautious | Trait::Shy) => -14,
+            (DecisionKind::Plot, Trait::Deceitful | Trait::Ambitious | Trait::Cruel) => 16,
+            (DecisionKind::Plot, Trait::Honest | Trait::Just | Trait::Compassionate) => -16,
+            (DecisionKind::Heresy, Trait::Zealous | Trait::Just) => 14,
+            (DecisionKind::Heresy, Trait::Cynical | Trait::Content) => -10,
+            (DecisionKind::Mercy, Trait::Compassionate | Trait::Generous | Trait::Just) => 16,
+            (DecisionKind::Mercy, Trait::Cruel | Trait::Wrathful | Trait::Arbitrary) => -16,
+            (DecisionKind::Betrayal, Trait::Deceitful | Trait::Greedy | Trait::Ambitious) => 16,
+            (DecisionKind::Betrayal, Trait::Honest | Trait::Just | Trait::Content) => -18,
+            (DecisionKind::RegimeReform, Trait::Ambitious | Trait::Just | Trait::Gregarious) => 12,
+            (DecisionKind::Revolt, Trait::Brave | Trait::Ambitious | Trait::Wrathful) => 15,
+            (DecisionKind::Revolt, Trait::Content | Trait::Cautious) => -15,
+            _ => 0,
+        };
+    }
+
+    // Stress volatility: high stress pushes erratic war/plot/betrayal/revolt and erodes mercy
+    if p.stress >= 60 {
+        let s_pen = ((p.stress - 50) / 3) as i16;
+        match kind {
+            DecisionKind::War | DecisionKind::Plot | DecisionKind::Betrayal | DecisionKind::Revolt => {
+                score += s_pen;
+            }
+            DecisionKind::Mercy | DecisionKind::Alliance => {
+                score -= s_pen;
+            }
+            _ => {}
+        }
+    }
+
+    // Target-specific opinion, House Memory & Blood Feuds
+    if let Some(tid) = target {
+        let op = compute_opinion_breakdown(world, actor, tid).total;
+        match kind {
+            DecisionKind::War | DecisionKind::Plot | DecisionKind::Betrayal | DecisionKind::Revolt => {
+                score -= op / 3;
+            }
+            DecisionKind::Alliance | DecisionKind::Mercy => {
+                score += op / 3;
+            }
+            _ => {}
+        }
+        if let Some(tp) = world.person(tid) {
+            if let Some(h) = world.houses.get(p.house_id.index()) {
+                if h.blood_feuds.contains(&tp.house_id) {
+                    match kind {
+                        DecisionKind::War
+                        | DecisionKind::Plot
+                        | DecisionKind::Betrayal
+                        | DecisionKind::Revolt => score += 28,
+                        DecisionKind::Alliance | DecisionKind::Mercy => score -= 32,
+                        _ => {}
+                    }
+                }
+                let mem_sum: i16 = h
+                    .house_memories
+                    .iter()
+                    .filter(|hm| hm.target_house == tp.house_id)
+                    .map(|hm| hm.magnitude)
+                    .sum();
+                if mem_sum != 0 {
+                    match kind {
+                        DecisionKind::War | DecisionKind::Plot | DecisionKind::Betrayal => {
+                            score -= (mem_sum / 3).clamp(-20, 20);
+                        }
+                        DecisionKind::Alliance | DecisionKind::Mercy => {
+                            score += (mem_sum / 3).clamp(-20, 20);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
+
+    score.clamp(-100, 100)
 }
 
 /// Generates deterministic 16-axis `MindAxes` and 3 coherent personality `Trait` pills.
@@ -1458,6 +1600,23 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
             let mut skill_tick = false;
             if phase == DayPhase::Day && world.rng.chance_bp(140) {
                 skill_tick = true;
+            }
+
+            // Deterministic road wear recorded strictly inside authoritative `step_phase_villagers`
+            // (identical at 1x and 100x, never mutating hashed state inside visual subticks!).
+            if new_tile != cur_tile {
+                let tidx = world.tile_idx(new_tile.0, new_tile.1);
+                if tidx < world.road_wear.len() && world.road_wear[tidx] < 200 {
+                    let is_farm = world.tiles[tidx]
+                        .building
+                        .and_then(|bid| world.buildings.get(bid.index()))
+                        .is_some_and(|b| {
+                            matches!(b.kind, BuildingKind::FarmPlot | BuildingKind::Pasture)
+                        });
+                    if !is_farm && (world.clock.total_phases as usize + pid.0 as usize) % 3 == 0 {
+                        world.road_wear[tidx] = world.road_wear[tidx].saturating_add(1);
+                    }
+                }
             }
 
             if let Some(p) = world.person_mut(pid) {

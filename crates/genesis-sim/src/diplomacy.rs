@@ -74,13 +74,14 @@ pub fn record_carrier_intel(
     if observer_town == subject_town {
         return;
     }
-    let Some((subj_alive, subj_realm, subj_ruler, subj_at_war, subj_plague, subj_intel)) =
+    let Some((subj_alive, subj_lm, subj_realm, subj_ruler, subj_at_war, subj_plague, subj_intel)) =
         world.town(subject_town).map(|st| {
             let top = crate::titles::top_liege(world, st.barony_title);
             let ruler = world.title(top).and_then(|t| t.holder);
             let at_war = world.active_wars.iter().any(|w| w.involves(top));
             (
                 st.alive,
+                st.landmass_id,
                 Some(top),
                 ruler,
                 at_war,
@@ -95,7 +96,11 @@ pub fn record_carrier_intel(
         return;
     }
 
+    let obs_lm = world.town(observer_town).map(|t| t.landmass_id).unwrap_or(0);
+    let is_overseas = !is_rumor_only && obs_lm != 0 && subj_lm != 0 && obs_lm != subj_lm;
+
     let year = world.clock.year;
+    let mut new_direct_rumor = false;
     if let Some(obs) = world.town_mut(observer_town) {
         if !is_rumor_only {
             obs.known_towns.insert(subject_town);
@@ -104,7 +109,11 @@ pub fn record_carrier_intel(
             .intel
             .get(&subject_town)
             .is_some_and(|rec| !rec.is_rumor_only);
+        let existed = obs.intel.contains_key(&subject_town);
         if !is_rumor_only || !existing_direct {
+            if is_rumor_only && !existed {
+                new_direct_rumor = true;
+            }
             obs.intel.insert(
                 subject_town,
                 IntelRecord {
@@ -119,26 +128,43 @@ pub fn record_carrier_intel(
             );
         }
     }
+    if is_overseas {
+        world.counters.delayed_overseas_news_delivered =
+            world.counters.delayed_overseas_news_delivered.saturating_add(1);
+    }
+    if new_direct_rumor {
+        world.counters.rumor_leads_generated =
+            world.counters.rumor_leads_generated.saturating_add(1);
+    }
 
     // Rumor Chain: on direct contact, learn second-hand rumors about C known to B (never unlocks diplomacy!)
     if !is_rumor_only {
+        let mut new_rumors: u32 = 0;
         for (third_town, rec) in subj_intel {
             if third_town == observer_town || third_town == subject_town || rec.is_rumor_only {
                 continue;
             }
             if let Some(obs) = world.town_mut(observer_town) {
-                if !obs.known_towns.contains(&third_town) {
-                    obs.intel.entry(third_town).or_insert(IntelRecord {
-                        target_town: third_town,
-                        last_updated_year: rec.last_updated_year,
-                        last_known_ruler: rec.last_known_ruler,
-                        last_known_realm: rec.last_known_realm,
-                        last_known_at_war: rec.last_known_at_war,
-                        last_known_plague: rec.last_known_plague,
-                        is_rumor_only: true,
-                    });
+                if !obs.known_towns.contains(&third_town) && !obs.intel.contains_key(&third_town) {
+                    obs.intel.insert(
+                        third_town,
+                        IntelRecord {
+                            target_town: third_town,
+                            last_updated_year: rec.last_updated_year,
+                            last_known_ruler: rec.last_known_ruler,
+                            last_known_realm: rec.last_known_realm,
+                            last_known_at_war: rec.last_known_at_war,
+                            last_known_plague: rec.last_known_plague,
+                            is_rumor_only: true,
+                        },
+                    );
+                    new_rumors = new_rumors.saturating_add(1);
                 }
             }
+        }
+        if new_rumors > 0 {
+            world.counters.rumor_leads_generated =
+                world.counters.rumor_leads_generated.saturating_add(new_rumors);
         }
     }
 }
@@ -237,6 +263,12 @@ pub fn form_pact(
         crate::people::add_opinion_modifier(world, ha, hb, "Diplomatic Pact".to_string(), 20, Some(15));
         crate::people::add_opinion_modifier(world, hb, ha, "Diplomatic Pact".to_string(), 20, Some(15));
     }
+    if matches!(
+        kind,
+        PactKind::Alliance | PactKind::DefensivePact | PactKind::NonAggression
+    ) {
+        exchange_diplomatic_hostage(world, ra, rb);
+    }
     // Dispatch a physical Travelling Envoy carrying a Scroll if Chancellor is free in capital
     if let Some(chancellor) = world.title(ra).and_then(|t| t.council.chancellor) {
         let free = world
@@ -261,6 +293,69 @@ pub fn form_pact(
         }
     }
     Ok(pid)
+}
+
+/// Exchanges an eligible noble child (`age 8..=15`) as a diplomatic hostage / ward
+/// upon signing a major treaty or peace pact, forging cross-house bonds & `HouseMemory`.
+pub fn exchange_diplomatic_hostage(world: &mut SimWorld, realm_a: TitleId, realm_b: TitleId) {
+    let (Some(ha), Some(hb)) = (
+        world.title(realm_a).and_then(|t| t.holder),
+        world.title(realm_b).and_then(|t| t.holder),
+    ) else {
+        return;
+    };
+    let find_child = |parent: PersonId| -> Option<PersonId> {
+        let p = world.person(parent)?;
+        p.children.iter().copied().find(|&cid| {
+            world.person(cid).is_some_and(|cp| {
+                cp.alive
+                    && (8..=15).contains(&cp.age)
+                    && cp.guardian.is_none()
+                    && !crate::titles::is_sitting_ruler(world, cid)
+            })
+        })
+    };
+    let (child_opt, guardian, host_realm, from_house, to_house) =
+        if let Some(ca) = find_child(ha) {
+            (
+                Some(ca),
+                hb,
+                realm_b,
+                world.person(ha).map(|p| p.house_id),
+                world.person(hb).map(|p| p.house_id),
+            )
+        } else if let Some(cb) = find_child(hb) {
+            (
+                Some(cb),
+                ha,
+                realm_a,
+                world.person(hb).map(|p| p.house_id),
+                world.person(ha).map(|p| p.house_id),
+            )
+        } else {
+            (None, ha, realm_a, None, None)
+        };
+
+    if let Some(child_id) = child_opt {
+        if crate::people::assign_ward(world, child_id, guardian, Some(host_realm)).is_ok() {
+            if let (Some(fh), Some(th)) = (from_house, to_house) {
+                if fh != th {
+                    crate::people::record_house_memory(
+                        world,
+                        fh,
+                        th,
+                        false,
+                        12,
+                        format!(
+                            "Entrusted {} as a diplomatic ward to seal treaty",
+                            world.full_name(child_id)
+                        ),
+                        30,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Calls independent `Alliance` / `DefensivePact` partners into `war_id` (`alliance_calls_honoured`).
@@ -339,14 +434,21 @@ pub fn call_allies_to_war(world: &mut SimWorld, war_id: WarId) {
                 return None;
             }
             let caller_holder = world.title(caller).and_then(|t| t.holder);
-            let op = caller_holder
-                .map(|ch| crate::people::compute_opinion_breakdown(world, ally_holder, ch).total)
-                .unwrap_or(15);
-            let p = world.person(ally_holder)?;
-            let honor_score = 45 + op + (p.mind.honest_vs_deceitful as i16 / 2)
-                + (p.mind.brave_vs_cautious as i16 / 3)
-                + if is_defensive_call { 20 } else { 0 };
-            Some(honor_score >= 25)
+            let alliance_score = crate::people::personality_decision_score(
+                world,
+                ally_holder,
+                caller_holder,
+                crate::people::DecisionKind::Alliance,
+            );
+            let betrayal_score = crate::people::personality_decision_score(
+                world,
+                ally_holder,
+                caller_holder,
+                crate::people::DecisionKind::Betrayal,
+            );
+            let honor_score = 40 + alliance_score - betrayal_score / 2
+                + if is_defensive_call { 22 } else { 0 };
+            Some(honor_score >= 20)
         };
 
         if pact.realm_a == def_primary || pact.realm_b == def_primary {
@@ -380,6 +482,8 @@ pub fn call_allies_to_war(world: &mut SimWorld, war_id: WarId) {
 
     if !broken_pacts.is_empty() {
         world.pacts.retain(|p| !broken_pacts.contains(&p.id));
+        world.counters.personality_macro_events =
+            world.counters.personality_macro_events.saturating_add(1);
     }
 
     for ally in joined_def {
@@ -871,11 +975,25 @@ fn evaluate_macro_ai_diplomacy(
             .map(|tw| tw.garrison_strength as u32 + 12)
             .sum();
 
+        // 16-Axis Personality Decision Engine scores against this neighbor
+        let war_score = crate::people::personality_decision_score(
+            world,
+            ruler_id,
+            Some(other_holder),
+            crate::people::DecisionKind::War,
+        );
+        let ally_score = crate::people::personality_decision_score(
+            world,
+            ruler_id,
+            Some(other_holder),
+            crate::people::DecisionKind::Alliance,
+        );
+
         // Path A: Peaceful Voluntary Fealty / Protective Vassalization (1-town minor -> strong protector)
         if !my_at_war
             && my_towns.len() == 1
             && other_towns.len() >= 3
-            && op >= 28
+            && (op >= 28 || ally_score >= 30)
             && ruler.mind.ambitious_vs_content < 20
             && world.clock.year >= 12
             && world.rng.chance_pct(15)
@@ -888,6 +1006,8 @@ fn evaluate_macro_ai_diplomacy(
             )
             .is_ok()
             {
+                world.counters.personality_macro_events =
+                    world.counters.personality_macro_events.saturating_add(1);
                 return;
             }
         }
@@ -898,19 +1018,21 @@ fn evaluate_macro_ai_diplomacy(
                 (p.realm_a == my_realm && p.realm_b == other_realm)
                     || (p.realm_a == other_realm && p.realm_b == my_realm)
             });
-            if !has_pact && (diplo_appetite >= 0 || op >= 25) && world.rng.chance_pct(22) {
+            if !has_pact && (diplo_appetite >= 0 || ally_score >= 10 || op >= 25) && world.rng.chance_pct(22) {
                 let kind = if ruler.mind.generous_vs_greedy < -15
                     || world
                         .title(my_realm)
                         .is_some_and(|t| t.government == crate::types::GovernmentForm::MaritimeRepublic)
                 {
                     PactKind::TradeCharter
-                } else if op >= 30 {
+                } else if op >= 30 || ally_score >= 25 {
                     PactKind::Alliance
                 } else {
                     PactKind::DefensivePact
                 };
                 if form_pact(world, my_realm, other_realm, kind).is_ok() {
+                    world.counters.personality_macro_events =
+                        world.counters.personality_macro_events.saturating_add(1);
                     return;
                 }
             }
@@ -985,9 +1107,9 @@ fn evaluate_macro_ai_diplomacy(
             Some(WarType::DeJureReunification)
         } else if diff_faith && (ruler.mind.zealous_vs_cynical > 25 || ruler.traits.contains(&Trait::Zealous)) {
             Some(WarType::HolyWar)
-        } else if target_has_mythic && war_appetite >= 20 {
+        } else if target_has_mythic && (war_appetite >= 20 || war_score >= 22) {
             Some(WarType::MythicSiteWar)
-        } else if war_appetite >= 30 && op <= -15 {
+        } else if (war_appetite >= 30 || war_score >= 25) && op <= -15 {
             Some(WarType::Conquest)
         } else {
             None
@@ -1007,6 +1129,8 @@ fn evaluate_macro_ai_diplomacy(
                     Some(other_cap),
                     None,
                 ) {
+                    world.counters.personality_macro_events =
+                        world.counters.personality_macro_events.saturating_add(1);
                     call_allies_to_war(world, wid);
                     return;
                 }

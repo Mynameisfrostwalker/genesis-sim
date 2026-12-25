@@ -383,13 +383,32 @@ fn draw_town_overview(
 
         ui.label(
             RichText::new(format!(
-                "Port: {} | Bridges: {} | Tolls: {}g ({}g last yr)",
+                "Port: {} | Bridges: {} | Bridge Tolls: {}g ({}g last yr)",
                 port_str, bridge_count, tolls_this, tolls_last
             ))
             .color(theme::TEXT_MUTED)
             .size(11.5),
         );
+        if town.transit_tolls_this_year > 0 || town.transit_tolls_last_year > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "Transit Tolls: {}g ({}g last yr)",
+                    town.transit_tolls_this_year, town.transit_tolls_last_year
+                ))
+                .color(theme::GOLD)
+                .size(11.0),
+            );
+        }
 
+        // Full Seasonal TownLedger (closed-loop coin & food flow)
+        let ldg = town.seasonal_ledger;
+        let net_col = if ldg.net_gold_flow > 0 {
+            theme::GOOD_GREEN
+        } else if ldg.net_gold_flow < 0 {
+            theme::BAD_RED
+        } else {
+            theme::TEXT_MUTED
+        };
         let iron_status = if town.iron_deficit_seasons > 0 {
             format!("Deficit ({}s)", town.iron_deficit_seasons)
         } else if town.stockpiles[GoodKind::IronOre as usize] + town.stockpiles[GoodKind::Arms as usize] > 0 {
@@ -397,16 +416,38 @@ fn draw_town_overview(
         } else {
             "Low".to_string()
         };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                RichText::new(format!("Net Flow: {:+}g/s", ldg.net_gold_flow))
+                    .color(net_col)
+                    .strong()
+                    .size(11.0),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "| Tax +{}g | Toll +{}g | Trade +{}g",
+                    ldg.tax_income, ldg.toll_income, ldg.trade_profit
+                ))
+                .color(theme::TEXT_MUTED)
+                .size(10.5),
+            );
+        });
         ui.label(
             RichText::new(format!(
-                "Ledger: +{}g rev / -{}g upkeep | Iron: {}",
-                town.last_season_revenue, town.last_season_upkeep, iron_status
+                "Out: Gar -{}g | Civic -{}g | Upkeep -{}g | Food {}/{} | Iron: {}",
+                ldg.garrison_wages,
+                ldg.civic_wages,
+                ldg.upkeep_cost,
+                ldg.food_produced,
+                ldg.food_consumed,
+                iron_status
             ))
             .color(if town.iron_deficit_seasons >= 2 { theme::BAD_RED } else { theme::TEXT_MUTED })
-            .size(11.0),
+            .size(10.5),
         );
 
-        // Persistent Fleet roster (when coastal or ships owned)
+        // Persistent Fleet roster (prefer town.fleet_roster when populated, alongside active ships)
         let mut cogs = 0usize;
         let mut caravels = 0usize;
         let mut galleys = 0usize;
@@ -421,24 +462,61 @@ fn draw_town_overview(
                 }
             }
         }
-        if town.has_ocean_access || (cogs + caravels + galleys + boats > 0) {
+        let fr = town.fleet_roster;
+        if town.has_ocean_access || fr.total() > 0 || (cogs + caravels + galleys + boats > 0) {
+            let show_cogs = (fr.cogs as usize).max(cogs);
+            let show_caravels = (fr.caravels as usize).max(caravels);
+            let show_galleys = (fr.war_galleys as usize).max(galleys);
+            let repair_note = if fr.repair_progress > 0 {
+                format!(" | Repair {}%", fr.repair_progress)
+            } else {
+                String::new()
+            };
             ui.label(
                 RichText::new(format!(
-                    "Fleet: {} Cogs, {} Caravels, {} War Galleys, {} Boats",
-                    cogs, caravels, galleys, boats
+                    "Fleet: {} Cogs, {} Caravels, {} War Galleys, {} Boats{}",
+                    show_cogs, show_caravels, show_galleys, boats, repair_note
                 ))
                 .color(theme::TEXT_MUTED)
                 .size(11.0),
             );
         }
 
-        if town.colony_stage != genesis_sim::ColonyStage::Metropole {
+        if town.colony_stage != genesis_sim::ColonyStage::Metropole || town.colonial_charter_vassal {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Colony: {:?} (Autonomy {}%)",
+                        town.colony_stage, town.colonial_autonomy_desire
+                    ))
+                    .color(theme::WARN_AMBER)
+                    .size(11.0),
+                );
+                if town.colonial_charter_vassal {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(38, 52, 74))
+                        .stroke(Stroke::new(1.0_f32, theme::GOLD))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Colonial Charter").color(theme::GOLD_BRIGHT).strong().size(10.0));
+                        });
+                }
+            });
+        }
+
+        if town.war_exhaustion > 0 || town.war_scar_seasons > 0 {
             ui.label(
                 RichText::new(format!(
-                    "Colony: {:?} (Autonomy {}%)",
-                    town.colony_stage, town.colonial_autonomy_desire
+                    "War Exhaustion: {}% | War Scars: {} (-15% output)",
+                    town.war_exhaustion,
+                    text::plural(town.war_scar_seasons as usize, "season", "seasons")
                 ))
-                .color(theme::WARN_AMBER)
+                .color(if town.war_exhaustion >= 50 || town.war_scar_seasons > 0 {
+                    theme::BAD_RED
+                } else {
+                    theme::WARN_AMBER
+                })
                 .size(11.0),
             );
         }
@@ -1262,6 +1340,18 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
                         .color(theme::TEXT_MUTED)
                         .size(11.0),
                 );
+                if f.clerical_decadence > 0 || !f.syncretic_with.is_empty() {
+                    let sync_note = if f.syncretic_with.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | Syncretic links: {}", f.syncretic_with.len())
+                    };
+                    ui.label(
+                        RichText::new(format!("Clerical Decadence: {}%{}", f.clerical_decadence, sync_note))
+                            .color(if f.clerical_decadence >= 60 { theme::WARN_AMBER } else { theme::TEXT_MUTED })
+                            .size(10.5),
+                    );
+                }
             }
         } else {
             ui.label(RichText::new("Faith: Local folk shrines (no organized faith)").color(theme::TEXT_MUTED).size(11.0));
@@ -1389,8 +1479,10 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
     });
 
     // 5. Council, Wars, Pacts, Truces & Factions
+    let mut council_cmd: Option<PlayerCommand> = None;
     theme::section_card(ui, |ui| {
         if let Some(top) = app.world.title(top_id).cloned() {
+            let player_is_sovereign = app.world.inhabited_person.is_some() && app.world.inhabited_person == top.holder;
             ui.label(RichText::new("Realm Council:").strong().size(11.5));
             ui.horizontal_wrapped(|ui| {
                 for seat in genesis_sim::CouncilSeat::ALL {
@@ -1413,6 +1505,41 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
                     }
                 }
             });
+
+            // Highlight powerful vassals left off the council (-25 Wants Council Seat)
+            let mut snubbed: Vec<(PersonId, String)> = Vec::new();
+            for t in &app.world.towns {
+                if !t.alive || titles::top_liege(&app.world, t.barony_title) != top_id {
+                    continue;
+                }
+                if let Some(b) = app.world.title(t.barony_title) {
+                    if let Some(hid) = b.holder {
+                        if Some(hid) != top.holder
+                            && !top.council.contains(hid)
+                            && t.residents.len() >= 25
+                            && !snubbed.iter().any(|(id, _)| *id == hid)
+                        {
+                            snubbed.push((hid, app.world.full_name(hid)));
+                        }
+                    }
+                }
+            }
+            for (hid, nm) in snubbed.into_iter().take(4) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("! {} (-25 Wants Council Seat)", nm))
+                            .color(theme::WARN_AMBER)
+                            .size(10.5),
+                    );
+                    if player_is_sovereign && ui.small_button("Appoint").clicked() {
+                        council_cmd = Some(PlayerCommand::ExecuteInteraction {
+                            target: hid,
+                            kind: genesis_sim::InteractionKind::AppointCouncil,
+                            use_hook: None,
+                        });
+                    }
+                });
+            }
         }
 
         // Active Wars with visual War Score bar
@@ -1490,6 +1617,9 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
         }
     });
 
+    if let Some(cmd) = council_cmd {
+        app.execute_cmd(cmd);
+    }
     if let Some(pid) = select_person {
         app.select_person(pid, false);
     }

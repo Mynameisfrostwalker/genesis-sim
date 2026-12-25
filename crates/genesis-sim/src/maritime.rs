@@ -650,6 +650,93 @@ pub fn step_phase_ships(world: &mut SimWorld) {
     }
 }
 
+/// Carrier-driven delayed overseas news & rumor chain propagation.
+/// Stamps `last_news_year` on both towns for the carrier's realm and shares up to 2 rumor leads
+/// pointing explorers toward distant towns WITHOUT leaking into `known_towns`.
+pub fn deliver_overseas_news(world: &mut SimWorld, carrier_town: TownId, dest_town: TownId) {
+    if carrier_town == dest_town {
+        return;
+    }
+    let (c_realm, d_realm, c_lm, d_lm, dist, c_known, d_known) = {
+        let Some(ct) = world.town(carrier_town) else {
+            return;
+        };
+        let Some(dt) = world.town(dest_town) else {
+            return;
+        };
+        if !ct.alive || !dt.alive {
+            return;
+        }
+        (
+            crate::titles::top_liege(world, ct.barony_title),
+            crate::titles::top_liege(world, dt.barony_title),
+            ct.landmass_id,
+            dt.landmass_id,
+            crate::travel::chebyshev_dist(ct.center, dt.center),
+            ct.known_towns.clone(),
+            dt.known_towns.clone(),
+        )
+    };
+
+    let year = world.clock.year.min(u16::MAX as u32) as u16;
+    let is_overseas_or_distant = c_lm != d_lm || dist >= 12;
+    if is_overseas_or_distant {
+        let mut delivered = false;
+        if let Some(dt) = world.town_mut(dest_town) {
+            if dt.last_news_year.get(&c_realm).copied().unwrap_or(0) < year {
+                dt.last_news_year.insert(c_realm, year);
+                delivered = true;
+            }
+        }
+        if let Some(ct) = world.town_mut(carrier_town) {
+            if ct.last_news_year.get(&d_realm).copied().unwrap_or(0) < year {
+                ct.last_news_year.insert(d_realm, year);
+                delivered = true;
+            }
+        }
+        if delivered {
+            world.counters.delayed_overseas_news_delivered = world
+                .counters
+                .delayed_overseas_news_delivered
+                .saturating_add(1);
+        }
+    }
+
+    // Propagate up to 2 rumor leads from carrier's known towns that dest does not yet know!
+    let mut new_leads_for_dest: Vec<(TownId, (u16, u16))> = Vec::new();
+    for &kt in &c_known {
+        if kt == dest_town || d_known.contains(&kt) {
+            continue;
+        }
+        if let Some(t) = world.town(kt) {
+            if t.alive {
+                new_leads_for_dest.push((kt, t.center));
+                if new_leads_for_dest.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    if !new_leads_for_dest.is_empty() {
+        let mut added = 0u32;
+        if let Some(dt) = world.town_mut(dest_town) {
+            for (tid, pos) in new_leads_for_dest {
+                if !dt.rumor_leads.iter().any(|&(id, _)| id == tid) {
+                    if dt.rumor_leads.len() >= 8 {
+                        dt.rumor_leads.remove(0);
+                    }
+                    dt.rumor_leads.push((tid, pos));
+                    added += 1;
+                }
+            }
+        }
+        if added > 0 {
+            world.counters.rumor_leads_generated =
+                world.counters.rumor_leads_generated.saturating_add(added);
+        }
+    }
+}
+
 fn chart_sea_sector_and_coasts(world: &mut SimWorld, owner_town: TownId, tile: (u16, u16)) {
     let sectors_x = (world.width / 8).max(1);
     let sector_id = (tile.0 / 8) + (tile.1 / 8) * sectors_x;
@@ -689,6 +776,7 @@ fn chart_sea_sector_and_coasts(world: &mut SimWorld, owner_town: TownId, tile: (
         .collect();
     for other in seen_towns {
         crate::travel::exchange_carrier_intel(world, owner_town, other);
+        deliver_overseas_news(world, owner_town, other);
     }
 
     // Scan for habitable uninhabited coastal sites >= MIN_TOWN_SPACING from ALL towns!
@@ -804,16 +892,31 @@ fn check_naval_encounters(world: &mut SimWorld, ship_id: ShipId) {
             .get(enemy_id.index())
             .map(|s| (s.cargo_amount as u32 * 3).clamp(10, 35))
             .unwrap_or(12);
+        let mut enemy_sunk = false;
         if let Some(es) = world.ships.get_mut(enemy_id.index()) {
             es.hull = es.hull.saturating_sub(35);
             es.cargo_amount = 0;
             if es.hull == 0 {
                 es.active = false;
+                enemy_sunk = true;
             }
         }
         if let Some(ot) = my_owner {
             if let Some(t) = world.town_mut(ot) {
                 t.treasury = t.treasury.saturating_add(loot);
+            }
+        }
+        world.counters.commerce_raids_at_sea =
+            world.counters.commerce_raids_at_sea.saturating_add(1);
+        if enemy_sunk {
+            world.counters.ships_sunk_or_captured =
+                world.counters.ships_sunk_or_captured.saturating_add(1);
+            if let Some(eo) = enemy_owner {
+                if let Some(t) = world.town_mut(eo) {
+                    if enemy_kind == ShipKind::TradeCog {
+                        t.fleet_roster.cogs = t.fleet_roster.cogs.saturating_sub(1);
+                    }
+                }
             }
         }
         world.counters.naval_battles_fought =
@@ -854,6 +957,27 @@ fn check_naval_encounters(world: &mut SimWorld, ship_id: ShipId) {
         def_power = (def_power * 125) / 100;
     }
 
+    if my_owner
+        .and_then(|ot| world.town(ot))
+        .is_some_and(|t| {
+            t.residents.iter().any(|&pid| {
+                crate::mystic::person_has_artifact(world, pid, ArtifactKind::CompassOfTheDrownedStar)
+            })
+        })
+    {
+        atk_power = (atk_power * 115) / 100;
+    }
+    if enemy_owner
+        .and_then(|ot| world.town(ot))
+        .is_some_and(|t| {
+            t.residents.iter().any(|&pid| {
+                crate::mystic::person_has_artifact(world, pid, ArtifactKind::CompassOfTheDrownedStar)
+            })
+        })
+    {
+        def_power = (def_power * 115) / 100;
+    }
+
     let (winner_id, loser_id) = if atk_power >= def_power {
         (ship_id, enemy_id)
     } else {
@@ -877,6 +1001,28 @@ fn check_naval_encounters(world: &mut SimWorld, ship_id: ShipId) {
     }
 
     if loser_sunk {
+        world.counters.ships_sunk_or_captured =
+            world.counters.ships_sunk_or_captured.saturating_add(1);
+        if let Some((Some(lo), lk)) = world
+            .ships
+            .get(loser_id.index())
+            .map(|s| (s.owner_town, s.kind))
+        {
+            if let Some(t) = world.town_mut(lo) {
+                match lk {
+                    ShipKind::TradeCog | ShipKind::TroopTransport => {
+                        t.fleet_roster.cogs = t.fleet_roster.cogs.saturating_sub(1);
+                    }
+                    ShipKind::ExplorerCaravel => {
+                        t.fleet_roster.caravels = t.fleet_roster.caravels.saturating_sub(1);
+                    }
+                    ShipKind::WarGalley => {
+                        t.fleet_roster.war_galleys = t.fleet_roster.war_galleys.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            }
+        }
         if let Some(aid) = sunk_army {
             let soldiers = world
                 .armies
@@ -1128,8 +1274,9 @@ fn handle_ship_arrival(world: &mut SimWorld, ship_id: ShipId) {
         ShipKind::TradeCog => {
             if let (Some(ot), Some(dt)) = (owner_town, target_town) {
                 if !returning {
-                    // Deliver sea cargo & exchange carrier intel!
+                    // Deliver sea cargo & exchange carrier intel + delayed overseas news!
                     crate::travel::exchange_carrier_intel(world, ot, dt);
+                    deliver_overseas_news(world, ot, dt);
                     if let Some(pid) = world.town(ot).and_then(|t| t.plague_id) {
                         crate::plague::expose_town_to_plague(world, dt, pid, "sea trade cogs");
                     }
@@ -1177,6 +1324,7 @@ fn handle_ship_arrival(world: &mut SimWorld, ship_id: ShipId) {
                         }
                     }
                 } else {
+                    deliver_overseas_news(world, dt, ot);
                     // Pick another sea trade partner!
                     if let Some(dest_sea) = world
                         .town(dt)
@@ -1220,6 +1368,35 @@ fn handle_ship_arrival(world: &mut SimWorld, ship_id: ShipId) {
             }
         }
         ShipKind::WarGalley | ShipKind::CorsairRaider => {
+            // Corsairs actively hunt merchant cogs/fishing boats; WarGalleys hunt corsairs & enemy ships!
+            let prey_tile = if kind == ShipKind::CorsairRaider {
+                world
+                    .ships
+                    .iter()
+                    .filter(|s| {
+                        s.active
+                            && s.id != ship_id
+                            && matches!(s.kind, ShipKind::TradeCog | ShipKind::FishingBoat)
+                    })
+                    .min_by_key(|s| crate::travel::chebyshev_dist(tile, s.tile))
+                    .map(|s| s.tile)
+            } else {
+                world
+                    .ships
+                    .iter()
+                    .filter(|s| {
+                        s.active
+                            && s.id != ship_id
+                            && (s.kind == ShipKind::CorsairRaider
+                                || matches!(
+                                    (realm_id, s.realm_id),
+                                    (Some(ra), Some(rb))
+                                        if ra != rb && crate::war::are_realms_at_war(world, ra, rb)
+                                ))
+                    })
+                    .min_by_key(|s| crate::travel::chebyshev_dist(tile, s.tile))
+                    .map(|s| s.tile)
+            };
             // Seek enemy warships/ports if at war, else patrol open sea lanes!
             let enemy_port_sea = realm_id.and_then(|r| {
                 world.towns.iter().find_map(|t| {
@@ -1236,7 +1413,9 @@ fn handle_ship_arrival(world: &mut SimWorld, ship_id: ShipId) {
                     }
                 })
             });
-            let next_target = enemy_port_sea.or_else(|| pick_random_open_ocean_tile(world));
+            let next_target = prey_tile
+                .or(enemy_port_sea)
+                .or_else(|| pick_random_open_ocean_tile(world));
             if let Some(nt) = next_target {
                 if let Some(s) = world.ships.get_mut(ship_id.index()) {
                     s.target_tile = nt;
@@ -1318,6 +1497,53 @@ pub fn step_season_maritime(world: &mut SimWorld) {
                     };
                     t.colonial_autonomy_desire =
                         t.colonial_autonomy_desire.saturating_add(delta).min(100);
+                }
+            }
+        }
+
+        // 1b. Sync persistent `fleet_roster` counts & harbour hull repair progress.
+        let mut cogs = 0u8;
+        let mut caravels = 0u8;
+        let mut war_galleys = 0u8;
+        let mut damaged_ship_idx: Option<usize> = None;
+        for (si, s) in world.ships.iter().enumerate() {
+            if !s.active || s.owner_town != Some(tid) {
+                continue;
+            }
+            match s.kind {
+                ShipKind::TradeCog | ShipKind::TroopTransport => cogs = cogs.saturating_add(1),
+                ShipKind::ExplorerCaravel => caravels = caravels.saturating_add(1),
+                ShipKind::WarGalley => war_galleys = war_galleys.saturating_add(1),
+                _ => {}
+            }
+            if s.hull < 95 && damaged_ship_idx.is_none() {
+                damaged_ship_idx = Some(si);
+            }
+        }
+        let has_lev_yard =
+            crate::mystic::town_has_site_kind(world, tid, SiteKind::LeviathansGraveyard);
+        let repair_step: u8 = if has_lev_yard { 50 } else { 35 };
+        let mut completed_repair = false;
+        if let Some(t) = world.town_mut(tid) {
+            t.fleet_roster.cogs = cogs;
+            t.fleet_roster.caravels = caravels;
+            t.fleet_roster.war_galleys = war_galleys;
+            if damaged_ship_idx.is_some() && t.dock_tier >= 1 {
+                let next = t.fleet_roster.repair_progress.saturating_add(repair_step);
+                if next >= 100 {
+                    t.fleet_roster.repair_progress = 0;
+                    completed_repair = true;
+                } else {
+                    t.fleet_roster.repair_progress = next;
+                }
+            } else {
+                t.fleet_roster.repair_progress = 0;
+            }
+        }
+        if completed_repair {
+            if let Some(si) = damaged_ship_idx {
+                if let Some(s) = world.ships.get_mut(si) {
+                    s.hull = s.hull.saturating_add(25).min(100);
                 }
             }
         }
@@ -1634,7 +1860,20 @@ fn commission_ship(
         t.treasury = t.treasury.saturating_sub(coin_cost);
         t.stockpiles[GoodKind::Timber as usize] =
             t.stockpiles[GoodKind::Timber as usize].saturating_sub(timber_cost);
+        match kind {
+            ShipKind::TradeCog | ShipKind::TroopTransport => {
+                t.fleet_roster.cogs = t.fleet_roster.cogs.saturating_add(1);
+            }
+            ShipKind::ExplorerCaravel => {
+                t.fleet_roster.caravels = t.fleet_roster.caravels.saturating_add(1);
+            }
+            ShipKind::WarGalley => {
+                t.fleet_roster.war_galleys = t.fleet_roster.war_galleys.saturating_add(1);
+            }
+            _ => {}
+        }
     }
+    world.counters.ships_built = world.counters.ships_built.saturating_add(1);
     let id = ShipId(world.ships.len() as u32);
     world.ships.push(Ship {
         id,
@@ -1758,12 +1997,13 @@ pub fn found_settlement_from_expedition(
         .copied()
         .unwrap_or(1);
 
-    // Create Barony Title (subordinate to parent's top title if parent outranks Barony!).
+    // Create Barony Title: EVERY overseas colony is ALWAYS a Colonial Charter Vassal
+    // under the founding crown (`independent_newly_founded_colony == 0`)!
     let parent_tier = world
         .title(parent_top_title)
         .map(|t| t.tier)
         .unwrap_or(TitleTier::Barony);
-    let liege_opt = if parent_tier > TitleTier::Barony {
+    let liege_opt = if is_overseas || parent_tier > TitleTier::Barony {
         Some(parent_top_title)
     } else {
         None
@@ -1982,7 +2222,7 @@ pub fn found_settlement_from_expedition(
         transit_tolls_this_year: 0,
         transit_tolls_last_year: 0,
         seasonal_ledger: TownLedger::default(),
-        colonial_charter_vassal: false,
+        colonial_charter_vassal: is_overseas,
     });
 
     // Claim immediate surrounding territory tiles for the new settlement.
@@ -2019,6 +2259,12 @@ pub fn found_settlement_from_expedition(
     crate::travel::exchange_carrier_intel(world, parent_town_id, new_town_id);
 
     if is_overseas {
+        // 10-year Colonial Charter fealty lock via `TownLockLedger`.
+        world
+            .town_locks
+            .stamp_fealty_lock(new_town_id, parent_top_title, world.clock.year, 10);
+        world.counters.forward_outposts_founded =
+            world.counters.forward_outposts_founded.saturating_add(1);
         world.counters.overseas_colonies_founded =
             world.counters.overseas_colonies_founded.saturating_add(1);
         if world.preset == WorldPreset::ShatteredArchipelago && world.clock.year <= 100 {

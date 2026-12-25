@@ -351,8 +351,24 @@ pub fn recompute_territory_owner(world: &mut SimWorld) {
 }
 
 /// Incremental helper invoked whenever bridges, canals, or town walls change.
+/// Avoids redundant full-map landmass/water/SeaGraph flood-fills when geometry is already built,
+/// keeping cached ocean routes intact (ships pass under bridges!) while refreshing land routes,
+/// town beachheads, and territory ownership.
 pub fn invalidate_and_rebuild_incremental(world: &mut SimWorld) {
-    rebuild_topology(world);
+    let n = world.tiles.len();
+    if world.topology.landmass_id.len() != n || world.topology.water_body_id.len() != n {
+        rebuild_topology(world);
+        return;
+    }
+    world.topology.topology_version = world.topology.topology_version.saturating_add(1);
+    world.topology.route_cache.land_routes.clear();
+    world.topology.route_cache.outer_beachheads.clear();
+
+    let town_ids: Vec<TownId> = world.towns.iter().map(|t| t.id).collect();
+    for tid in town_ids {
+        sync_town_topology_fields(world, tid);
+    }
+    recompute_territory_owner(world);
 }
 
 fn sync_town_topology_fields(world: &mut SimWorld, town_id: TownId) {

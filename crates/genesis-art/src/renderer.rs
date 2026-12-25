@@ -39,6 +39,8 @@ struct TownVisInfo {
     quarantined: bool,
     is_holy_site: bool,
     is_heresy_seat: bool,
+    war_scar_seasons: u8,
+    fleet_total: u16,
 }
 
 impl Default for TownVisInfo {
@@ -57,6 +59,8 @@ impl Default for TownVisInfo {
             quarantined: false,
             is_holy_site: false,
             is_heresy_seat: false,
+            war_scar_seasons: 0,
+            fleet_total: 0,
         }
     }
 }
@@ -135,6 +139,8 @@ fn build_town_vis_table(world: &SimWorld) -> Vec<TownVisInfo> {
         info.besieged = town.under_siege.is_some();
         info.blockaded = town.blockaded_by.is_some();
         info.quarantined = town.gates_quarantined;
+        info.war_scar_seasons = town.war_scar_seasons;
+        info.fleet_total = town.fleet_roster.total();
     }
     table
 }
@@ -267,11 +273,22 @@ pub fn render_world(
                 buf.blit_sprite_exact(&tiles.levee, sx0, sy0, sw, sh);
             }
 
-            // 1d. Auto-tiled Roads (Dirt / Cobble / PavedHighway)
+            // 1d. Auto-tiled Roads (Dirt / Cobble / PavedHighway) or subtle dusty `road_wear` footpaths
             if tile.road != RoadTier::None {
                 let mask = road_cardinal_mask(world, tx as u16, ty as u16);
                 if let Some(rs) = tiles.get_road(tile.road, season, mask) {
                     buf.blit_sprite_exact(rs, sx0, sy0, sw, sh);
+                }
+            } else if !tile.terrain.is_water()
+                && tile.bridge == genesis_sim::BridgeMaterial::None
+                && world.road_wear.len() == world.tiles.len()
+            {
+                let wear = world.road_wear[world.tile_idx(tx as u16, ty as u16)];
+                if wear >= 22 {
+                    let alpha = (((wear.saturating_sub(20)) as u16 * 120) / 100).min(115) as u8;
+                    let pad = (sw / 4).max(1);
+                    let wcol = [166, 136, 96, alpha];
+                    buf.fill_rect_blend(sx0 + pad, sy0 + pad, (sw - pad * 2).max(2), (sh - pad * 2).max(2), wcol);
                 }
             }
 
@@ -490,6 +507,15 @@ pub fn render_world(
                         buf.blit_sprite_exact(&tiles.water_gate, sx0, sy0, sw, sh);
                     }
                 }
+                // Subtle war-scar soot/scorch tinting on battered walls when town has active war scars
+                if wall_vis.is_some_and(|v| v.war_scar_seasons > 0) {
+                    buf.fill_rect_blend(sx0, sy0, sw, sh, [38, 28, 26, 62]);
+                    if !is_atlas && tile_hash(tx as u32, ty as u32, 888) % 3 == 0 {
+                        let ex = sx0 + (sw / 3);
+                        let ey = sy0 + (sh / 2);
+                        buf.fill_rect_blend(ex, ey, (2.0 * zoom).round().max(1.0) as i32, (2.0 * zoom).round().max(1.0) as i32, [238, 118, 42, 165]);
+                    }
+                }
             }
 
             // 3b. Buildings (all 19 kinds, 4 crop growth stages, abandoned cottages, & Great Works!)
@@ -518,6 +544,21 @@ pub fn render_world(
                             let px0 = sx0 + (wx0 - sx0) * 3 / 4;
                             let py0 = sy0 + (wy0 - sy0) * 3 / 4;
                             buf.blit_sprite_exact(pier_sp, px0, py0, sw, sh);
+
+                            // Subtle moored fleet indicator when town has docked `fleet_roster` vessels
+                            if !is_atlas
+                                && town_vis
+                                    .get(bldg.town_id.index())
+                                    .is_some_and(|v| v.fleet_total > 0)
+                            {
+                                let count = town_vis[bldg.town_id.index()].fleet_total.min(3) as i32;
+                                for k in 0..count {
+                                    let mx = px0 + (sw / 5) + k * ((sw / 4).max(3));
+                                    let my = py0 + sh - (sh / 3).max(3);
+                                    buf.fill_rect_blend(mx, my, (4.0 * zoom).round().max(3.0) as i32, 2, [132, 88, 48, 235]);
+                                    buf.fill_rect_blend(mx + 1, my - (3.0 * zoom).round().max(2.0) as i32, 2, (3.0 * zoom).round().max(2.0) as i32, [244, 240, 224, 225]);
+                                }
+                            }
                         } else {
                             let sp = sprites.get_building(bldg.kind, bldg.tier, season, lit, anim_frame, b_var);
                             buf.blit_sprite_anchored_nearest(sp, sx0, sy0, zoom);
@@ -841,6 +882,18 @@ pub fn render_world(
                 // Highlight blockade chain right under warship if directly stationed
                 buf.blit_sprite_exact(&sprites.blockade_chain, sx0, sy0, sw, sh);
             }
+            // Subtle wake foam trail & naval skirmish flash/smoke when damaged or blockading
+            if !is_atlas {
+                let foam_x = if ship.tile.0 >= ship.prev_tile.0 { sx0 - 2 } else { sx0 + sw };
+                buf.fill_rect_blend(foam_x, sy0 + sh - 3, (3.0 * zoom).round().max(2.0) as i32, 2, [212, 238, 252, 145]);
+                if ship.hull < 85 {
+                    let flash_on = ((opts.anim_time_secs * 6.0 + ship.id.0 as f32).sin()) > 0.55;
+                    if flash_on {
+                        buf.fill_rect_blend(sx0 + sw - 2, sy0 + sh / 3, (4.0 * zoom).round().max(3.0) as i32, (3.0 * zoom).round().max(2.0) as i32, [255, 212, 92, 230]);
+                    }
+                    buf.fill_rect_blend(sx0 + sw / 3, sy0 - (3.0 * zoom).round().max(2.0) as i32, (4.0 * zoom).round().max(3.0) as i32, (3.0 * zoom).round().max(2.0) as i32, [196, 200, 208, 130]);
+                }
+            }
         }
     }
 
@@ -1162,6 +1215,64 @@ pub fn render_world(
                     rgb: [255, 232, 134],
                     intensity: 0.58 * (0.75 + 0.25 * (opts.anim_time_secs * 3.2).sin()),
                 });
+            }
+        }
+    }
+
+    // 4i2. Active Peacetime Gatherings (Fairs, Knightly Tournaments, Holy Pilgrimages)!
+    if !is_atlas {
+        for gathering in &world.gatherings {
+            if gathering.year + 1 < world.clock.year {
+                continue;
+            }
+            let Some(town) = world.town(gathering.host_town) else {
+                continue;
+            };
+            if !town.alive {
+                continue;
+            }
+            let (tx, ty) = (town.center.0 as i32, town.center.1 as i32);
+            if tx + 2 < min_tx || tx - 2 >= max_tx || ty + 2 < min_ty || ty - 2 >= max_ty {
+                continue;
+            }
+            let cx = tile_screen_x(tx) + (tile_px * 0.5) as i32;
+            let cy = tile_screen_y(ty) + (tile_px * 0.5) as i32;
+            let off = (tile_px * 0.85).round() as i32;
+            let s = zoom.clamp(0.8, 2.2);
+            match gathering.kind {
+                genesis_sim::GatheringKind::GrandMarketFair => {
+                    // Colorful striped market bunting dots framing the square
+                    let cols: [[u8; 4]; 3] = [
+                        [238, 86, 78, 235],
+                        [248, 214, 82, 235],
+                        [98, 198, 242, 235],
+                    ];
+                    for (i, c) in cols.iter().enumerate() {
+                        let px = cx - off + (i as i32 * (off));
+                        buf.fill_rect_blend(px - 2, cy - off, (4.0 * s).round() as i32, (3.0 * s).round() as i32, *c);
+                    }
+                }
+                genesis_sim::GatheringKind::KnightlyTournament => {
+                    // Crisp scarlet-and-gold tournament pennant banners
+                    let bx = cx + off - 2;
+                    let by = cy - off;
+                    buf.fill_rect_blend(bx, by, 2, (9.0 * s).round() as i32, OUTLINE_DARK);
+                    buf.fill_rect_blend(bx + 2, by, (6.0 * s).round() as i32, (4.0 * s).round() as i32, [224, 64, 68, 245]);
+                    buf.fill_rect_blend(bx + 2, by + 2, (6.0 * s).round() as i32, (2.0 * s).round() as i32, [248, 214, 84, 245]);
+                }
+                genesis_sim::GatheringKind::HolyPilgrimage => {
+                    // Warm glowing golden pilgrimage lanterns + gentle light halo
+                    let lx = cx - off;
+                    let ly = cy - (off / 2);
+                    buf.fill_rect_blend(lx - 2, ly - 2, (4.0 * s).round() as i32, (5.0 * s).round() as i32, [255, 224, 112, 235]);
+                    lights.push(LightEmitter {
+                        sx: lx,
+                        sy: ly,
+                        radius_px: tile_px * 1.9,
+                        rgb: [255, 222, 116],
+                        intensity: 0.48 * flicker,
+                    });
+                }
             }
         }
     }

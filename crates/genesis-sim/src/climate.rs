@@ -371,12 +371,12 @@ pub fn step_season_climate(world: &mut SimWorld) {
         }
     }
 
-    // Seasonal grass regrowth on light footpaths (high-traffic/cobble/paved roads endure!)
-    if season != Season::Winter && world.road_wear.len() == world.tiles.len() {
-        let decay = if season == Season::Spring { 4u8 } else { 2u8 };
+    // Annual Spring grass regrowth on light footpaths (avoids 3x full-grid scans/yr!)
+    if season == Season::Spring && world.road_wear.len() == world.tiles.len() {
+        let decay = 5u8;
         for i in 0..world.road_wear.len() {
-            if matches!(world.tiles[i].road, RoadTier::None | RoadTier::Dirt)
-                && world.road_wear[i] > 0
+            if world.road_wear[i] > 0
+                && matches!(world.tiles[i].road, RoadTier::None | RoadTier::Dirt)
             {
                 world.road_wear[i] = world.road_wear[i].saturating_sub(decay);
                 world.tiles[i].road_traffic = world.tiles[i].road_traffic.saturating_sub(1);

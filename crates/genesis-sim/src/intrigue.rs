@@ -458,15 +458,27 @@ fn step_spymaster_and_secrets_in_town(world: &mut SimWorld, town_id: TownId) {
                     ms.known_by.insert(spy_id);
                     ms.known_by.insert(ruler_id);
                 }
-                // AI Ruler reacts: Deceitful/Ambitious blackmails for Hook; Just/Honest exposes!
+                // AI Ruler reacts via 16-axis personality: Deceitful/Ambitious blackmails; Just/Honest exposes!
                 if world.inhabited_person != Some(ruler_id) {
-                    let prefers_blackmail = world.person(ruler_id).is_some_and(|p| {
-                        p.mind.honest_vs_deceitful < 0 || p.mind.ambitious_vs_content > 20
-                    });
-                    if prefers_blackmail {
-                        let _ = blackmail_for_hook(world, ruler_id, sec_id);
+                    let sec_owner = world.secrets.get(sec_id.index()).map(|s| s.owner_id);
+                    let plot_score = crate::people::personality_decision_score(
+                        world,
+                        ruler_id,
+                        sec_owner,
+                        crate::people::DecisionKind::Plot,
+                    );
+                    let prefers_blackmail = plot_score >= 5
+                        || world.person(ruler_id).is_some_and(|p| {
+                            p.mind.honest_vs_deceitful < 0 || p.mind.ambitious_vs_content > 20
+                        });
+                    let acted = if prefers_blackmail {
+                        blackmail_for_hook(world, ruler_id, sec_id).is_ok()
                     } else {
-                        let _ = expose_secret(world, ruler_id, sec_id);
+                        expose_secret(world, ruler_id, sec_id).is_ok()
+                    };
+                    if acted {
+                        world.counters.personality_macro_events =
+                            world.counters.personality_macro_events.saturating_add(1);
                     }
                 }
             }
@@ -595,22 +607,37 @@ fn step_ai_scheme_starts_in_town(world: &mut SimWorld, town_id: TownId) {
     });
     if let Some(target_id) = local_target {
         let op = crate::people::compute_opinion_breakdown(world, owner_id, target_id).total;
-        let kind = if op <= -30 && owner.mind.compassionate_vs_cruel < -15 {
+        let plot_score = crate::people::personality_decision_score(
+            world,
+            owner_id,
+            Some(target_id),
+            crate::people::DecisionKind::Plot,
+        );
+        let mercy_score = crate::people::personality_decision_score(
+            world,
+            owner_id,
+            Some(target_id),
+            crate::people::DecisionKind::Mercy,
+        );
+        let kind = if (op <= -30 || plot_score >= 30) && mercy_score < -10 {
             SchemeKind::Murder
-        } else if op <= -20 && crate::titles::is_sitting_ruler(world, target_id) {
-            if owner.mind.ambitious_vs_content > 25 {
+        } else if (op <= -20 || plot_score >= 18) && crate::titles::is_sitting_ruler(world, target_id) {
+            if owner.mind.ambitious_vs_content > 20 || plot_score >= 25 {
                 SchemeKind::PalaceCoup
             } else {
                 SchemeKind::FabricateClaim
             }
-        } else if op <= -15 {
+        } else if op <= -15 || plot_score >= 15 {
             SchemeKind::Abduct
         } else if owner.mind.gregarious_vs_shy >= 0 {
             SchemeKind::LongSway
         } else {
             SchemeKind::Befriend
         };
-        let _ = start_scheme(world, owner_id, target_id, kind);
+        if start_scheme(world, owner_id, target_id, kind).is_ok() {
+            world.counters.personality_macro_events =
+                world.counters.personality_macro_events.saturating_add(1);
+        }
     }
 }
 

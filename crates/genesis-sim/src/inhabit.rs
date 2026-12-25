@@ -12,9 +12,9 @@ use crate::types::{
     ActivityMode, AuthorityLevel, Betrothal, Building, BuildingKind, BurgherRank, CommandResult,
     CopingTrait, CouncilSeat, CulturalTradition, Culture, DeathCause, DebtLoan, DilemmaCard,
     DilemmaChoice, DiplomaticPact, FeudalContract, FieldMissionKind, GovernmentForm, HeirCandidate,
-    Hook, HookStrength, InteractionKind, InteractionOption, LifePathKind, LifePathProgress,
+    HookStrength, InteractionKind, InteractionOption, LifePathKind, LifePathProgress,
     ObligationLevel, OpinionModifier, OutcastKind, PlayerCommand, Property, RelationshipKind,
-    RoleBarKind, Scheme, SchemeKind, Secret, SecretKind, SocialRole, SuccessionHandoff,
+    RoleBarKind, SchemeKind, Secret, SecretKind, SocialRole, SuccessionHandoff,
     SuccessionLaw, Title, TitleTier, TownTask, Trait, WarDirective, WarOutcome, WayOfLife,
     CULTURE_HYBRID_MIN_ACCEPTANCE, LIFE_PATH_TOTAL_STEPS, MIN_TOWN_SPACING,
 };
@@ -1002,6 +1002,39 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
     }
 }
 
+/// Returns living powerful vassals of `realm_id` who are not currently seated on the council
+/// (incurring the `-25/-30 Wants seat on council` snub penalty), for UI council panels.
+pub fn council_snubbed_vassals(world: &SimWorld, realm_id: TitleId) -> Vec<PersonId> {
+    let top = crate::titles::top_liege(world, realm_id);
+    let council = match world.title(top) {
+        Some(t) => &t.council,
+        None => return Vec::new(),
+    };
+    let mut seen = BTreeSet::new();
+    let mut snubbed = Vec::new();
+    for vt in crate::titles::realm_vassal_titles(world, top) {
+        if let Some(vh) = world.title(vt).and_then(|t| t.holder) {
+            if seen.insert(vh)
+                && crate::politics::is_powerful_vassal(world, top, vh)
+                && !council.contains(vh)
+            {
+                snubbed.push(vh);
+            }
+        }
+    }
+    snubbed
+}
+
+/// Returns all active schemes currently orchestrated by `person_id`, for UI intrigue panels.
+pub fn active_schemes_for_person(world: &SimWorld, person_id: PersonId) -> Vec<SchemeId> {
+    world
+        .schemes
+        .iter()
+        .filter(|s| s.active && s.owner_id == person_id)
+        .map(|s| s.id)
+        .collect()
+}
+
 fn require_adult_inhabited(world: &SimWorld) -> Option<PersonId> {
     let pid = world.inhabited_person?;
     let p = world.person(pid)?;
@@ -1444,45 +1477,34 @@ fn handle_execute_interaction(
             }
         }
         InteractionKind::ExposeSecret => {
-            if let Some(s) = world
+            if let Some(sec_id) = world
                 .secrets
-                .iter_mut()
+                .iter()
                 .find(|s| !s.exposed && s.owner_id == target && s.known_by.contains(&actor))
+                .map(|s| s.id)
             {
-                s.exposed = true;
-                if let Some(t) = world.person_mut(target) {
-                    t.prestige -= 35;
+                match crate::intrigue::expose_secret(world, actor, sec_id) {
+                    Ok(()) => CommandResult::ok(format!("Publicly exposed {}'s secret!", tname)),
+                    Err(e) => CommandResult::err(e),
                 }
-                CommandResult::ok(format!("Publicly exposed {}'s secret!", tname))
             } else {
                 CommandResult::err("No unexposed secret known.")
             }
         }
         InteractionKind::BlackmailForHook => {
-            let sec_id = world
+            if let Some(sec_id) = world
                 .secrets
                 .iter()
                 .find(|s| !s.exposed && s.owner_id == target && s.known_by.contains(&actor))
-                .map(|s| s.id);
-            let hid = HookId(world.hooks.len() as u32);
-            let strength = if crate::mystic::person_has_artifact(world, actor, crate::types::ArtifactKind::LoomOfOaths) {
-                HookStrength::Strong
+                .map(|s| s.id)
+            {
+                match crate::intrigue::blackmail_for_hook(world, actor, sec_id) {
+                    Ok(_) => CommandResult::ok(format!("Gained a Hook on {} through blackmail!", tname)),
+                    Err(e) => CommandResult::err(e),
+                }
             } else {
-                HookStrength::Weak
-            };
-            world.hooks.push(Hook {
-                id: hid,
-                holder_id: actor,
-                target_id: target,
-                strength,
-                reason: "Blackmailed over secret".to_string(),
-                secret_id: sec_id,
-                created_year: world.clock.year,
-                expires_year: Some(world.clock.year + 15),
-                spent: false,
-            });
-            push_opinion(world, target, actor, "Blackmailed", -30, expires);
-            CommandResult::ok(format!("Gained a Hook on {} through blackmail!", tname))
+                CommandResult::err("No unexposed secret known to blackmail.")
+            }
         }
         InteractionKind::StartMurderScheme
         | InteractionKind::StartAbductScheme
@@ -1496,24 +1518,10 @@ fn handle_execute_interaction(
                 InteractionKind::StartPalaceCoup => SchemeKind::PalaceCoup,
                 _ => SchemeKind::StealArtifact,
             };
-            let id = SchemeId(world.schemes.len() as u32);
-            let intrigue = world.person(actor).map(|p| p.skills.intrigue).unwrap_or(20);
-            world.schemes.push(Scheme {
-                id,
-                kind: skind,
-                owner_id: actor,
-                target_id: target,
-                agents: BTreeSet::new(),
-                progress: 10,
-                success_chance: (35 + intrigue / 2).clamp(15, 90),
-                secrecy: (55 + intrigue / 3).clamp(20, 95),
-                started_year: world.clock.year,
-                mid_dilemma_fired: false,
-                active: true,
-            });
-            world.counters.total_schemes_started =
-                world.counters.total_schemes_started.saturating_add(1);
-            CommandResult::ok(format!("Started {} against {}.", skind.label(), tname))
+            match crate::intrigue::start_scheme(world, actor, target, skind) {
+                Ok(_) => CommandResult::ok(format!("Started {} against {}.", skind.label(), tname)),
+                Err(e) => CommandResult::err(e),
+            }
         }
         InteractionKind::RecruitSchemeAgent => {
             if let Some(s) = world

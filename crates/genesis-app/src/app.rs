@@ -1626,10 +1626,10 @@ impl GenesisApp {
             let ticker_x = canvas.center().x - ticker_w * 0.5;
             let mut ticker_y = canvas.min.y + 6.0;
             if self.world.inhabited_person.is_some() {
-                ticker_y += 38.0;
+                ticker_y += 42.0;
             }
             if self.world.auto_slow_alert.is_some() {
-                ticker_y += 34.0;
+                ticker_y += 38.0;
             }
             let ticker_h = if self.ticker_expanded { 206.0 } else { 76.0 };
             rects.push(

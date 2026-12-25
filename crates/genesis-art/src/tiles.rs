@@ -809,11 +809,12 @@ fn bake_road_tile(tier: RoadTier, mask: u8, pal: &SeasonPalette) -> Sprite {
             s
         }
         RoadTier::Cobble | RoadTier::PavedHighway => {
-            let (base_c, light_c, dark_c) = if tier == RoadTier::PavedHighway {
+            let is_highway = tier == RoadTier::PavedHighway;
+            let (base_c, light_c, dark_c) = if is_highway {
                 (
-                    lighten(pal.cobble_base, 0.14),
-                    lighten(pal.cobble_light, 0.16),
-                    pal.cobble_dark,
+                    lighten(pal.cobble_base, 0.18),
+                    lighten(pal.cobble_light, 0.22),
+                    darken(pal.cobble_dark, 0.90),
                 )
             } else {
                 (pal.cobble_base, pal.cobble_light, pal.cobble_dark)
@@ -846,6 +847,39 @@ fn bake_road_tile(tier: RoadTier, mask: u8, pal: &SeasonPalette) -> Sprite {
                         s.set_rgb(x, y, dark_c);
                     } else if sy == 1 && sx > 0 && sx < 7 {
                         s.set_rgb(x, y, light_c);
+                    }
+                }
+            }
+            // PavedHighway: crisp beveled curb border edges + subtle warm center crown strip
+            if is_highway {
+                let curb_dk = darken(pal.cobble_dark, 0.72);
+                let curb_hi = [232, 224, 198];
+                if !n {
+                    s.hline(1, 14, 1, rgb_to_rgba(curb_dk, 255));
+                    s.hline(1, 14, 2, rgb_to_rgba(curb_hi, 255));
+                }
+                if !so {
+                    s.hline(1, 14, 14, rgb_to_rgba(curb_dk, 255));
+                    s.hline(1, 14, 13, rgb_to_rgba(curb_hi, 255));
+                }
+                if !w {
+                    s.vline(1, 1, 14, rgb_to_rgba(curb_dk, 255));
+                    s.vline(2, 1, 14, rgb_to_rgba(curb_hi, 255));
+                }
+                if !e {
+                    s.vline(14, 1, 14, rgb_to_rgba(curb_dk, 255));
+                    s.vline(13, 1, 14, rgb_to_rgba(curb_hi, 255));
+                }
+                // Warm sandy-gold royal highway center guide dots
+                if e || w {
+                    for x in (3..=12).step_by(4) {
+                        s.set_rgb(x, 7, curb_hi);
+                        s.set_rgb(x + 1, 8, curb_hi);
+                    }
+                } else if n || so {
+                    for y in (3..=12).step_by(4) {
+                        s.set_rgb(7, y, curb_hi);
+                        s.set_rgb(8, y + 1, curb_hi);
                     }
                 }
             }
@@ -1086,6 +1120,9 @@ fn bake_stone_wall_tile(mask: u8) -> Sprite {
             s.vline(x, 9, 10, rgb_to_rgba(seam, 255));
         }
         s.hline(x0, x1, 13, OUTLINE_DARK);
+        // Subtle warm ground shadow under horizontal curtain wall
+        s.hline(x0, x1, 14, [34, 28, 26, 95]);
+        s.hline(x0, x1, 15, [34, 28, 26, 48]);
     } else {
         // Vertical wall or corner/junction block — robust square dressed stone rampart
         s.fill_rect(2, 2, 12, 12, rgb_to_rgba(face, 255));
@@ -1151,9 +1188,12 @@ fn bake_gatehouse_tile(locked: bool) -> Sprite {
     s.fill_rect(7, 1, 2, 1, rgb_to_rgba(stone_hi, 255));
     s.fill_rect(13, 1, 2, 1, rgb_to_rgba(stone_hi, 255));
 
-    // Recessed arched gate opening
-    s.fill_rect(5, 7, 6, 7, [36, 32, 34, 255]);
-    s.hline(6, 9, 6, [36, 32, 34, 255]);
+    // Recessed arched gate opening with crisp stone keystone lintel
+    s.hline(5, 10, 5, rgb_to_rgba(stone_hi, 255));
+    s.set_rgb(7, 5, [238, 242, 248]);
+    s.set_rgb(8, 5, [238, 242, 248]);
+    s.fill_rect(5, 7, 6, 7, [26, 22, 26, 255]);
+    s.hline(6, 9, 6, [26, 22, 26, 255]);
     if locked {
         // Heavy iron portcullis grate bars
         for x in (6..=10).step_by(2) {

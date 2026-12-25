@@ -370,6 +370,7 @@ pub fn step_day_bucket(world: &mut SimWorld, bucket: usize) {
 pub fn step_season_politics(world: &mut SimWorld) {
     world.town_locks.prune_expired(world.clock.year);
 
+    step_power_blocs_and_regime_shifts(world);
     sanitize_and_update_factions(world);
     step_senate_and_parliament_votes(world);
     step_vassal_border_wars(world);
@@ -377,6 +378,232 @@ pub fn step_season_politics(world: &mut SimWorld) {
     step_guilds(world);
     step_holy_orders(world);
     step_landless_camps(world);
+}
+
+/// Causally evolves each living town's 4 `PowerBlocs` (`nobility`, `burghers`, `clergy`, `folk`)
+/// from buildings, guilds, temples, relics, walls, wars, and unrest, and triggers organic
+/// mid-game Regime Shifts (`FeudalMonarchy` <-> `MaritimeRepublic` <-> `Theocracy` <-> `FreeCharteredCity`).
+fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
+    let is_spring = world.clock.season == crate::types::Season::Spring;
+    let year = world.clock.year;
+    let town_ids: Vec<TownId> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive)
+        .map(|t| t.id)
+        .collect();
+
+    for tid in town_ids {
+        let Some((
+            wall_tier,
+            dock_tier,
+            trade_partners_len,
+            relics_len,
+            unrest,
+            guild_strike,
+            buildings,
+            properties,
+            has_faith,
+        )) = world.town(tid).map(|tw| {
+            (
+                tw.wall_tier,
+                tw.dock_tier,
+                tw.trade_partners.len(),
+                tw.relics.len(),
+                tw.unrest,
+                tw.guild_strike_active,
+                tw.buildings.clone(),
+                tw.properties.clone(),
+                tw.faith_id.is_some(),
+            )
+        }) else {
+            continue;
+        };
+
+        let top_realm = crate::titles::town_top_realm(world, tid);
+        let at_war = top_realm.is_some_and(|r| world.active_wars.iter().any(|w| w.involves(r)));
+        let is_holy_site = world.faiths.iter().any(|f| f.holy_site_town == Some(tid));
+        let has_guild = world.guilds.iter().any(|g| g.chapters.contains(&tid));
+        let has_order = world.orders.iter().any(|o| o.commandery_town == tid);
+
+        let mut nobility_w: i32 = 20 + (wall_tier as i32) * 8 + if at_war { 12 } else { 0 };
+        let mut burghers_w: i32 = 16
+            + (dock_tier as i32) * 10
+            + (trade_partners_len as i32).min(5) * 6
+            + if has_guild { 14 } else { 0 };
+        let mut clergy_w: i32 = 12
+            + (relics_len as i32).min(4) * 6
+            + if has_faith { 6 } else { 0 }
+            + if is_holy_site { 18 } else { 0 }
+            + if has_order { 10 } else { 0 };
+        let mut folk_w: i32 = 18 + (unrest as i32) / 3 + if guild_strike { 14 } else { 0 };
+
+        for bid in buildings {
+            if let Some(b) = world.buildings.get(bid.index()) {
+                match b.kind {
+                    crate::types::BuildingKind::Guardhouse => nobility_w += 6,
+                    crate::types::BuildingKind::Market | crate::types::BuildingKind::Dock => {
+                        burghers_w += 8
+                    }
+                    crate::types::BuildingKind::Temple | crate::types::BuildingKind::Library => {
+                        clergy_w += 9
+                    }
+                    crate::types::BuildingKind::FarmPlot | crate::types::BuildingKind::Tavern => {
+                        folk_w += 3
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let noble_estates = properties
+            .iter()
+            .filter(|&&pid| {
+                world
+                    .properties
+                    .get(pid.index())
+                    .is_some_and(|pr| pr.is_noble_estate)
+            })
+            .count() as i32;
+        nobility_w += noble_estates.min(5) * 4;
+
+        let total = (nobility_w + burghers_w + clergy_w + folk_w).max(1);
+        let t_nob = ((nobility_w * 100) / total).clamp(5, 80) as u8;
+        let t_bur = ((burghers_w * 100) / total).clamp(5, 80) as u8;
+        let t_cle = ((clergy_w * 100) / total).clamp(5, 80) as u8;
+        let t_flk = 100u8.saturating_sub(t_nob).saturating_sub(t_bur).saturating_sub(t_cle);
+
+        let step_toward = |cur: u8, target: u8| -> u8 {
+            if cur < target {
+                cur.saturating_add(((target - cur + 2) / 3).max(1)).min(target)
+            } else if cur > target {
+                cur.saturating_sub(((cur - target + 2) / 3).max(1)).max(target)
+            } else {
+                cur
+            }
+        };
+
+        let (blocs, dom_years) = if let Some(tw) = world.town_mut(tid) {
+            tw.power_blocs.nobility = step_toward(tw.power_blocs.nobility, t_nob);
+            tw.power_blocs.burghers = step_toward(tw.power_blocs.burghers, t_bur);
+            tw.power_blocs.clergy = step_toward(tw.power_blocs.clergy, t_cle);
+            tw.power_blocs.folk = step_toward(tw.power_blocs.folk, t_flk);
+            tw.power_blocs.normalize();
+            (tw.power_blocs, tw.bloc_dominance_years)
+        } else {
+            continue;
+        };
+
+        // Only evaluate regime shifts on independent realm capitals after year 25
+        let Some(realm_id) = top_realm else {
+            continue;
+        };
+        if year < 25 || crate::titles::realm_capital_town(world, realm_id) != Some(tid) {
+            continue;
+        }
+        let Some((cur_gov, holder_opt, tier, is_indep)) = world
+            .title(realm_id)
+            .map(|t| (t.government, t.holder, t.tier, t.de_facto_liege.is_none()))
+        else {
+            continue;
+        };
+        if !is_indep || holder_opt.is_some_and(|h| world.inhabited_person == Some(h)) {
+            continue;
+        }
+
+        // Determine dominant bloc and target GovernmentForm
+        let target_gov = if blocs.burghers >= 42 && blocs.burghers >= blocs.nobility + 6 {
+            if dock_tier > 0 {
+                Some(GovernmentForm::MaritimeRepublic)
+            } else {
+                Some(GovernmentForm::FreeCharteredCity)
+            }
+        } else if blocs.clergy >= 42 && blocs.clergy >= blocs.nobility + 6 && has_faith {
+            Some(GovernmentForm::Theocracy)
+        } else if blocs.folk >= 44 && blocs.folk >= blocs.nobility + 8 {
+            Some(GovernmentForm::FreeCharteredCity)
+        } else if blocs.nobility >= 46
+            && matches!(
+                cur_gov,
+                GovernmentForm::MaritimeRepublic
+                    | GovernmentForm::FreeCharteredCity
+                    | GovernmentForm::Theocracy
+                    | GovernmentForm::TribalChiefdom
+            )
+        {
+            Some(GovernmentForm::FeudalMonarchy)
+        } else {
+            None
+        };
+
+        let wants_shift = target_gov.is_some_and(|g| g != cur_gov);
+        if is_spring {
+            if let Some(tw) = world.town_mut(tid) {
+                if wants_shift {
+                    tw.bloc_dominance_years = tw.bloc_dominance_years.saturating_add(1);
+                } else {
+                    tw.bloc_dominance_years = tw.bloc_dominance_years.saturating_sub(1);
+                }
+            }
+        }
+
+        let reform_score = holder_opt
+            .map(|h| {
+                crate::people::personality_decision_score(
+                    world,
+                    h,
+                    None,
+                    crate::people::DecisionKind::RegimeReform,
+                )
+            })
+            .unwrap_or(0);
+
+        if let Some(new_gov) = target_gov {
+            if new_gov != cur_gov && dom_years >= 4 && world.rng.chance_pct(if reform_score >= 10 { 35 } else { 20 }) {
+                let old_name = world
+                    .title(realm_id)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                let new_name = crate::titles::format_title_name(tier, new_gov, &old_name);
+                if let Some(rt) = world.title_mut(realm_id) {
+                    rt.government = new_gov;
+                    rt.name = new_name.clone();
+                    rt.legitimacy = (rt.legitimacy + 10).min(100);
+                }
+                if let Some(tw) = world.town_mut(tid) {
+                    tw.bloc_dominance_years = 0;
+                    tw.unrest = tw.unrest.saturating_sub(15);
+                }
+                world.counters.mid_game_regime_shifts =
+                    world.counters.mid_game_regime_shifts.saturating_add(1);
+                world.counters.personality_macro_events =
+                    world.counters.personality_macro_events.saturating_add(1);
+                let tile = world.town(tid).map(|t| t.center);
+                let tname = world.town(tid).map(|t| t.name.clone()).unwrap_or_default();
+                let gov_label = match new_gov {
+                    GovernmentForm::FeudalMonarchy => "Feudal Monarchy",
+                    GovernmentForm::MaritimeRepublic => "Maritime Republic",
+                    GovernmentForm::Theocracy => "Theocracy",
+                    GovernmentForm::FreeCharteredCity => "Free Chartered City",
+                    GovernmentForm::HighlandClan => "Highland Clan",
+                    GovernmentForm::TribalChiefdom => "Tribal Chiefdom",
+                };
+                crate::chronicle::log_chronicle(
+                    world,
+                    ChronicleCategory::Politics,
+                    true,
+                    format!("{} shifted regime to {} in {}", new_name, gov_label, tname),
+                    format!(
+                        "Sustained dominance of the local power bloc (Nobility {}%, Burghers {}%, Clergy {}%, Folk {}%) reshaped the realm's constitution.",
+                        blocs.nobility, blocs.burghers, blocs.clergy, blocs.folk
+                    ),
+                    Some(tid),
+                    tile,
+                    holder_opt.into_iter().collect(),
+                    None,
+                );
+            }
+        }
+    }
 }
 
 /// Evaluates all 4 unified faction types strictly enforcing:
@@ -514,10 +741,17 @@ fn sanitize_and_update_factions(world: &mut SimWorld) {
             }
             let desire = crate::titles::independence_desire(world, vt);
             let opinion = crate::people::compute_opinion_breakdown(world, vh, liege_pid).total;
+            let revolt_score = crate::people::personality_decision_score(
+                world,
+                vh,
+                Some(liege_pid),
+                crate::people::DecisionKind::Revolt,
+            );
+            let adj_desire = desire + revolt_score / 4;
 
             let chosen_kind_and_claimant: Option<(FactionKind, Option<PersonId>)> =
                 if has_entrenched_regent
-                    && opinion < 10
+                    && (opinion < 15 || revolt_score >= 15)
                     && is_vassal_eligible_for_faction(
                         world,
                         vt,
@@ -528,7 +762,7 @@ fn sanitize_and_update_factions(world: &mut SimWorld) {
                     )
                 {
                     Some((FactionKind::RegencyCoup, None))
-                } else if desire >= 48
+                } else if adj_desire >= 46
                     && is_vassal_eligible_for_faction(
                         world,
                         vt,
@@ -539,7 +773,7 @@ fn sanitize_and_update_factions(world: &mut SimWorld) {
                     )
                 {
                     Some((FactionKind::Independence, None))
-                } else if opinion <= -20
+                } else if (opinion <= -15 || revolt_score >= 22)
                     && is_vassal_eligible_for_faction(
                         world,
                         vt,
@@ -552,7 +786,7 @@ fn sanitize_and_update_factions(world: &mut SimWorld) {
                     find_valid_claimant(world, realm_id, liege_pid)
                         .map(|cid| (FactionKind::Claimant, Some(cid)))
                 } else if (realm_auth == AuthorityLevel::High || realm_tax == ObligationLevel::High)
-                    && opinion <= 0
+                    && (opinion <= 8 || revolt_score >= 10)
                     && is_vassal_eligible_for_faction(
                         world,
                         vt,
@@ -669,13 +903,20 @@ fn sanitize_and_update_factions(world: &mut SimWorld) {
             };
             let liege_pid = world.title(target_realm).and_then(|t| t.holder);
 
-            // Peaceful concession path for LibertyCharter against Cautious/overmatched liege
+            // Peaceful concession path for LibertyCharter against Cautious/merciful/overmatched liege
             let liege_cautious = liege_pid.is_some_and(|lp| {
-                world
-                    .person(lp)
-                    .is_some_and(|p| p.mind.brave_vs_cautious < -15 || p.traits.contains(&Trait::Cautious))
+                let mercy = crate::people::personality_decision_score(
+                    world,
+                    lp,
+                    Some(leader_id),
+                    crate::people::DecisionKind::Mercy,
+                );
+                mercy >= 12
+                    || world
+                        .person(lp)
+                        .is_some_and(|p| p.mind.brave_vs_cautious < -15 || p.traits.contains(&Trait::Cautious))
             });
-            if kind == FactionKind::LibertyCharter && pct >= 115 && liege_cautious {
+            if kind == FactionKind::LibertyCharter && pct >= 105 && liege_cautious {
                 if let Some(rt) = world.title_mut(target_realm) {
                     rt.crown_authority = match rt.crown_authority {
                         AuthorityLevel::High => AuthorityLevel::Medium,
@@ -693,6 +934,10 @@ fn sanitize_and_update_factions(world: &mut SimWorld) {
                     }
                 }
                 world.factions[f_idx].active = false;
+                world.counters.liberty_faction_demands =
+                    world.counters.liberty_faction_demands.saturating_add(1);
+                world.counters.personality_macro_events =
+                    world.counters.personality_macro_events.saturating_add(1);
                 let r_name = world
                     .title(target_realm)
                     .map(|t| t.name.clone())
@@ -771,6 +1016,23 @@ fn sanitize_and_update_factions(world: &mut SimWorld) {
                         }
                     }
                     world.factions[f_idx].active = false;
+                    match kind {
+                        FactionKind::Claimant => {
+                            world.counters.claimant_wars_fought =
+                                world.counters.claimant_wars_fought.saturating_add(1);
+                        }
+                        FactionKind::LibertyCharter => {
+                            world.counters.liberty_faction_demands =
+                                world.counters.liberty_faction_demands.saturating_add(1);
+                        }
+                        FactionKind::RegencyCoup => {
+                            world.counters.regency_events_or_coups =
+                                world.counters.regency_events_or_coups.saturating_add(1);
+                        }
+                        FactionKind::Independence => {}
+                    }
+                    world.counters.personality_macro_events =
+                        world.counters.personality_macro_events.saturating_add(1);
                 }
             }
         }
@@ -855,7 +1117,8 @@ fn find_valid_claimant(
     realm_id: TitleId,
     current_holder: PersonId,
 ) -> Option<PersonId> {
-    world
+    // 1. Prefer an explicit living adult claimant
+    if let Some(cid) = world
         .people
         .iter()
         .find(|p| {
@@ -865,6 +1128,24 @@ fn find_valid_claimant(
                 && !p.traitor_revocation_cause
                 && !crate::people::is_imprisoned(world, p.id)
                 && p.claims.iter().any(|c| c.title_id == realm_id)
+        })
+        .map(|p| p.id)
+    {
+        return Some(cid);
+    }
+    // 2. Otherwise consider an ambitious living adult sibling / house-kin of the sitting monarch
+    let holder_house = world.person(current_holder).map(|p| p.house_id)?;
+    world
+        .people
+        .iter()
+        .find(|p| {
+            p.alive
+                && p.age >= 16
+                && p.id != current_holder
+                && p.house_id == holder_house
+                && !p.traitor_revocation_cause
+                && !crate::people::is_imprisoned(world, p.id)
+                && (p.mind.ambitious_vs_content > 5 || p.traits.contains(&Trait::Ambitious))
         })
         .map(|p| p.id)
 }
@@ -1064,17 +1345,30 @@ fn step_vassal_border_wars(world: &mut SimWorld) {
                     continue;
                 }
                 let op = crate::people::compute_opinion_breakdown(world, ha, hb).total;
-                if op <= -25
+                let war_score = crate::people::personality_decision_score(
+                    world,
+                    ha,
+                    Some(hb),
+                    crate::people::DecisionKind::War,
+                );
+                if (op <= -20 || war_score >= 28)
                     && crate::war::can_start_or_join_war(world, va, vb, WarType::BorderRaid).is_ok()
                 {
-                    let _ = crate::war::declare_war(
+                    if crate::war::declare_war(
                         world,
                         va,
                         vb,
                         WarType::BorderRaid,
                         Some(tb),
                         None,
-                    );
+                    )
+                    .is_ok()
+                    {
+                        world.counters.vassal_border_wars =
+                            world.counters.vassal_border_wars.saturating_add(1);
+                        world.counters.personality_macro_events =
+                            world.counters.personality_macro_events.saturating_add(1);
+                    }
                     break 'outer;
                 }
             }
@@ -1506,12 +1800,38 @@ fn step_landless_camps(world: &mut SimWorld) {
                 world.camps[c_idx].unpaid_seasons =
                     world.camps[c_idx].unpaid_seasons.saturating_add(1);
                 if world.camps[c_idx].unpaid_seasons >= 2 {
-                    // Mercenary Mutiny!
+                    // Mercenary Mutiny (and potential defection to a solvent opposing belligerent)!
                     let cname = world.camps[c_idx].name.clone();
                     let leader = world.camps[c_idx].leader_id;
-                    world.camps[c_idx].hired_by = None;
-                    world.camps[c_idx].active_contract = None;
+                    let opposing = world
+                        .active_wars
+                        .iter()
+                        .find(|w| w.involves(employer))
+                        .and_then(|w| {
+                            let opp = if w.is_attacker_side(employer) {
+                                w.defenders.first().copied()
+                            } else {
+                                w.attackers.first().copied()
+                            }?;
+                            let opp_solvent = crate::titles::realm_capital_town(world, opp)
+                                .and_then(|oc| world.town(oc))
+                                .is_some_and(|tw| tw.treasury >= 50);
+                            if opp_solvent {
+                                Some((opp, w.id))
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some((opp_realm, wid)) = opposing {
+                        world.camps[c_idx].hired_by = Some(opp_realm);
+                        world.camps[c_idx].active_contract = Some(ContractKind::MilitaryHire(wid));
+                    } else {
+                        world.camps[c_idx].hired_by = None;
+                        world.camps[c_idx].active_contract = None;
+                    }
                     world.camps[c_idx].unpaid_seasons = 0;
+                    world.counters.mercenary_mutinies =
+                        world.counters.mercenary_mutinies.saturating_add(1);
                     if let Some(cid) = cap {
                         if let Some(tw) = world.town_mut(cid) {
                             tw.unrest = tw.unrest.saturating_add(18).min(100);
@@ -1519,13 +1839,17 @@ fn step_landless_camps(world: &mut SimWorld) {
                         }
                         let tname = world.town(cid).map(|t| t.name.clone()).unwrap_or_default();
                         let tile = world.town(cid).map(|t| t.center);
+                        let detail = if opposing.is_some() {
+                            "Unpaid sellswords mutinied and defected to the enemy banner."
+                        } else {
+                            "Crown treasury failed to pay mercenary upkeep for two seasons."
+                        };
                         crate::chronicle::log_chronicle(
                             world,
                             ChronicleCategory::War,
                             true,
                             format!("{} mutinied over unpaid wages in {}!", cname, tname),
-                            "Crown treasury failed to pay mercenary upkeep for two seasons."
-                                .to_string(),
+                            detail.to_string(),
                             Some(cid),
                             tile,
                             vec![leader],
