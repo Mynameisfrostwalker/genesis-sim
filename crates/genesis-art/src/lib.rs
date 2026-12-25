@@ -13,6 +13,8 @@ use sprites::SpriteAtlas;
 use std::path::Path;
 use tiles::TileAtlas;
 
+pub use renderer::{economy_heat_rgb, unrest_heat_rgb};
+
 /// Owned RGBA8 software framebuffer (`width * height * 4` bytes).
 #[derive(Clone, Debug)]
 pub struct RgbaBuffer {
@@ -850,6 +852,7 @@ mod tests {
             seasonal_ledger: Default::default(),
             colonial_charter_vassal: false,
             food_price_bp: 120,
+            dynamic_wage_bp: 100,
             senate_last_vote: Some("Senate approved Granary expansion (5 yea, 1 nay)".to_string()),
         }];
 

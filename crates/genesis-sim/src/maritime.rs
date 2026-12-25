@@ -10,7 +10,8 @@ use crate::types::{
     ColonyStage, CouncilSeats, CropKind, DayPhase, DeathCause, Era, FeudalContract, FleetRoster,
     FoundingOrigin, GearTier, GoodKind, GovernmentForm, ObligationLevel, PowerBlocs,
     SettlementStage, Ship, ShipKind, SiteKind, SocialRole, SuccessionLaw, TechId, Title,
-    TitleTier, Town, TownLedger, TownTask, WarDirective, WayOfLife, WorldPreset, MIN_TOWN_SPACING,
+    TitleTier, Town, TownLedger, TownTask, VisualScene, VisualSceneKind, WarDirective, WayOfLife,
+    WorldPreset, MIN_TOWN_SPACING,
 };
 use crate::world::SimWorld;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -908,6 +909,19 @@ fn check_naval_encounters(world: &mut SimWorld, ship_id: ShipId) {
                     .unwrap_or_else(|| "the harbour".to_string());
                 world.counters.naval_battles_fought =
                     world.counters.naval_battles_fought.saturating_add(1);
+                let blk_col = my_realm
+                    .and_then(|r| world.title(r))
+                    .map(|t| t.color_idx)
+                    .unwrap_or(2);
+                world.push_visual_scene(VisualScene {
+                    kind: VisualSceneKind::FieldClash,
+                    tile: my_tile,
+                    secondary_tile: world.town(bt).map(|t| t.center),
+                    realm_color: blk_col,
+                    participants: Vec::new(),
+                    ttl_subticks: 10,
+                    label: format!("Naval breakout off {}", def_name),
+                });
                 if atk_power >= def_power {
                     if let Some(s) = world.ships.get_mut(ship_id.index()) {
                         s.hull = s.hull.saturating_sub(14).max(20);
@@ -1169,6 +1183,22 @@ fn check_naval_encounters(world: &mut SimWorld, ship_id: ShipId) {
     }
 
     world.counters.naval_battles_fought = world.counters.naval_battles_fought.saturating_add(1);
+    let win_col = world
+        .ships
+        .get(winner_id.index())
+        .and_then(|s| s.realm_id)
+        .and_then(|r| world.title(r))
+        .map(|t| t.color_idx)
+        .unwrap_or(2);
+    world.push_visual_scene(VisualScene {
+        kind: VisualSceneKind::FieldClash,
+        tile: my_tile,
+        secondary_tile: None,
+        realm_color: win_col,
+        participants: Vec::new(),
+        ttl_subticks: 10,
+        label: "Naval battle".to_string(),
+    });
 
     let w_realm = world
         .ships
@@ -1782,10 +1812,26 @@ pub fn step_season_maritime(world: &mut SimWorld) {
                         .and_then(|t| t.port_tile.or(Some(t.center)))
                         .and_then(|p| find_nearby_sea_tile(world, p))
                         .unwrap_or(port_sea);
+                    let needed_good = world
+                        .town(pt)
+                        .map(|dt| {
+                            if dt.granary_food < 45 {
+                                GoodKind::Grain
+                            } else if dt.stockpiles[GoodKind::Timber as usize] < 12 {
+                                GoodKind::Timber
+                            } else if dt.stockpiles[GoodKind::Stone as usize] < 10 {
+                                GoodKind::Stone
+                            } else if dt.stockpiles[GoodKind::IronOre as usize] < 6 {
+                                GoodKind::IronOre
+                            } else {
+                                GoodKind::Salt
+                            }
+                        })
+                        .unwrap_or(GoodKind::Salt);
                     if let Some(s) = world.ships.get_mut(sid.index()) {
                         s.target_town = Some(pt);
                         s.target_tile = dest_sea;
-                        s.cargo_good = Some(GoodKind::Salt);
+                        s.cargo_good = Some(needed_good);
                         s.cargo_amount = 8;
                     }
                 }
@@ -1880,7 +1926,11 @@ pub fn step_season_maritime(world: &mut SimWorld) {
             20
         };
 
-        if valid_sites.len() >= min_charted
+        let town_era = world.town(tid).map(|t| t.era).unwrap_or(Era::Era1);
+        if world.clock.year >= 20
+            && town_era >= Era::Era2
+            && has_shipbuilding
+            && valid_sites.len() >= min_charted
             && pop >= min_pop
             && parent_healthy
             && !recently_colonized
@@ -2341,6 +2391,7 @@ pub fn found_settlement_from_expedition(
         stockpiles,
         market_prices,
         food_price_bp: 100,
+        dynamic_wage_bp: 100,
         senate_last_vote: None,
         granary_food: 65,
         carrying_capacity: 28,

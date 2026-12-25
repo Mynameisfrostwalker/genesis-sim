@@ -342,6 +342,29 @@ pub fn step_day_sieges(world: &mut SimWorld) {
             daily_progress = ((daily_progress as u16 * 75) / 100).max(1) as u8;
         }
 
+        // Maintain active VisualSceneKind::SiegeAssault on every active siege tile!
+        if let Some(tcenter) = world.town(town_id).map(|t| t.center) {
+            let has_siege_scene = world.active_scenes.iter().any(|s| {
+                s.kind == VisualSceneKind::SiegeAssault
+                    && crate::travel::chebyshev_dist(s.tile, tcenter) <= 2
+            });
+            if !has_siege_scene {
+                let atk_col = world
+                    .title(attacker_realm)
+                    .map(|t| t.color_idx)
+                    .unwrap_or(1);
+                world.push_visual_scene(VisualScene {
+                    kind: VisualSceneKind::SiegeAssault,
+                    tile: tcenter,
+                    secondary_tile: world.armies.get(army_id.index()).map(|a| a.tile),
+                    realm_color: atk_col,
+                    participants: Vec::new(),
+                    ttl_subticks: 10,
+                    label: "Active Siege".to_string(),
+                });
+            }
+        }
+
         // 4. Starvation, Siege Plague & Bread Riots once Granary Stores hit 0!
         if stores_left == 0 {
             daily_progress = daily_progress.saturating_add(4);

@@ -105,20 +105,24 @@ pub fn write_autosave(world: &SimWorld) -> Result<(), String> {
     std::fs::write(dir.join("autosave.bin"), bytes).map_err(|e| e.to_string())
 }
 
-fn draw_backdrop(ctx: &egui::Context, id: &str) {
+fn draw_backdrop(ctx: &egui::Context, id: &str) -> bool {
     let screen = ctx.screen_rect();
+    let mut clicked = false;
     egui::Area::new(egui::Id::new(id))
-        .order(Order::Foreground)
+        .order(Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let resp = ui.allocate_rect(screen, Sense::click());
-            let _ = resp;
+            if resp.clicked() {
+                clicked = true;
+            }
             ui.painter().rect_filled(
                 screen,
                 CornerRadius::ZERO,
                 Color32::from_rgba_unmultiplied(10, 12, 18, 155),
             );
         });
+    clicked
 }
 
 pub fn draw_active_modal(app: &mut GenesisApp, ctx: &egui::Context) {
@@ -127,7 +131,10 @@ pub fn draw_active_modal(app: &mut GenesisApp, ctx: &egui::Context) {
         return;
     }
 
-    draw_backdrop(ctx, "modal_backdrop");
+    if draw_backdrop(ctx, "modal_backdrop") {
+        app.active_modal = ActiveModal::None;
+        return;
+    }
 
     match modal {
         ActiveModal::Places(tab) => draw_places_modal(app, ctx, tab),
@@ -288,8 +295,36 @@ fn draw_places_towns(app: &mut GenesisApp, ui: &mut egui::Ui, close: &mut bool) 
         _ => towns.sort_by(|a, b| b.1.cmp(&a.1)),
     }
 
+    let per_page: usize = 25;
+    let total_pages = (towns.len().max(1) + per_page - 1) / per_page;
+    app.places_towns_page = app.places_towns_page.min(total_pages.saturating_sub(1));
+    let start = app.places_towns_page * per_page;
+    let end = (start + per_page).min(towns.len());
+
+    if total_pages > 1 {
+        ui.horizontal(|ui| {
+            if ui.add_enabled(app.places_towns_page > 0, egui::Button::new("< Prev")).clicked() {
+                app.places_towns_page = app.places_towns_page.saturating_sub(1);
+            }
+            ui.label(
+                RichText::new(format!(
+                    "Page {}/{} ({} towns)",
+                    app.places_towns_page + 1,
+                    total_pages,
+                    towns.len()
+                ))
+                .color(theme::TEXT_MUTED)
+                .size(11.5),
+            );
+            if ui.add_enabled(app.places_towns_page + 1 < total_pages, egui::Button::new("Next >")).clicked() {
+                app.places_towns_page += 1;
+            }
+        });
+        ui.add_space(3.0);
+    }
+
     let mut pick: Option<TownId> = None;
-    for (tid, pop, _es, _tr, _er, _) in towns {
+    for &(tid, pop, _es, _tr, _er, _) in &towns[start..end] {
         let Some(t) = app.world.town(tid) else { continue };
         let top = titles::top_liege(&app.world, t.barony_title);
         let rname = app.world.title(top).map(|x| x.name.as_str()).unwrap_or("Independent");
@@ -888,7 +923,7 @@ fn draw_history_timeline(app: &mut GenesisApp, ui: &mut egui::Ui, close: &mut bo
     }
 
     let q = app.chronicle_search.to_ascii_lowercase();
-    let entries: Vec<_> = app
+    let filtered: Vec<_> = app
         .world
         .chronicle
         .iter()
@@ -897,14 +932,41 @@ fn draw_history_timeline(app: &mut GenesisApp, ui: &mut egui::Ui, close: &mut bo
             app.chronicle_category_filter.is_none_or(|c| e.category == c)
                 && (q.is_empty() || e.headline.to_ascii_lowercase().contains(&q))
         })
-        .take(150)
         .cloned()
         .collect();
 
-    for e in entries {
+    let per_page: usize = 25;
+    let total_pages = (filtered.len().max(1) + per_page - 1) / per_page;
+    app.history_page = app.history_page.min(total_pages.saturating_sub(1));
+    let start = app.history_page * per_page;
+    let end = (start + per_page).min(filtered.len());
+
+    if total_pages > 1 {
+        ui.horizontal(|ui| {
+            if ui.add_enabled(app.history_page > 0, egui::Button::new("< Prev")).clicked() {
+                app.history_page = app.history_page.saturating_sub(1);
+            }
+            ui.label(
+                RichText::new(format!(
+                    "Page {}/{} ({} entries)",
+                    app.history_page + 1,
+                    total_pages,
+                    filtered.len()
+                ))
+                .color(theme::TEXT_MUTED)
+                .size(11.5),
+            );
+            if ui.add_enabled(app.history_page + 1 < total_pages, egui::Button::new("Next >")).clicked() {
+                app.history_page += 1;
+            }
+        });
+        ui.add_space(3.0);
+    }
+
+    for e in filtered[start..end].iter() {
         let selected = app.selected_chronicle == Some(e.id);
         let col = theme::category_color(e.category);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("Y{} {}", e.year, e.season.short())).color(theme::TEXT_MUTED).size(11.0));
             if ui
                 .selectable_label(selected, RichText::new(&e.headline).color(col).size(12.0))

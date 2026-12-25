@@ -1532,6 +1532,7 @@ fn make_minimal_valid_world() -> SimWorld {
             transit_tolls_last_year: 0,
             seasonal_ledger: TownLedger::default(),
             colonial_charter_vassal: false,
+            dynamic_wage_bp: 100,
         }],
         people: vec![Person {
             id: PersonId(0),
@@ -2245,6 +2246,315 @@ fn v5_sprint31_32_invariants_and_liveness() {
         d.total_forbidden_violations(),
         0,
         "Y150 forbidden violations:\n{}",
+        format_diagnostics_report(&d)
+    );
+}
+
+// ============================================================================
+// 8. v6.0 Bug-Zero Overhaul Regression Tests
+// ============================================================================
+
+#[test]
+fn v6_inland_starts_and_balanced_biomes() {
+    for preset in [
+        WorldPreset::OldWorldAndNewWorld,
+        WorldPreset::Classic,
+        WorldPreset::GreatRiverlandsDelta,
+    ] {
+        let rules = WorldRules {
+            map_size: WorldSize::Standard,
+            mysticism: MysticismMode::Grounded,
+            starting_camps: Some(6),
+            wanderer_start: false,
+        };
+        let world = SimWorld::new_with_rules(314159, preset, rules);
+
+        let mut land_total = 0usize;
+        let mut mountain_tiles = 0usize;
+        let mut biome_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for t in &world.tiles {
+            if matches!(
+                t.terrain,
+                TerrainKind::DeepOcean | TerrainKind::ShallowWater | TerrainKind::Lake | TerrainKind::River
+            ) {
+                continue;
+            }
+            land_total += 1;
+            if t.terrain == TerrainKind::Mountain {
+                mountain_tiles += 1;
+            }
+            *biome_counts.entry(format!("{:?}", t.terrain)).or_insert(0) += 1;
+        }
+        let mtn_pct = (mountain_tiles as f64 * 100.0) / (land_total.max(1) as f64);
+
+        let mut inland_towns = 0usize;
+        let mut coastal_towns = 0usize;
+        for tw in world.towns.iter().filter(|t| t.alive) {
+            let (cx, cy) = tw.center;
+            let mut near_ocean = false;
+            'scan: for dy in -5i32..=5 {
+                for dx in -5i32..=5 {
+                    let nx = cx as i32 + dx;
+                    let ny = cy as i32 + dy;
+                    if world.in_bounds(nx, ny) {
+                        let tr = world.tile(nx as u16, ny as u16).terrain;
+                        if matches!(tr, TerrainKind::DeepOcean | TerrainKind::ShallowWater) {
+                            near_ocean = true;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if near_ocean {
+                coastal_towns += 1;
+            } else {
+                inland_towns += 1;
+            }
+        }
+        let total_towns = inland_towns + coastal_towns;
+        let top_biomes: Vec<String> = biome_counts
+            .iter()
+            .map(|(k, v)| format!("{}:{:.1}%", k, (*v as f64 * 100.0) / (land_total.max(1) as f64)))
+            .collect();
+        eprintln!(
+            "[v6 Biomes {:?}] land={} mtn={:.1}% distinct_biomes={} towns={} (inland={} coastal={}) biomes=[{}]",
+            preset,
+            land_total,
+            mtn_pct,
+            biome_counts.len(),
+            total_towns,
+            inland_towns,
+            coastal_towns,
+            top_biomes.join(", ")
+        );
+
+        assert!(
+            mtn_pct < 25.0,
+            "{:?}: expected Mountain < 25% of land, got {:.1}%",
+            preset,
+            mtn_pct
+        );
+        assert!(
+            biome_counts.len() >= 4,
+            "{:?}: expected >= 4 distinct land biomes, got {}",
+            preset,
+            biome_counts.len()
+        );
+        assert!(
+            total_towns > 0 && inland_towns * 2 >= total_towns,
+            "{:?}: expected >= 50% genuinely inland starting towns (no ocean <= 5), got {}/{}",
+            preset,
+            inland_towns,
+            total_towns
+        );
+    }
+}
+
+#[test]
+fn v6_wars_muster_and_fight_visibly() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(6),
+        wanderer_start: false,
+    };
+    let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
+    let mut saw_field_clash = 0usize;
+    let mut saw_active_army = 0usize;
+    let mut saw_siege = 0usize;
+    for _ in 0..35 {
+        world.step_years(1);
+        for s in &world.active_scenes {
+            if s.kind == genesis_sim::VisualSceneKind::FieldClash {
+                saw_field_clash += 1;
+            }
+        }
+        saw_active_army += world.armies.iter().filter(|a| a.active).count();
+        saw_siege += world.sieges.len();
+    }
+    let d = world.run_diagnostics();
+    let total_wars = world.active_wars.len() + world.past_wars.len();
+    eprintln!(
+        "[v6 Wars Y35] wars={} (active={} past={}) three_pillar_battles={} saw_active_army={} saw_field_clash={} saw_siege={} hi_power_wr={:.1}%",
+        total_wars,
+        world.active_wars.len(),
+        world.past_wars.len(),
+        d.three_pillar_battles,
+        saw_active_army,
+        saw_field_clash,
+        saw_siege,
+        d.higher_power_win_rate * 100.0
+    );
+    assert!(
+        total_wars > 0 || d.three_pillar_battles > 0,
+        "Expected wars/battles by Y35 on Standard Old World (6 starts)"
+    );
+    if !world.past_wars.is_empty() {
+        assert!(
+            d.three_pillar_battles > 0 || saw_siege > 0 || saw_active_army > 0,
+            "Past wars resolved without any real mustered army/battle/siege!"
+        );
+    }
+    assert_eq!(
+        d.total_forbidden_violations(),
+        0,
+        "Y35 forbidden violations:\n{}",
+        format_diagnostics_report(&d)
+    );
+}
+
+#[test]
+fn v6_closed_walls_no_mythic_clip_and_clean_camps() {
+    for (preset, seed) in [
+        (WorldPreset::OldWorldAndNewWorld, 314159u64),
+        (WorldPreset::GreatRiverlandsDelta, 888456u64),
+    ] {
+        let rules = WorldRules {
+            map_size: WorldSize::Standard,
+            mysticism: MysticismMode::Grounded,
+            starting_camps: Some(4),
+            wanderer_start: false,
+        };
+        let mut world = SimWorld::new_with_rules(seed, preset, rules);
+        let mut early_syncretism = 0usize;
+        let mut early_colony = 0usize;
+        for _ in 0..50 {
+            world.step_years(1);
+            let yr = world.clock.year;
+            if yr < 40 {
+                early_syncretism += world
+                    .chronicle
+                    .iter()
+                    .filter(|c| c.year < 40 && c.headline.to_ascii_lowercase().contains("border syncretism"))
+                    .count();
+            }
+            if yr < 20 {
+                early_colony += world
+                    .towns
+                    .iter()
+                    .filter(|t| {
+                        t.alive
+                            && t.founded_year < 20
+                            && t.founding_origin == genesis_sim::FoundingOrigin::OverseasColony
+                    })
+                    .count();
+            }
+        }
+        let d = world.run_diagnostics();
+        eprintln!(
+            "[v6 Walls/Camps {:?} Y50] viol={} wall_on_mythic={} one_member_camps={} camp_in_town_or_road={} outlaw_in_town={} zero_cargo_out={} early_sync={} early_colony={}",
+            preset,
+            d.total_forbidden_violations(),
+            d.wall_on_mythic_site,
+            d.one_member_camps,
+            d.camp_inside_town_or_on_road,
+            d.outlaw_inside_town,
+            d.zero_cargo_outbound_caravans,
+            early_syncretism,
+            early_colony
+        );
+        assert_eq!(d.wall_on_mythic_site, 0);
+        assert_eq!(d.one_member_camps, 0);
+        assert_eq!(d.camp_inside_town_or_on_road, 0);
+        assert_eq!(d.outlaw_inside_town, 0);
+        assert_eq!(d.zero_cargo_outbound_caravans, 0);
+        assert_eq!(
+            early_syncretism, 0,
+            "{:?}: Border Syncretism chronicle appeared before Year 40!",
+            preset
+        );
+        assert_eq!(
+            early_colony, 0,
+            "{:?}: Overseas Colony founded before Year 20!",
+            preset
+        );
+
+        // Verify ZERO stone Gatehouse/Watchtower on any wall_tier == 1 town
+        for tw in world.towns.iter().filter(|t| t.alive && t.wall_tier == 1) {
+            for &(wx, wy) in &tw.wall_tiles {
+                let wk = world.tile(wx, wy).wall;
+                assert!(
+                    matches!(
+                        wk,
+                        genesis_sim::WallKind::None
+                            | genesis_sim::WallKind::TimberPalisade
+                            | genesis_sim::WallKind::TimberGate
+                            | genesis_sim::WallKind::TimberTower
+                            | genesis_sim::WallKind::WaterGate
+                    ),
+                    "{:?} wall_tier==1 town {} has mismatched stone wall {:?} at ({},{})",
+                    preset,
+                    tw.name,
+                    wk,
+                    wx,
+                    wy
+                );
+            }
+        }
+        assert_eq!(
+            d.total_forbidden_violations(),
+            0,
+            "{:?} Y50 forbidden violations:\n{}",
+            preset,
+            format_diagnostics_report(&d)
+        );
+    }
+}
+
+#[test]
+fn v6_dynamic_wages_and_early_foraging() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+        wanderer_start: false,
+    };
+    let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
+
+    let mut early_bread_riots = 0usize;
+    for _ in 0..10 {
+        world.step_years(1);
+        for c in &world.chronicle {
+            if c.year <= 10 && c.headline.to_ascii_lowercase().contains("bread riot") {
+                if let Some(tid) = c.town_id {
+                    if let Some(tw) = world.town(tid) {
+                        let has_ag = tw.known_techs.contains(&TechId::Agriculture);
+                        let pop = tw
+                            .residents
+                            .iter()
+                            .filter(|&&pid| world.person(pid).is_some_and(|p| p.alive))
+                            .count();
+                        if pop <= 10 && !has_ag {
+                            early_bread_riots += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        early_bread_riots, 0,
+        "Pre-Agriculture <=10 pop settlements should forage, not trigger spammy bread riots"
+    );
+
+    world.step_years(20); // Year 31
+    let mut wage_vals = Vec::new();
+    for tw in world.towns.iter().filter(|t| t.alive) {
+        assert!(
+            (80..=320).contains(&tw.dynamic_wage_bp),
+            "Town {} dynamic_wage_bp {} out of range 80..=320",
+            tw.name,
+            tw.dynamic_wage_bp
+        );
+        wage_vals.push(format!("{}:{}bp", tw.name, tw.dynamic_wage_bp));
+    }
+    eprintln!("[v6 Dynamic Wages Y31] {}", wage_vals.join(", "));
+    assert!(!wage_vals.is_empty());
+    let d = world.run_diagnostics();
+    assert_eq!(
+        d.total_forbidden_violations(),
+        0,
+        "Y31 forbidden violations:\n{}",
         format_diagnostics_report(&d)
     );
 }

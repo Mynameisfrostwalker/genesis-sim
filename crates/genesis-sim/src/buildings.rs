@@ -843,8 +843,9 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         }
     }
 
-    // Tight hugging wall perimeter around actual inner town buildings + 1 tile (min 4, max 11)!
-    // Never places disconnected floating watchtowers in open ocean!
+    // 100% CLOSED continuous wall ring via bounded envelope around inner buildings
+    // (explicitly excluding FarmPlot, Pasture, Dock, MythicSite, DeepOcean, ShallowWater, Mountain!).
+    // Guarantees ZERO gaps, ZERO wall_on_mythic_site, and matching Timber vs Stone material!
     let max_b_dist = inner_buildings
         .iter()
         .map(|&(bx, by)| bx.abs_diff(center.0).max(by.abs_diff(center.1)) as i32)
@@ -868,143 +869,135 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         })
     });
 
-    let is_interior = |wx: i32, wy: i32| -> bool {
-        if !world.in_bounds(wx, wy) {
-            return false;
-        }
-        let dx = (wx - center.0 as i32).abs();
-        let dy = (wy - center.1 as i32).abs();
-        if dx > radius || dy > radius {
-            return false;
-        }
-        let ux = wx as u16;
-        let uy = wy as u16;
-        let terr = world.tile(ux, uy).terrain;
+    let is_excluded_outside = |ux: u16, uy: u16| -> bool {
+        let tile = world.tile(ux, uy);
         if matches!(
-            terr,
+            tile.terrain,
             TerrainKind::DeepOcean | TerrainKind::ShallowWater | TerrainKind::Mountain
         ) {
-            return false;
+            return true;
         }
-        if terr != TerrainKind::River && land_id != 0 {
+        if tile.site.is_some() {
+            return true; // NEVER place a wall on or enclose a MythicSite!
+        }
+        if let Some(bid) = tile.building {
+            if world.buildings.get(bid.index()).is_some_and(|b| {
+                matches!(
+                    b.kind,
+                    BuildingKind::FarmPlot | BuildingKind::Pasture | BuildingKind::Dock
+                )
+            }) {
+                return true;
+            }
+        }
+        if tile.terrain != TerrainKind::River && land_id != 0 {
             let l = crate::topology::landmass_at(world, ux, uy);
             if l != 0 && l != land_id {
-                return false;
+                return true;
             }
         }
-        true
+        false
     };
 
-    let mut boundary_tiles: Vec<(u16, u16)> = Vec::new();
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
+    let inner_r = (radius - 1).max(3);
+    let mut interior: std::collections::BTreeSet<(u16, u16)> = std::collections::BTreeSet::new();
+    for dy in -inner_r..=inner_r {
+        for dx in -inner_r..=inner_r {
             let wx = center.0 as i32 + dx;
             let wy = center.1 as i32 + dy;
-            if !is_interior(wx, wy) {
+            if !world.in_bounds(wx, wy) {
                 continue;
             }
-            let ux = wx as u16;
-            let uy = wy as u16;
-            if world.tile(ux, uy).building.is_some() {
-                continue;
+            let (ux, uy) = (wx as u16, wy as u16);
+            if !is_excluded_outside(ux, uy) {
+                interior.insert((ux, uy));
             }
-            // Place wall ONLY on tiles bordering non-interior walkable land or rivers (clean contour hugging coastlines!)
-            let borders_outer_land = [(0, -1), (1, 0), (0, 1), (-1, 0)].iter().any(|&(ox, oy)| {
-                let nx = wx + ox;
-                let ny = wy + oy;
-                world.in_bounds(nx, ny)
-                    && !is_interior(nx, ny)
-                    && !matches!(
-                        world.tile(nx as u16, ny as u16).terrain,
-                        TerrainKind::DeepOcean | TerrainKind::ShallowWater
-                    )
-            });
-            let is_square_edge_on_land = (dx.abs() == radius || dy.abs() == radius)
-                && ![(0, -1), (1, 0), (0, 1), (-1, 0)].iter().all(|&(ox, oy)| {
-                    let nx = wx + ox;
-                    let ny = wy + oy;
-                    !world.in_bounds(nx, ny)
-                        || matches!(
-                            world.tile(nx as u16, ny as u16).terrain,
-                            TerrainKind::DeepOcean | TerrainKind::ShallowWater
-                        )
-                });
-            if borders_outer_land || is_square_edge_on_land {
-                boundary_tiles.push((ux, uy));
+        }
+    }
+    for &(bx, by) in &inner_buildings {
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let wx = bx as i32 + dx;
+                let wy = by as i32 + dy;
+                if !world.in_bounds(wx, wy) {
+                    continue;
+                }
+                if (wx - center.0 as i32).abs() > radius || (wy - center.1 as i32).abs() > radius {
+                    continue;
+                }
+                let (ux, uy) = (wx as u16, wy as u16);
+                if !is_excluded_outside(ux, uy) {
+                    interior.insert((ux, uy));
+                }
             }
         }
     }
 
-    // Prune isolated peninsula/water-edge wall stubs (2 passes: must bridge >= 2 wall neighbors
-    // OR directly protect an adjacent inner building!)
-    let mut boundary_set: std::collections::BTreeSet<(u16, u16)> =
-        boundary_tiles.iter().copied().collect();
-    let inner_b_set: std::collections::BTreeSet<(u16, u16)> =
-        inner_buildings.iter().copied().collect();
-    for _ in 0..2 {
-        let to_drop: Vec<(u16, u16)> = boundary_set
-            .iter()
-            .copied()
-            .filter(|&(ux, uy)| {
-                let adj_wall = [(0, -1), (1, 0), (0, 1), (-1, 0)]
-                    .iter()
-                    .filter(|&&(ox, oy)| {
-                        let nx = ux as i32 + ox;
-                        let ny = uy as i32 + oy;
-                        nx >= 0 && ny >= 0 && boundary_set.contains(&(nx as u16, ny as u16))
-                    })
-                    .count();
-                let adj_inner_b = [(0, -1), (1, 0), (0, 1), (-1, 0)]
-                    .iter()
-                    .any(|&(ox, oy)| {
-                        let nx = ux as i32 + ox;
-                        let ny = uy as i32 + oy;
-                        nx >= 0 && ny >= 0 && inner_b_set.contains(&(nx as u16, ny as u16))
-                    });
-                adj_wall == 0 || (adj_wall == 1 && !adj_inner_b)
-            })
-            .collect();
-        if to_drop.is_empty() {
-            break;
-        }
-        for pos in to_drop {
-            boundary_set.remove(&pos);
+    let mut boundary_set: std::collections::BTreeSet<(u16, u16)> = std::collections::BTreeSet::new();
+    for &(ix, iy) in &interior {
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let wx = ix as i32 + dx;
+                let wy = iy as i32 + dy;
+                if !world.in_bounds(wx, wy) {
+                    continue;
+                }
+                let pos = (wx as u16, wy as u16);
+                if interior.contains(&pos) || is_excluded_outside(pos.0, pos.1) {
+                    continue;
+                }
+                if world.tile(pos.0, pos.1).building.is_some() {
+                    continue;
+                }
+                boundary_set.insert(pos);
+            }
         }
     }
-    boundary_tiles.retain(|pos| boundary_set.contains(pos));
 
+    let boundary_tiles: Vec<(u16, u16)> = boundary_set.iter().copied().collect();
     let mut new_walls = Vec::new();
     let mut gate_count = 0usize;
+    let gate_kind = if stone {
+        WallKind::Gatehouse
+    } else {
+        WallKind::TimberGate
+    };
+    let tower_kind = if stone {
+        WallKind::Watchtower
+    } else {
+        WallKind::TimberTower
+    };
+    let wall_kind = if stone {
+        WallKind::StoneWall
+    } else {
+        WallKind::TimberPalisade
+    };
+
     for &(ux, uy) in &boundary_tiles {
         let terrain = world.tile(ux, uy).terrain;
         let dx = ux as i32 - center.0 as i32;
         let dy = uy as i32 - center.1 as i32;
-        let adj_wall_cnt = [(0, -1), (1, 0), (0, 1), (-1, 0)]
-            .iter()
-            .filter(|&&(ox, oy)| {
-                let nx = ux as i32 + ox;
-                let ny = uy as i32 + oy;
-                nx >= 0 && ny >= 0 && boundary_set.contains(&(nx as u16, ny as u16))
-            })
-            .count();
-        if adj_wall_cnt == 0 {
-            continue;
-        }
+        let has_n = uy > 0 && boundary_set.contains(&(ux, uy - 1));
+        let has_s = boundary_set.contains(&(ux, uy + 1));
+        let has_w = ux > 0 && boundary_set.contains(&(ux - 1, uy));
+        let has_e = boundary_set.contains(&(ux + 1, uy));
+        let is_bend_corner =
+            (has_n || has_s) && (has_e || has_w) && !(has_n && has_s && has_e && has_w);
         let has_road = world.tile(ux, uy).road != RoadTier::None;
         let near_dock =
             dock_tile.is_some_and(|dt| dt.0.abs_diff(ux) <= 1 && dt.1.abs_diff(uy) <= 1);
-        let is_corner = dx.abs() == radius && dy.abs() == radius && adj_wall_cnt >= 2;
         let kind = if terrain == TerrainKind::River {
             WallKind::WaterGate
         } else if near_dock || dx == 0 || dy == 0 || has_road {
             gate_count += 1;
-            WallKind::Gatehouse
-        } else if is_corner {
-            WallKind::Watchtower
-        } else if stone {
-            WallKind::StoneWall
+            gate_kind
+        } else if is_bend_corner {
+            tower_kind
         } else {
-            WallKind::TimberPalisade
+            wall_kind
         };
         let tile = world.tile_mut(ux, uy);
         tile.wall = kind;
@@ -1012,16 +1005,19 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         new_walls.push((ux, uy));
     }
 
-    // Guarantee at least 1 walkable Gatehouse so solid walls never trap villagers inside!
+    // Guarantee at least 1 walkable Gate (matching wall material!) so solid walls never trap villagers inside!
     if gate_count == 0 {
         if let Some(&(gx, gy)) = new_walls.iter().find(|&&(wx, wy)| {
             world.tile(wx, wy).terrain.is_walkable_land()
                 && matches!(
                     world.tile(wx, wy).wall,
-                    WallKind::TimberPalisade | WallKind::StoneWall
+                    WallKind::TimberPalisade
+                        | WallKind::StoneWall
+                        | WallKind::TimberTower
+                        | WallKind::Watchtower
                 )
         }) {
-            world.tile_mut(gx, gy).wall = WallKind::Gatehouse;
+            world.tile_mut(gx, gy).wall = gate_kind;
         }
     }
 

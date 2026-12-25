@@ -207,6 +207,9 @@ pub struct GenesisApp {
     pub selected_hook_for_action: Option<HookId>,
     pub hovered_region_name: Option<String>,
     pub watchlist_collapsed: bool,
+    pub history_page: usize,
+    pub places_towns_page: usize,
+    pub legend_rect: Option<Rect>,
 
     // Sub-states
     pub dynasty_view: DynastyTreeState,
@@ -300,6 +303,9 @@ impl GenesisApp {
             selected_hook_for_action: None,
             hovered_region_name: None,
             watchlist_collapsed: false,
+            history_page: 0,
+            places_towns_page: 0,
+            legend_rect: None,
             dynasty_view: DynastyTreeState::default(),
             save_state: SaveModalState::default(),
             new_world_state: NewWorldModalState::new(seed, preset, rules),
@@ -726,12 +732,15 @@ impl GenesisApp {
             });
         }
 
-        // Camera follow inhabited/selected character
+        // Camera follow inhabited/selected character using smooth visual (vis.x, vis.y)
         if let Some(pid) = self.follow_person {
             if let Some(p) = self.world.person(pid) {
                 if p.alive {
-                    let target_x = p.tile.0 as f32 + 0.5;
-                    let target_y = p.tile.1 as f32 + 0.5;
+                    let (target_x, target_y) = if p.vis.initialized {
+                        (p.vis.x, p.vis.y)
+                    } else {
+                        (p.tile.0 as f32 + 0.5, p.tile.1 as f32 + 0.5)
+                    };
                     let lerp = (1.0 - (-8.0 * dt_secs).exp()).clamp(0.05, 1.0);
                     self.cam.center_x += (target_x - self.cam.center_x) * lerp;
                     self.cam.center_y += (target_y - self.cam.center_y) * lerp;

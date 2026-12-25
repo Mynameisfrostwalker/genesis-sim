@@ -49,15 +49,66 @@ pub fn is_town_fragile(world: &SimWorld, town_id: TownId) -> bool {
 }
 
 /// Checks whether a foot villager may legally step onto `(x, y)`:
-/// strictly passable on foot (never open water/mountain) AND never standing on a solid
-/// `TimberPalisade` or `StoneWall` (routing through `Gatehouse` tiles instead!).
+/// strictly passable on foot (never open water/mountain; `TerrainKind::River` ONLY walkable if bridged!),
+/// AND never standing on a solid `TimberPalisade`/`StoneWall`/`TimberTower`/`Watchtower`
+/// (routing through `Gatehouse` / `TimberGate` tiles instead!).
 #[inline]
 pub fn is_walkable_villager_tile(world: &SimWorld, x: u16, y: u16) -> bool {
     if !crate::topology::is_passable_on_foot(world, x, y) {
         return false;
     }
-    let wall = world.tile(x, y).wall;
-    !matches!(wall, WallKind::TimberPalisade | WallKind::StoneWall)
+    let tile = world.tile(x, y);
+    if tile.terrain == TerrainKind::River
+        && tile.road == crate::types::RoadTier::None
+        && !matches!(
+            tile.bridge,
+            crate::types::BridgeMaterial::Timber | crate::types::BridgeMaterial::StoneArch
+        )
+    {
+        return false;
+    }
+    !matches!(
+        tile.wall,
+        WallKind::TimberPalisade | WallKind::StoneWall | WallKind::TimberTower | WallKind::Watchtower
+    )
+}
+
+/// Finds the nearest dry walkable villager tile toward `town_center` if a villager is stranded on
+/// an unbridged river or newly built wall tile.
+fn nearest_dry_villager_tile(world: &SimWorld, pos: (u16, u16), town_center: (u16, u16)) -> (u16, u16) {
+    if is_walkable_villager_tile(world, pos.0, pos.1) {
+        return pos;
+    }
+    for r in 1i32..=4 {
+        let mut best: Option<(u32, (u16, u16))> = None;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs() != r && dy.abs() != r {
+                    continue;
+                }
+                let nx = pos.0 as i32 + dx;
+                let ny = pos.1 as i32 + dy;
+                if world.in_bounds(nx, ny) {
+                    let cand = (nx as u16, ny as u16);
+                    if is_walkable_villager_tile(world, cand.0, cand.1) {
+                        let d2 = (cand.0.abs_diff(town_center.0) as u32).pow(2)
+                            + (cand.1.abs_diff(town_center.1) as u32).pow(2);
+                        if best.is_none_or(|(bd, _)| d2 < bd) {
+                            best = Some((d2, cand));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, c)) = best {
+            return c;
+        }
+    }
+    if is_walkable_villager_tile(world, town_center.0, town_center.1) {
+        town_center
+    } else {
+        pos
+    }
 }
 
 /// Deterministic lightweight integer hash for visual-only movement/wildlife steering
@@ -506,17 +557,22 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
             continue;
         }
 
-        // Snap cleanly if authoritatively moved > 6 tiles away (e.g., emigration / load)
+        // Snap cleanly if authoritatively moved > 8 tiles away (e.g., emigration / load)
         let dx_auth = (cur_tile.0 as f32 + 0.5) - world.people[idx].vis.x;
         let dy_auth = (cur_tile.1 as f32 + 0.5) - world.people[idx].vis.y;
-        if dx_auth * dx_auth + dy_auth * dy_auth > 36.0 {
+        if dx_auth * dx_auth + dy_auth * dy_auth > 64.0 {
             let ox = world.people[idx].vis.lane_ox;
             let oy = world.people[idx].vis.lane_oy;
-            world.people[idx].vis.x = cur_tile.0 as f32 + 0.5 + ox;
-            world.people[idx].vis.y = cur_tile.1 as f32 + 0.5 + oy;
+            let safe = nearest_dry_villager_tile(
+                world,
+                cur_tile,
+                town_centers.get(home_town.index()).copied().unwrap_or(cur_tile),
+            );
+            world.people[idx].vis.x = safe.0 as f32 + 0.5 + ox;
+            world.people[idx].vis.y = safe.1 as f32 + 0.5 + oy;
             world.people[idx].vis.waypoints.clear();
             world.people[idx].vis.vis_goal = None;
-            world.people[idx].vis.last_auth_tile = cur_tile;
+            world.people[idx].vis.last_auth_tile = safe;
         } else if cur_tile != world.people[idx].vis.last_auth_tile {
             // Re-anchor visual goal when the authoritative sim step moves the person
             world.people[idx].vis.last_auth_tile = cur_tile;
@@ -1279,6 +1335,48 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
         }
 
         let mut to_banish: Vec<PersonId> = Vec::new();
+        // Ensure towns with pop >= 12 or a Guardhouse maintain 1..=3 active Watchmen patrolling gates & walls!
+        if phase == DayPhase::Dawn && world.clock.day_in_season == 1 && (res_len >= 12 || guardhouse_b.is_some()) {
+            let target_watch = if guardhouse_b.is_some() || res_len >= 32 { 3 } else { 1 };
+            let mut cur_watch = 0usize;
+            for r_i in 0..res_len {
+                let pid = world.towns[t_idx].residents[r_i];
+                if world.people.get(pid.index()).is_some_and(|p| {
+                    p.alive
+                        && matches!(
+                            p.role,
+                            SocialRole::Commoner {
+                                work: CommonerWork::Watchman
+                            }
+                        )
+                }) {
+                    cur_watch += 1;
+                }
+            }
+            if cur_watch < target_watch {
+                let mut need_w = target_watch - cur_watch;
+                for r_i in 0..res_len {
+                    if need_w == 0 {
+                        break;
+                    }
+                    let pid = world.towns[t_idx].residents[r_i];
+                    if let Some(p) = world.people.get_mut(pid.index()) {
+                        if p.alive
+                            && p.age >= 16
+                            && !p.occupation_locked
+                            && matches!(p.activity, ActivityMode::InTown { .. })
+                            && matches!(p.role, SocialRole::Commoner { work } if work != CommonerWork::Watchman)
+                            && (p.skills.combat >= 22 || p.mind.brave_vs_cautious >= 0)
+                        {
+                            p.role = SocialRole::Commoner {
+                                work: CommonerWork::Watchman,
+                            };
+                            need_w -= 1;
+                        }
+                    }
+                }
+            }
+        }
         for r_i in 0..res_len {
             let pid = world.towns[t_idx].residents[r_i];
             let Some((
@@ -1327,11 +1425,20 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
             if !alive || !in_town {
                 continue;
             }
-            // Guard: an exiled person must NEVER operate inside the town that banished them
-            if exiled_from == Some(town_id) {
+            // Guard: an exiled person OR OutcastKind::Outlaw must NEVER operate inside a town (`outlaw_inside_town == 0`)!
+            if exiled_from == Some(town_id)
+                || matches!(
+                    role,
+                    SocialRole::Outcast {
+                        kind: crate::types::OutcastKind::Outlaw
+                    }
+                )
+            {
                 to_banish.push(pid);
                 continue;
             }
+            // Immediately recover any villager stranded on an unbridged river or newly built solid wall!
+            let cur_tile = nearest_dry_villager_tile(world, cur_tile, center);
 
             // Individual home tile (`home_property`, distinct dwelling, OR distinct ring tile r=1..2 around campfire!)
             let home_tile = home_prop

@@ -352,7 +352,7 @@ pub fn render_world(
                     }),
                     MapMode::Trade => Some(rgb_to_rgba(economy_heat_rgb(vis.econ_score), 106)),
                     MapMode::Unrest => {
-                        let col = unrest_heat_rgb(vis.unrest, vis.in_crisis, vis.has_plague);
+                        let col = unrest_heat_rgb_ext(vis.unrest, vis.in_crisis, vis.has_plague);
                         Some(rgb_to_rgba(col, if vis.in_crisis || vis.has_plague { 132 } else { 92 }))
                     }
                 };
@@ -437,8 +437,38 @@ pub fn render_world(
         }
     }
 
-    // Trade Map Mode: Land & Sea Trade Route Lines with Directional Arrows!
+    // Trade Map Mode: Prosperity Halos + Bold Land & Sea Trade Route Lines with Directional Arrows!
     if opts.map_mode == MapMode::Trade {
+        for town in &world.towns {
+            if !town.alive {
+                continue;
+            }
+            let vis = &town_vis[town.id.index()];
+            let rgb = economy_heat_rgb(vis.econ_score);
+            let r_tiles = 5 + ((vis.econ_score as i32) * 3) / 100; // radius 5..=8 tiles
+            let cx = town.center.0 as i32;
+            let cy = town.center.1 as i32;
+            let r2 = r_tiles * r_tiles;
+            for ty in (cy - r_tiles).max(min_ty)..=(cy + r_tiles).min(max_ty - 1) {
+                let dy = ty - cy;
+                let sy0 = tile_screen_y(ty);
+                let sh = (tile_screen_y(ty + 1) - sy0).max(1);
+                for tx in (cx - r_tiles).max(min_tx)..=(cx + r_tiles).min(max_tx - 1) {
+                    let dx = tx - cx;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > r2 {
+                        continue;
+                    }
+                    let sx0 = tile_screen_x(tx);
+                    let sw = (tile_screen_x(tx + 1) - sx0).max(1);
+                    let falloff = 1.0 - (d2 as f32 / r2 as f32);
+                    let a = (falloff * 78.0).round() as u8;
+                    if a >= 8 {
+                        buf.fill_rect_blend(sx0, sy0, sw, sh, rgb_to_rgba(rgb, a));
+                    }
+                }
+            }
+        }
         draw_trade_routes_overlay(&mut buf, world, cam, out_w, out_h, opts.anim_time_secs);
     }
 
@@ -470,6 +500,23 @@ pub fn render_world(
                     WallKind::TimberPalisade => {
                         let mask = wall_cardinal_mask(world, tx as u16, ty as u16);
                         buf.blit_sprite_exact(&tiles.palisades[mask as usize], sx0, sy0, sw, sh);
+                        // Thicken vertical (N/S) palisade segments to solid 6–7px logs matching E/W walls!
+                        if (mask & (MASK_N | MASK_S)) != 0 {
+                            let lw = (6.5 * zoom).round().max(3.0) as i32;
+                            let lx = sx0 + (sw - lw) / 2;
+                            let ly0 = if (mask & MASK_N) != 0 { sy0 } else { sy0 + sh / 4 };
+                            let ly1 = if (mask & MASK_S) != 0 { sy1 } else { sy1 - sh / 5 };
+                            let lh = (ly1 - ly0).max(2);
+                            buf.fill_rect_blend(lx - 1, ly0, lw + 2, lh, OUTLINE_DARK);
+                            buf.fill_rect_blend(lx, ly0, lw, lh, [126, 84, 46, 255]);
+                            if lw >= 3 {
+                                buf.fill_rect_blend(lx + 1, ly0, 1, lh, [164, 116, 66, 255]);
+                                buf.fill_rect_blend(lx + lw - 1, ly0, 1, lh, [86, 56, 32, 255]);
+                            }
+                            if lw >= 5 {
+                                buf.fill_rect_blend(lx + lw / 2, ly0, 1, lh, [152, 106, 58, 255]);
+                            }
+                        }
                         // Wooden corner watchtower cap + realm-colored pennant on palisade corners!
                         let is_corner = (mask & (MASK_N | MASK_S)) != 0 && (mask & (MASK_E | MASK_W)) != 0;
                         if is_corner && !is_atlas {
@@ -487,9 +534,57 @@ pub fn render_world(
                             buf.fill_rect_blend(px + 1, py - 2 + wave, (4.0 * zoom).round().max(2.0) as i32, (2.5 * zoom).round().max(1.0) as i32, rgb_to_rgba(flag_rgb, 255));
                         }
                     }
+                    WallKind::TimberGate => {
+                        let gs = if locked {
+                            &sprites.timber_gate_locked
+                        } else {
+                            &sprites.timber_gate_open
+                        };
+                        buf.blit_sprite_exact(gs, sx0, sy0, sw, sh);
+                        if lit {
+                            lights.push(LightEmitter {
+                                sx: sx0 + sw / 2,
+                                sy: sy0 + sh / 2,
+                                radius_px: tile_px * 1.9,
+                                rgb: [255, 178, 76],
+                                intensity: 0.52 * flicker,
+                            });
+                        }
+                    }
+                    WallKind::TimberTower => {
+                        buf.blit_sprite_exact(&sprites.timber_tower, sx0, sy0, sw, sh);
+                        // Waving realm pennant atop wooden watchtower mast
+                        let fx = sx0 + ((9.0 * zoom).round() as i32);
+                        let fy = sy0 + ((1.0 * zoom).round() as i32);
+                        let fw = (4.0 * zoom).round().max(2.0) as i32;
+                        let fh = (2.5 * zoom).round().max(1.0) as i32;
+                        let wave = if (anim_frame == 0) ^ ((tx + ty) & 1 == 0) { 0 } else { 1 };
+                        buf.fill_rect_blend(fx, fy + wave, fw, fh, rgb_to_rgba(flag_rgb, 255));
+                        buf.fill_rect_blend(fx, fy + wave, fw, 1, rgb_to_rgba(lighten(flag_rgb, 0.25), 255));
+                    }
                     WallKind::StoneWall => {
                         let mask = wall_cardinal_mask(world, tx as u16, ty as u16);
                         buf.blit_sprite_exact(&tiles.stone_walls[mask as usize], sx0, sy0, sw, sh);
+                        // Thicken vertical (N/S) stone masonry segments to solid 6–7px matching E/W walls!
+                        if (mask & (MASK_N | MASK_S)) != 0 {
+                            let mw = (6.5 * zoom).round().max(3.0) as i32;
+                            let mx = sx0 + (sw - mw) / 2;
+                            let my0 = if (mask & MASK_N) != 0 { sy0 } else { sy0 + sh / 5 };
+                            let my1 = if (mask & MASK_S) != 0 { sy1 } else { sy1 - sh / 5 };
+                            let mh = (my1 - my0).max(2);
+                            buf.fill_rect_blend(mx - 1, my0, mw + 2, mh, OUTLINE_DARK);
+                            buf.fill_rect_blend(mx, my0, mw, mh, [154, 162, 174, 255]);
+                            if mw >= 3 {
+                                buf.fill_rect_blend(mx, my0, 1, mh, [196, 204, 214, 255]);
+                                buf.fill_rect_blend(mx + mw - 1, my0, 1, mh, [104, 112, 126, 255]);
+                            }
+                            let course_step = (4.0 * zoom).round().max(3.0) as i32;
+                            let mut cy_m = my0 + course_step;
+                            while cy_m < my1 - 1 {
+                                buf.fill_rect_blend(mx, cy_m, mw, 1, [96, 102, 114, 210]);
+                                cy_m += course_step;
+                            }
+                        }
                     }
                     WallKind::Watchtower => {
                         buf.blit_sprite_exact(&tiles.watchtower, sx0, sy0, sw, sh);
@@ -783,17 +878,20 @@ pub fn render_world(
             }
         }
 
-        // Prowling forest wolves near deepwoods/tundra edges
+        // Prowling forest wolves near deepwoods/tundra edges (crisp pixel-art Forest Wolf sprite!)
         for wolf in &world.ambient_life.predators {
             let wx_s = ((wolf.x - cam.center_x) * tile_px + half_w).round() as i32;
             let wy_s = ((wolf.y - cam.center_y) * tile_px + half_h).round() as i32;
-            if wx_s >= -16 && wx_s < out_w as i32 + 16 && wy_s >= -16 && wy_s < out_h as i32 + 16 {
-                let ww = (4.2 * zoom).round().max(3.0) as i32;
-                let wh = (2.4 * zoom).round().max(2.0) as i32;
-                buf.fill_rect_blend(wx_s - ww / 2 - 1, wy_s - wh / 2 - 1, ww + 2, wh + 2, OUTLINE_DARK);
-                buf.fill_rect_blend(wx_s - ww / 2, wy_s - wh / 2, ww, wh, [104, 108, 118, 255]);
-                let ex = if wolf.facing_left { wx_s - ww / 2 } else { wx_s + ww / 2 - 1 };
-                buf.blend_pixel_i32(ex, wy_s - wh / 2, [238, 198, 72, 255]);
+            if wx_s >= -24 && wx_s < out_w as i32 + 24 && wy_s >= -24 && wy_s < out_h as i32 + 24 {
+                let sz = (12.0 * zoom).round().max(8.0) as i32;
+                buf.blit_sprite_exact_flip(
+                    &sprites.wolf,
+                    wx_s - sz / 2,
+                    wy_s - sz * 2 / 3,
+                    sz,
+                    sz,
+                    wolf.facing_left,
+                );
             }
         }
 
@@ -943,6 +1041,10 @@ pub fn render_world(
             let sw = (tile_screen_x(stx + 1) - smx).max(1);
             let sh = (tile_screen_y(sty + 1) - smy).max(1);
 
+            // Siege camp tents flanking the besieging position outside the walls
+            let tent_x = tile_screen_x((stx - 1).max(0));
+            let tent_y = tile_screen_y((sty + 1).min(world.height as i32 - 1));
+            buf.blit_sprite_exact(&sprites.tent_mercenary, tent_x, tent_y, sw, sh);
             if siege.has_engines {
                 let trx = tile_screen_x((stx - 1).max(0));
                 buf.blit_sprite_anchored_nearest(&sprites.siege_trebuchet, trx, smy, zoom);
@@ -1341,6 +1443,66 @@ pub fn render_world(
         );
     }
 
+    // 4k. Environmental Hazard Overlays: Shimmering Blue River Floodwater & Green Plague Miasma
+    if !is_atlas {
+        // Active RiverFlood shimmering blue floodwater along riverbanks in affected regions/towns
+        for hazard in &world.climate.active_hazards {
+            if hazard.kind != genesis_sim::HazardKind::RiverFlood {
+                continue;
+            }
+            let shimmer = ((opts.anim_time_secs * 3.0).sin() * 14.0).round() as i32;
+            let flood_a = (84 + shimmer).clamp(58, 118) as u8;
+            for ty in min_ty..max_ty {
+                let sy0 = tile_screen_y(ty);
+                let sh = (tile_screen_y(ty + 1) - sy0).max(1);
+                for tx in min_tx..max_tx {
+                    let tile = world.tile(tx as u16, ty as u16);
+                    if tile.terrain.is_water() || tile.has_levee {
+                        continue;
+                    }
+                    let matches_loc = tile.region_id == hazard.region_id
+                        || hazard.town_id.is_some_and(|tid| tile.owner_town == Some(tid));
+                    if !matches_loc {
+                        continue;
+                    }
+                    let adj_river = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dy)| {
+                        world.in_bounds(tx + dx, ty + dy)
+                            && world.tile((tx + dx) as u16, (ty + dy) as u16).terrain == TerrainKind::River
+                    });
+                    if adj_river {
+                        let sx0 = tile_screen_x(tx);
+                        let sw = (tile_screen_x(tx + 1) - sx0).max(1);
+                        buf.fill_rect_blend(sx0, sy0, sw, sh, [64, 152, 232, flood_a]);
+                        let wy = sy0 + (((opts.anim_time_secs * 10.0) as i32 + tx * 3) % sh.max(1));
+                        buf.fill_rect_blend(sx0 + sw / 5, wy, (sw * 3 / 5).max(2), 1, [192, 232, 255, 160]);
+                    }
+                }
+            }
+        }
+
+        // Subtle green plague miasma puffs drifting over plagued towns
+        for town in &world.towns {
+            if !town.alive || town.plague_id.is_none() {
+                continue;
+            }
+            let (tcx, tcy) = (town.center.0 as i32, town.center.1 as i32);
+            if tcx + 5 < min_tx || tcx - 5 >= max_tx || tcy + 5 < min_ty || tcy - 5 >= max_ty {
+                continue;
+            }
+            let base_x = tile_screen_x(tcx) + (tile_px * 0.5).round() as i32;
+            let base_y = tile_screen_y(tcy) + (tile_px * 0.5).round() as i32;
+            for k in 0..5 {
+                let ang = opts.anim_time_secs * 0.7 + k as f32 * 1.256;
+                let drift_r = (tile_px * (1.2 + (k % 2) as f32 * 0.9)) as f32;
+                let mx = base_x + (ang.cos() * drift_r).round() as i32;
+                let my = base_y + (ang.sin() * drift_r * 0.7).round() as i32
+                    - (((opts.anim_time_secs * 8.0 + k as f32 * 9.0) as i32) % (12.0 * zoom).round().max(4.0) as i32);
+                let sz = (7.0 * zoom).round().max(4.0) as i32;
+                buf.fill_rect_blend(mx - sz / 2, my - sz / 2, sz, sz, [104, 198, 92, 76]);
+            }
+        }
+    }
+
     // ========================================================================
     // PASS 5: Optional Fog of War + Time-of-Day Ambient Tint + Additive Circular Torchlight
     // ========================================================================
@@ -1443,7 +1605,7 @@ pub fn render_minimap_base(
                         MapMode::Faiths => Some((vis.faith_rgb.unwrap_or([132, 138, 150]), 0.62)),
                         MapMode::Trade => Some((economy_heat_rgb(vis.econ_score), 0.62)),
                         MapMode::Unrest => Some((
-                            unrest_heat_rgb(vis.unrest, vis.in_crisis, vis.has_plague),
+                            unrest_heat_rgb_ext(vis.unrest, vis.in_crisis, vis.has_plague),
                             if vis.in_crisis { 0.72 } else { 0.55 },
                         )),
                     };
@@ -1454,6 +1616,85 @@ pub fn render_minimap_base(
             }
 
             buf.set_pixel_rgb(px, py, rgb);
+        }
+    }
+
+    // Minimap Trade Mode: Prosperity halos + bold gold land / cyan sea trade route lines!
+    if map_mode == MapMode::Trade && world.width > 0 && world.height > 0 {
+        let to_mm = |tx: u16, ty: u16| -> (i32, i32) {
+            (
+                ((tx as u32 * out_w) / world.width.max(1) as u32).min(out_w - 1) as i32,
+                ((ty as u32 * out_h) / world.height.max(1) as u32).min(out_h - 1) as i32,
+            )
+        };
+        for town in &world.towns {
+            if !town.alive {
+                continue;
+            }
+            let vis = &town_vis[town.id.index()];
+            let rgb = economy_heat_rgb(vis.econ_score);
+            let (mx, my) = to_mm(town.center.0, town.center.1);
+            let r = (3 + (vis.econ_score as i32) / 30).max(3);
+            buf.fill_rect_blend(mx - r, my - r, r * 2 + 1, r * 2 + 1, rgb_to_rgba(rgb, 88));
+        }
+        let draw_mm_dash = |buf: &mut RgbaBuffer, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4]| {
+            let dx = (x1 - x0) as f32;
+            let dy = (y1 - y0) as f32;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < 1.0 {
+                return;
+            }
+            let steps = d.ceil() as i32;
+            for i in 0..=steps {
+                if (i % 5) < 3 {
+                    let px = (x0 as f32 + dx * (i as f32 / d)).round() as i32;
+                    let py = (y0 as f32 + dy * (i as f32 / d)).round() as i32;
+                    buf.fill_rect_blend(px, py, 2, 2, col);
+                }
+            }
+        };
+        for town in &world.towns {
+            if !town.alive {
+                continue;
+            }
+            let (x0, y0) = to_mm(town.center.0, town.center.1);
+            for &partner_id in &town.trade_partners {
+                if partner_id.0 <= town.id.0 {
+                    continue;
+                }
+                if let Some(other) = world.town(partner_id) {
+                    if !other.alive {
+                        continue;
+                    }
+                    let (x1, y1) = to_mm(other.center.0, other.center.1);
+                    let col = if town.landmass_id == other.landmass_id {
+                        [248, 210, 84, 220]
+                    } else {
+                        [112, 232, 250, 220]
+                    };
+                    draw_mm_dash(&mut buf, x0, y0, x1, y1, col);
+                }
+            }
+        }
+        for car in &world.caravans {
+            if !car.active {
+                continue;
+            }
+            if let Some(dst) = world.town(if car.returning { car.origin_town } else { car.target_town }) {
+                let (x0, y0) = to_mm(car.tile.0, car.tile.1);
+                let (x1, y1) = to_mm(dst.center.0, dst.center.1);
+                draw_mm_dash(&mut buf, x0, y0, x1, y1, [255, 226, 98, 235]);
+            }
+        }
+        for ship in &world.ships {
+            if !ship.active || ship.kind != ShipKind::TradeCog {
+                continue;
+            }
+            if let Some(dst) = ship.target_town.and_then(|id| world.town(id)) {
+                let (x0, y0) = to_mm(ship.tile.0, ship.tile.1);
+                let (x1, y1) = to_mm(dst.center.0, dst.center.1);
+                draw_mm_dash(&mut buf, x0, y0, x1, y1, [124, 240, 255, 235]);
+            }
         }
     }
 
@@ -1948,8 +2189,9 @@ fn find_adjacent_water_tile(world: &SimWorld, x: u16, y: u16) -> Option<(u16, u1
     None
 }
 
-fn economy_heat_rgb(score: u8) -> [u8; 3] {
-    match score {
+/// Shared exact RGB ramp for Trade / Economy prosperity heat (used by Main Map, Minimap, and HUD Legend!).
+pub fn economy_heat_rgb(econ_score: u8) -> [u8; 3] {
+    match econ_score {
         0..=19 => [210, 56, 60],   // Ruined crimson
         20..=34 => [232, 98, 64],  // Crisis orange-red
         35..=49 => [234, 174, 72], // Struggling amber
@@ -1959,7 +2201,13 @@ fn economy_heat_rgb(score: u8) -> [u8; 3] {
     }
 }
 
-fn unrest_heat_rgb(unrest: u8, in_crisis: bool, has_plague: bool) -> [u8; 3] {
+/// Shared exact RGB ramp for Unrest & Plague heat (used by Main Map, Minimap, and HUD Legend!).
+pub fn unrest_heat_rgb(unrest: u8, has_plague: bool) -> [u8; 3] {
+    unrest_heat_rgb_ext(unrest, unrest >= 65, has_plague)
+}
+
+#[inline]
+fn unrest_heat_rgb_ext(unrest: u8, in_crisis: bool, has_plague: bool) -> [u8; 3] {
     if has_plague {
         return [168, 92, 224]; // Plague violet-purple alert
     }
@@ -2117,8 +2365,7 @@ fn draw_dashed_arrow_segment(
         if ((i - dash_phase).rem_euclid(10)) < 6 {
             let px = (x0 as f32 + ux * i as f32).round() as i32;
             let py = (y0 as f32 + uy * i as f32).round() as i32;
-            buf.blend_pixel_i32(px, py, rgba);
-            buf.blend_pixel_i32(px + 1, py, rgba);
+            buf.fill_rect_blend(px - 1, py - 1, 3, 3, rgba);
         }
     }
     // Draw crisp directional chevron arrowhead at midpoint
@@ -2242,23 +2489,33 @@ fn draw_visual_scene_fx(
 
     match scene.kind {
         VisualSceneKind::FieldClash => {
+            // Pulsing battle ring (clearly visible on both land AND sea tiles for naval clashes!)
+            let pulse_r = ((8.5 + (phase * 0.8).sin().abs() * 3.0) * s).round() as i32;
+            buf.stroke_rect_blend(cx - pulse_r, cy - pulse_r, pulse_r * 2, pulse_r * 2, [248, 86, 72, 210]);
+            buf.stroke_rect_blend(cx - pulse_r + 1, cy - pulse_r + 1, pulse_r * 2 - 2, pulse_r * 2 - 2, [255, 224, 96, 175]);
+
             let puff_r = (6.0 * s).round() as i32;
             let dx = (phase.sin() * 3.0 * s).round() as i32;
             buf.fill_rect_blend(cx - puff_r + dx, cy - 2, puff_r, puff_r / 2 + 2, [196, 184, 158, 135]);
             buf.fill_rect_blend(cx - dx, cy - puff_r / 2, puff_r, puff_r / 2 + 2, [168, 158, 138, 125]);
-            for k in 0..4 {
-                let ang = phase + (k as f32) * 1.57;
-                let spx = cx + (ang.cos() * 6.5 * s).round() as i32;
-                let spy = cy + (ang.sin() * 5.0 * s).round() as i32;
-                buf.fill_rect_blend(spx, spy, 2, 2, [255, 224, 108, 240]);
+            // Bright clash sparks
+            for k in 0..6 {
+                let ang = phase + (k as f32) * 1.047;
+                let spx = cx + (ang.cos() * 7.5 * s).round() as i32;
+                let spy = cy + (ang.sin() * 6.0 * s).round() as i32;
+                buf.fill_rect_blend(spx, spy, 2, 2, [255, 234, 122, 245]);
             }
+            // Bold crossed golden-steel swords emblem above the clash
             let by = cy - (11.0 * s).round() as i32;
-            buf.fill_rect_blend(cx - 5, by - 4, 11, 9, [27, 32, 45, 220]);
-            buf.stroke_rect_blend(cx - 5, by - 4, 11, 9, [238, 96, 86, 255]);
-            for i in -2..=2 {
-                buf.blend_pixel_i32(cx + i, by + i, [242, 246, 255, 255]);
-                buf.blend_pixel_i32(cx + i, by - i, [242, 246, 255, 255]);
+            buf.fill_rect_blend(cx - 7, by - 6, 15, 13, [27, 32, 45, 235]);
+            buf.stroke_rect_blend(cx - 7, by - 6, 15, 13, [246, 198, 76, 255]);
+            for i in -4..=4 {
+                buf.fill_rect_blend(cx + i, by + i, 2, 2, [242, 246, 255, 255]);
+                buf.fill_rect_blend(cx + i, by - i, 2, 2, [242, 246, 255, 255]);
             }
+            // Golden hilts
+            buf.fill_rect_blend(cx - 5, by + 3, 3, 2, [248, 206, 72, 255]);
+            buf.fill_rect_blend(cx + 3, by + 3, 3, 2, [248, 206, 72, 255]);
         }
         VisualSceneKind::SiegeAssault => {
             let sx0 = cx - (tile_px * 0.5).round() as i32;
@@ -2772,6 +3029,61 @@ impl RgbaBuffer {
     /// Blits a `Sprite` using exact pixel-snapped nearest-neighbor scaling into `(dx, dy, dw, dh)`.
     pub fn blit_sprite_exact(&mut self, sp: &Sprite, dx: i32, dy: i32, dw: i32, dh: i32) {
         self.blit_raw_nearest(&sp.pixels, sp.w as i32, sp.h as i32, dx, dy, dw, dh);
+    }
+
+    /// Blits a `Sprite` with optional horizontal flip into `(dx, dy, dw, dh)`.
+    pub fn blit_sprite_exact_flip(
+        &mut self,
+        sp: &Sprite,
+        dx: i32,
+        dy: i32,
+        dw: i32,
+        dh: i32,
+        flip_x: bool,
+    ) {
+        if !flip_x {
+            self.blit_raw_nearest(&sp.pixels, sp.w as i32, sp.h as i32, dx, dy, dw, dh);
+            return;
+        }
+        let sw = sp.w as i32;
+        let sh = sp.h as i32;
+        if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 {
+            return;
+        }
+        let x0 = dx.max(0);
+        let y0 = dy.max(0);
+        let x1 = (dx + dw).min(self.width as i32);
+        let y1 = (dy + dh).min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let dst_stride = self.width as usize;
+        let src_stride = sw as usize;
+        for py in y0..y1 {
+            let sy = (((py - dy) * sh) / dh).clamp(0, sh - 1) as usize;
+            let src_row = sy * src_stride;
+            let dst_row = (py as usize) * dst_stride;
+            for px in x0..x1 {
+                let raw_sx = (((px - dx) * sw) / dw).clamp(0, sw - 1);
+                let sx = (sw - 1 - raw_sx) as usize;
+                let s_idx = (src_row + sx) * 4;
+                let sa = sp.pixels[s_idx + 3];
+                if sa == 0 {
+                    continue;
+                }
+                let d_idx = (dst_row + px as usize) * 4;
+                if sa == 255 {
+                    self.pixels[d_idx..d_idx + 4].copy_from_slice(&sp.pixels[s_idx..s_idx + 4]);
+                } else {
+                    let a = sa as u32;
+                    let ia = 255 - a;
+                    self.pixels[d_idx] = ((sp.pixels[s_idx] as u32 * a + self.pixels[d_idx] as u32 * ia) / 255) as u8;
+                    self.pixels[d_idx + 1] = ((sp.pixels[s_idx + 1] as u32 * a + self.pixels[d_idx + 1] as u32 * ia) / 255) as u8;
+                    self.pixels[d_idx + 2] = ((sp.pixels[s_idx + 2] as u32 * a + self.pixels[d_idx + 2] as u32 * ia) / 255) as u8;
+                    self.pixels[d_idx + 3] = 255;
+                }
+            }
+        }
     }
 
     /// Blits an anchored sprite (including multi-tile Grand Monuments & Mythic Sites!)

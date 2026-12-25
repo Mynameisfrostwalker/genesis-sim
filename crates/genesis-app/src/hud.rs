@@ -172,17 +172,34 @@ pub fn draw_top_bar(app: &mut GenesisApp, ctx: &egui::Context) {
                         });
                     }
 
-                    // Prayers button with live unanswered badge
+                    // Prayers button with live unanswered badge + Divine Favour & Aspect
                     let pending_prayers = app
                         .world
                         .prayers
                         .iter()
                         .filter(|p| p.answered.is_none())
                         .count();
-                    let prayer_text = if pending_prayers > 0 {
-                        format!("Prayers ({})", pending_prayers)
+                    let aspect_lbl = match app.world.divine_aspect {
+                        genesis_sim::DivineAspect::Merciful => "Merciful",
+                        genesis_sim::DivineAspect::Wrathful => "Wrathful",
+                        genesis_sim::DivineAspect::Arcane => "Arcane",
+                    };
+                    let prayer_text = if compact_mode {
+                        if pending_prayers > 0 {
+                            format!("Pray ({}) · {}", pending_prayers, app.world.divine_favour)
+                        } else {
+                            format!("Pray · {}", app.world.divine_favour)
+                        }
+                    } else if pending_prayers > 0 {
+                        format!(
+                            "Prayers ({}) · Favour {} ({})",
+                            pending_prayers, app.world.divine_favour, aspect_lbl
+                        )
                     } else {
-                        "Prayers".to_string()
+                        format!(
+                            "Prayers · Favour {} ({})",
+                            app.world.divine_favour, aspect_lbl
+                        )
                     };
                     if ui
                         .add(theme::gold_button(
@@ -577,7 +594,7 @@ fn draw_watchlist_chip(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rect) 
             theme::hud_bar_frame().show(ui, |ui| {
                 ui.set_max_width(210.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("* Watchlist ({})", pins.len())).color(theme::GOLD).strong().size(11.5));
+                    ui.label(RichText::new(format!("★ Watchlist ({})", pins.len())).color(theme::GOLD).strong().size(11.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let toggle = if app.watchlist_collapsed { "+" } else { "-" };
                         if ui.small_button(toggle).clicked() {
@@ -663,109 +680,157 @@ fn draw_bottom_left_panel(app: &mut GenesisApp, ctx: &egui::Context, _canvas: Re
     let minimap_w: u32 = 216;
     let minimap_h: u32 = 152;
 
-    // 1. Separate floating area for Region Readout + Map-Mode Legend anchored cleanly ABOVE the fixed minimap!
-    //    Separating this guarantees the Minimap NEVER shifts/jitters when region text or legend toggles.
+    // 1. Independent fixed-anchor Region Readout (hovering under the legend NEVER shifts/flickers the legend!)
     let show_legend = !modal_blocking && app.opts.map_mode != ArtMapMode::Terrain;
     let show_region = !modal_blocking && app.hovered_region_name.is_some();
-    if show_legend || show_region {
-        egui::Area::new(egui::Id::new("bottom_left_legend_and_region"))
+    let mut jump_town: Option<genesis_sim::TownId> = None;
+
+    if show_region {
+        if let Some(region_name) = app.hovered_region_name.clone() {
+            egui::Area::new(egui::Id::new("bottom_left_region_readout"))
+                .order(Order::Middle)
+                .movable(false)
+                .anchor(Align2::LEFT_BOTTOM, Vec2::new(8.0, -238.0))
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(20, 24, 36, 232))
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_GOLD))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_width(minimap_w as f32);
+                            ui.label(RichText::new(region_name).color(theme::GOLD_BRIGHT).size(11.5));
+                        });
+                });
+        }
+    }
+
+    // 1b. Independent fixed-anchor Clickable Map-Mode Legend (`max_height = 195.0` so all 6 Trade lines fit unclipped!)
+    app.legend_rect = None;
+    if show_legend {
+        let resp = egui::Area::new(egui::Id::new("bottom_left_legend_only"))
             .order(Order::Middle)
             .movable(false)
-            .anchor(Align2::LEFT_BOTTOM, Vec2::new(8.0, -238.0))
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(8.0, -268.0))
             .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    if show_legend {
-                        theme::hud_bar_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
-                            ui.set_width(minimap_w as f32 + 4.0);
-                            ui.label(
-                                RichText::new(format!("{} Legend", map_mode_label(app.opts.map_mode)))
-                                    .color(theme::GOLD)
-                                    .strong()
-                                    .size(11.5),
-                            );
-                            ui.separator();
-                            egui::ScrollArea::vertical()
-                                .id_salt(("map_mode_legend_scroll", app.opts.map_mode as u8))
-                                .max_height(124.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| match app.opts.map_mode {
-                                    ArtMapMode::Realms => {
-                                        // STRICT Realms legend filter: ONLY living independent top-level realms holding >= 1 living town!
-                                        let mut realm_counts: std::collections::BTreeMap<genesis_sim::TitleId, usize> =
-                                            std::collections::BTreeMap::new();
-                                        for town in &app.world.towns {
-                                            if !town.alive {
-                                                continue;
-                                            }
-                                            let top = titles::top_liege(&app.world, town.barony_title);
-                                            *realm_counts.entry(top).or_insert(0) += 1;
-                                        }
-                                        let mut sorted: Vec<(genesis_sim::TitleId, usize)> = realm_counts.into_iter().collect();
-                                        sorted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                theme::hud_bar_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
+                    ui.set_width(minimap_w as f32 + 4.0);
+                    ui.label(
+                        RichText::new(format!("{} Legend", map_mode_label(app.opts.map_mode)))
+                            .color(theme::GOLD)
+                            .strong()
+                            .size(11.5),
+                    );
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt(("map_mode_legend_scroll", app.opts.map_mode as u8))
+                        .max_height(195.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| match app.opts.map_mode {
+                            ArtMapMode::Realms => {
+                                let mut realm_counts: std::collections::BTreeMap<genesis_sim::TitleId, (usize, Option<genesis_sim::TownId>)> =
+                                    std::collections::BTreeMap::new();
+                                for town in &app.world.towns {
+                                    if !town.alive {
+                                        continue;
+                                    }
+                                    let top = titles::top_liege(&app.world, town.barony_title);
+                                    let entry = realm_counts.entry(top).or_insert((0, None));
+                                    entry.0 += 1;
+                                    if entry.1.is_none() {
+                                        entry.1 = Some(town.id);
+                                    }
+                                }
+                                let mut sorted: Vec<(genesis_sim::TitleId, usize, Option<genesis_sim::TownId>)> = realm_counts
+                                    .into_iter()
+                                    .map(|(r, (c, t))| (r, c, t))
+                                    .collect();
+                                sorted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
-                                        let mut shown = 0;
-                                        for (rid, town_cnt) in sorted {
-                                            if let Some(t) = app.world.title(rid) {
-                                                if t.dissolved_year.is_none() && t.de_facto_liege.is_none() {
-                                                    let lbl = format!("{} ({})", t.name, town_cnt);
-                                                    legend_swatch(ui, theme::palette_color32(t.color_idx), &lbl);
-                                                    shown += 1;
-                                                }
+                                let mut shown = 0;
+                                for (rid, town_cnt, fallback_tid) in sorted {
+                                    if let Some(t) = app.world.title(rid) {
+                                        if t.dissolved_year.is_none() && t.de_facto_liege.is_none() {
+                                            let lbl = format!("{} ({})", t.name, town_cnt);
+                                            if legend_swatch_clickable(ui, theme::palette_color32(t.color_idx), &lbl) {
+                                                jump_town = t.capital_town.or(fallback_tid);
                                             }
-                                        }
-                                        if shown == 0 {
-                                            ui.label(RichText::new("Independent settlements").color(theme::TEXT_MUTED).size(10.5));
+                                            shown += 1;
                                         }
                                     }
-                                    ArtMapMode::Peoples => {
-                                        for c in &app.world.cultures {
-                                            legend_swatch(ui, theme::palette_color32(c.color_idx), &c.name);
+                                }
+                                if shown == 0 {
+                                    ui.label(RichText::new("Independent settlements").color(theme::TEXT_MUTED).size(10.5));
+                                }
+                            }
+                            ArtMapMode::Peoples => {
+                                for c in &app.world.cultures {
+                                    let target = app.world.towns.iter().find(|t| t.alive && t.culture_id == c.id).map(|t| t.id);
+                                    if legend_swatch_clickable(ui, theme::palette_color32(c.color_idx), &c.name) {
+                                        jump_town = target;
+                                    }
+                                }
+                            }
+                            ArtMapMode::Faiths => {
+                                if app.world.faiths.is_empty() {
+                                    ui.label(RichText::new("Folk shrines (no organized faiths yet)").color(theme::TEXT_MUTED).size(10.5));
+                                } else {
+                                    for f in &app.world.faiths {
+                                        let target = f.holy_site_town.or_else(|| {
+                                            app.world.towns.iter().find(|t| t.alive && t.faith_id == Some(f.id)).map(|t| t.id)
+                                        });
+                                        if legend_swatch_clickable(ui, theme::palette_color32(f.color_idx), &f.name) {
+                                            jump_town = target;
                                         }
                                     }
-                                    ArtMapMode::Faiths => {
-                                        if app.world.faiths.is_empty() {
-                                            ui.label(RichText::new("Folk shrines (no organized faiths yet)").color(theme::TEXT_MUTED).size(10.5));
-                                        } else {
-                                            for f in &app.world.faiths {
-                                                legend_swatch(ui, theme::palette_color32(f.color_idx), &f.name);
-                                            }
-                                        }
+                                }
+                            }
+                            ArtMapMode::Trade => {
+                                let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+                                legend_swatch(ui, rgb(genesis_art::economy_heat_rgb(80)), "Booming / Trade Hub");
+                                legend_swatch(ui, rgb(genesis_art::economy_heat_rgb(60)), "Prosperous");
+                                legend_swatch(ui, rgb(genesis_art::economy_heat_rgb(40)), "Steady");
+                                legend_swatch(ui, rgb(genesis_art::economy_heat_rgb(15)), "Crisis / Blockaded");
+                                legend_swatch(ui, theme::GOLD, "Gold line: land route (caravans)");
+                                legend_swatch(ui, theme::MYTHIC_CYAN, "Cyan line: sea route (merchant ships)");
+                                let mut hubs: Vec<_> = app.world.towns.iter().filter(|t| t.alive).collect();
+                                hubs.sort_by(|a, b| b.economy.score.cmp(&a.economy.score));
+                                for t in hubs.into_iter().take(2) {
+                                    if legend_swatch_clickable(ui, rgb(genesis_art::economy_heat_rgb(t.economy.score)), &format!("Hub: {} ({})", t.name, t.economy.score)) {
+                                        jump_town = Some(t.id);
                                     }
-                                    ArtMapMode::Trade => {
-                                        legend_swatch(ui, theme::GOLD_BRIGHT, "Booming / Trade Hub");
-                                        legend_swatch(ui, theme::GOOD_GREEN, "Prosperous");
-                                        legend_swatch(ui, Color32::from_rgb(120, 175, 220), "Steady");
-                                        legend_swatch(ui, theme::BAD_RED, "Crisis / Blockaded");
-                                        legend_swatch(ui, theme::GOLD, "Gold line: land route (caravans)");
-                                        legend_swatch(ui, theme::MYTHIC_CYAN, "Cyan line: sea route (merchant ships)");
+                                }
+                            }
+                            ArtMapMode::Unrest => {
+                                let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+                                legend_swatch(ui, rgb(genesis_art::unrest_heat_rgb(10, false)), "Calm (0-25)");
+                                legend_swatch(ui, rgb(genesis_art::unrest_heat_rgb(45, false)), "Restless (26-60)");
+                                legend_swatch(ui, rgb(genesis_art::unrest_heat_rgb(75, false)), "Riot / Revolt / Siege");
+                                legend_swatch(ui, rgb(genesis_art::unrest_heat_rgb(40, true)), "Plague Outbreak");
+                                let mut crisis: Vec<_> = app
+                                    .world
+                                    .towns
+                                    .iter()
+                                    .filter(|t| t.alive && (t.unrest >= 30 || t.in_riot || t.in_revolt || t.under_siege.is_some() || t.plague_id.is_some()))
+                                    .collect();
+                                crisis.sort_by(|a, b| b.unrest.cmp(&a.unrest));
+                                for t in crisis.into_iter().take(2) {
+                                    let display_unrest = if t.in_riot || t.in_revolt || t.under_siege.is_some() { t.unrest.max(70) } else { t.unrest };
+                                    let col = rgb(genesis_art::unrest_heat_rgb(display_unrest, t.plague_id.is_some()));
+                                    if legend_swatch_clickable(ui, col, &format!("Alert: {} ({})", t.name, t.unrest)) {
+                                        jump_town = Some(t.id);
                                     }
-                                    ArtMapMode::Unrest => {
-                                        legend_swatch(ui, theme::GOOD_GREEN, "Calm (0-25)");
-                                        legend_swatch(ui, theme::WARN_AMBER, "Restless (26-60)");
-                                        legend_swatch(ui, theme::BAD_RED, "Riot / Revolt / Siege");
-                                        legend_swatch(ui, theme::FAITH_VIOLET, "Plague Outbreak");
-                                    }
-                                    ArtMapMode::Terrain => {}
-                                });
+                                }
+                            }
+                            ArtMapMode::Terrain => {}
                         });
-                        ui.add_space(3.0);
-                    }
-
-                    if show_region {
-                        if let Some(region_name) = &app.hovered_region_name {
-                            egui::Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(20, 24, 36, 232))
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER_GOLD))
-                                .corner_radius(CornerRadius::same(3))
-                                .inner_margin(Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(minimap_w as f32);
-                                    ui.label(RichText::new(region_name).color(theme::GOLD_BRIGHT).size(11.5));
-                                });
-                        }
-                    }
                 });
             });
+        app.legend_rect = Some(resp.response.rect);
+    }
+
+    if let Some(tid) = jump_town {
+        app.select_town(tid, true);
     }
 
     // 2. FIXED-POSITION, FIXED-HEIGHT Bottom-Left Map Modes + Cached Base Minimap
@@ -907,6 +972,18 @@ fn legend_swatch(ui: &mut egui::Ui, color: Color32, label: &str) {
         ui.painter().rect_filled(rect, CornerRadius::same(2), color);
         ui.label(RichText::new(label).color(theme::TEXT_PRIMARY).size(10.5));
     });
+}
+
+fn legend_swatch_clickable(ui: &mut egui::Ui, color: Color32, label: &str) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+        ui.painter().rect_filled(rect, CornerRadius::same(2), color);
+        if ui.link(RichText::new(label).color(theme::TEXT_PRIMARY).size(10.5)).clicked() {
+            clicked = true;
+        }
+    });
+    clicked
 }
 
 struct ActionTooltip {
@@ -1316,10 +1393,12 @@ fn human_wall_label(w: genesis_sim::WallKind) -> &'static str {
     match w {
         None => "Open",
         TimberPalisade => "Timber Palisade",
+        TimberGate => "Timber Palisade Gate",
+        TimberTower => "Wooden Watchtower",
         StoneWall => "Stone Wall",
-        Gatehouse => "Gatehouse",
+        Gatehouse => "Stone Gatehouse",
         WaterGate => "Water Gate",
-        Watchtower => "Watchtower",
+        Watchtower => "Stone Watchtower",
     }
 }
 
@@ -1340,6 +1419,9 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
     let (Some((tx, ty)), Some(cursor)) = (app.opts.hovered_tile, app.hovered_screen_pos) else {
         return;
     };
+    if app.legend_rect.is_some_and(|r| r.contains(cursor)) {
+        return;
+    }
     if !app.world.in_bounds(tx as i32, ty as i32) {
         return;
     }
@@ -1362,10 +1444,17 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                 let target = app.world.town(c.target_town).map(|t| t.name.as_str()).unwrap_or("Destination");
                 heading = format!("{} - Merchant Caravan", app.world.full_name(pid));
                 lines.push((format!("Route: {} -> {}", origin, target), theme::GOLD));
-                lines.push((
-                    format!("Cargo: {} {} | Purse: {}g", c.amount, c.good.label(), c.gold_carried),
-                    theme::TEXT_PRIMARY,
-                ));
+                if c.returning && c.amount == 0 {
+                    lines.push((
+                        format!("Returning home with {}g trade profit", c.gold_carried),
+                        theme::TEXT_PRIMARY,
+                    ));
+                } else {
+                    lines.push((
+                        format!("Cargo: {} {} | Purse: {}g", c.amount, c.good.label(), c.gold_carried),
+                        theme::TEXT_PRIMARY,
+                    ));
+                }
                 lines.push((
                     format!(
                         "Needs: Food {}% Water {}% Rest {}% Company {}% Health {}",
@@ -1417,10 +1506,17 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
             let leg = if c.returning { "Returning home" } else { "Outbound" };
             heading = format!("{} - Caravan ({})", trader, leg);
             lines.push((format!("Route: {} -> {}", origin, target), theme::GOLD));
-            lines.push((
-                format!("Cargo: {} {} | Purse: {}g", c.amount, c.good.label(), c.gold_carried),
-                theme::TEXT_PRIMARY,
-            ));
+            if c.returning && c.amount == 0 {
+                lines.push((
+                    format!("Returning home with {}g trade profit", c.gold_carried),
+                    theme::TEXT_PRIMARY,
+                ));
+            } else {
+                lines.push((
+                    format!("Cargo: {} {} | Purse: {}g", c.amount, c.good.label(), c.gold_carried),
+                    theme::TEXT_PRIMARY,
+                ));
+            }
             accent = theme::GOLD;
         }
     }
@@ -1652,7 +1748,25 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
         }
     }
 
-    // 3. Walls / Palisades / Gates / Watchtowers / WaterGates
+    // 3. Mythic Site of Power (STRICTLY checked BEFORE Walls so sites near walls are always hoverable!)
+    if heading.is_empty() {
+        if let Some(sid) = tile.site {
+            if let Some(site) = app.world.mythic_sites.get(sid.index()) {
+                heading = format!("{} (Mythic Site)", site.kind.name());
+                lines.push((site.kind.effect_summary().to_string(), theme::TEXT_PRIMARY));
+                let owner = site
+                    .controlling_town
+                    .and_then(|tid| app.world.town(tid))
+                    .map(|t| t.name.as_str())
+                    .unwrap_or("Unclaimed");
+                lines.push((format!("Controlled by: {} | Delves: {}", owner, site.delves_completed), theme::TEXT_MUTED));
+                lines.push(("Send an explorer or inhabit a hero to delve.".to_string(), theme::MYTHIC_CYAN));
+                accent = theme::MYTHIC_CYAN;
+            }
+        }
+    }
+
+    // 4. Walls / Palisades / Gates / Watchtowers / WaterGates
     if heading.is_empty() && tile.wall != genesis_sim::WallKind::None {
         let tn = tile
             .wall_owner_town
@@ -1663,10 +1777,12 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
         lines.push((
             match tile.wall {
                 genesis_sim::WallKind::TimberPalisade => "Wooden defensive stockade ring.".to_string(),
+                genesis_sim::WallKind::TimberGate => "Wooden palisade gate; watchmen check travellers.".to_string(),
+                genesis_sim::WallKind::TimberTower => "Elevated wooden watchtower watching the approaches.".to_string(),
                 genesis_sim::WallKind::StoneWall => "Masonry curtain wall defending the town.".to_string(),
-                genesis_sim::WallKind::Gatehouse => "Fortified entrance gate; guards check travellers.".to_string(),
+                genesis_sim::WallKind::Gatehouse => "Fortified stone entrance gate; guards check travellers.".to_string(),
                 genesis_sim::WallKind::WaterGate => "Fortified river/canal chain gate.".to_string(),
-                genesis_sim::WallKind::Watchtower => "Elevated lookout tower watching the approaches.".to_string(),
+                genesis_sim::WallKind::Watchtower => "Elevated stone lookout tower watching the approaches.".to_string(),
                 genesis_sim::WallKind::None => String::new(),
             },
             theme::TEXT_PRIMARY,
@@ -1674,7 +1790,7 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
         accent = theme::TEXT_PRIMARY;
     }
 
-    // 4. Bridges
+    // 5. Bridges
     if heading.is_empty() && tile.bridge != genesis_sim::BridgeMaterial::None {
         let mat = match tile.bridge {
             genesis_sim::BridgeMaterial::Timber => "Timber Bridge",
@@ -1692,24 +1808,6 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
             lines.push(("Water crossing connecting nearby roads.".to_string(), theme::TEXT_PRIMARY));
         }
         accent = theme::GOLD;
-    }
-
-    // 5. Mythic Site of Power (4-line format)
-    if heading.is_empty() {
-        if let Some(sid) = tile.site {
-            if let Some(site) = app.world.mythic_sites.get(sid.index()) {
-                heading = format!("{} (Mythic Site)", site.kind.name());
-                lines.push((site.kind.effect_summary().to_string(), theme::TEXT_PRIMARY));
-                let owner = site
-                    .controlling_town
-                    .and_then(|tid| app.world.town(tid))
-                    .map(|t| t.name.as_str())
-                    .unwrap_or("Unclaimed");
-                lines.push((format!("Controlled by: {} | Delves: {}", owner, site.delves_completed), theme::TEXT_MUTED));
-                lines.push(("Send an explorer or inhabit a hero to delve.".to_string(), theme::MYTHIC_CYAN));
-                accent = theme::MYTHIC_CYAN;
-            }
-        }
     }
 
     // 6. Historical Ruin

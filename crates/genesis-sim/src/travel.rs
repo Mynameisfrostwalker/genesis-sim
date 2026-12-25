@@ -166,6 +166,26 @@ pub fn find_outside_town_walkable_tile(
             }
         }
     }
+    // Fallback 2: on tiny archipelago islands where no dry tile exists within r<=40 outside perimeter,
+    // relocate to another living town's outskirts or any dry walkable tile >= 5 tiles from `center`!
+    for other in &world.towns {
+        if other.alive && other.id != town_id {
+            let oc = find_nearest_walkable_land(world, other.center);
+            if chebyshev_dist(oc, center) >= 5 && !is_inside_town_perimeter(world, town_id, oc) {
+                return oc;
+            }
+        }
+    }
+    for y in 0..world.height {
+        for x in 0..world.width {
+            if chebyshev_dist((x, y), center) >= 5
+                && crate::topology::is_passable_on_foot(world, x, y)
+                && !is_inside_town_perimeter(world, town_id, (x, y))
+            {
+                return (x, y);
+            }
+        }
+    }
     find_nearest_walkable_land(world, center)
 }
 
@@ -346,6 +366,79 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
             } else {
                 // Camp forages to stay self-sufficient in the field.
                 world.camps[ci].rations_days = 10;
+            }
+        }
+
+        // Active camp behaviors: OutlawBand raids passing caravans/outer farms; AdventurerBand delves sites/ruins!
+        let (c_kind, c_tile, c_target, c_leader) = {
+            let c = &world.camps[ci];
+            (c.kind, c.tile, c.target_tile, c.leader_id)
+        };
+        if c_tile == c_target {
+            if c_kind == crate::types::CampKind::OutlawBand && world.rng.chance_pct(15) {
+                let raid_target = world
+                    .caravans
+                    .iter()
+                    .filter(|cv| chebyshev_dist(cv.tile, c_tile) <= 18)
+                    .min_by_key(|cv| chebyshev_dist(cv.tile, c_tile))
+                    .map(|cv| cv.tile)
+                    .or_else(|| {
+                        world
+                            .towns
+                            .iter()
+                            .filter(|t| t.alive && chebyshev_dist(t.center, c_tile) <= 18)
+                            .min_by_key(|t| chebyshev_dist(t.center, c_tile))
+                            .map(|t| find_outside_town_walkable_tile(world, t.id, 3))
+                    });
+                if let Some(rt) = raid_target {
+                    world.camps[ci].target_tile = rt;
+                }
+            } else if c_kind == crate::types::CampKind::AdventurerBand && world.rng.chance_pct(12) {
+                let delve_target = world
+                    .mythic_sites
+                    .iter()
+                    .find(|s| s.discovered && chebyshev_dist(s.tile, c_tile) <= 24)
+                    .map(|s| (FieldMissionKind::MythicDelve(s.id), s.tile))
+                    .or_else(|| {
+                        world
+                            .ruins
+                            .iter()
+                            .find(|r| chebyshev_dist(r.tile, c_tile) <= 24)
+                            .map(|r| (FieldMissionKind::RuinDelve(r.id), r.tile))
+                    });
+                if let Some((dkind, dtile)) = delve_target {
+                    let origin_t = world
+                        .person(c_leader)
+                        .map(|p| p.home_town)
+                        .unwrap_or(TownId(0));
+                    if world
+                        .person(c_leader)
+                        .is_some_and(|p| p.alive && matches!(p.activity, ActivityMode::InTown { .. }))
+                    {
+                        let _ = start_field_mission(world, c_leader, dkind, origin_t, dtile, None);
+                    }
+                }
+            }
+        } else if c_kind == crate::types::CampKind::OutlawBand {
+            // If outlaws approach within 4 tiles of a defended town, town watch intercepts with FieldClash!
+            if let Some(tid) = world.towns.iter().find_map(|t| {
+                if t.alive && t.garrison_strength >= 3 && chebyshev_dist(t.center, c_tile) <= 4 {
+                    Some(t.id)
+                } else {
+                    None
+                }
+            }) {
+                let retreat = find_outside_town_walkable_tile(world, tid, 6);
+                world.camps[ci].target_tile = retreat;
+                world.push_visual_scene(crate::types::VisualScene {
+                    kind: crate::types::VisualSceneKind::FieldClash,
+                    tile: c_tile,
+                    secondary_tile: world.town(tid).map(|t| t.center),
+                    realm_color: 1,
+                    participants: vec![c_leader],
+                    ttl_subticks: 10,
+                    label: "Town watch drove off raiders".to_string(),
+                });
             }
         }
     }
@@ -570,8 +663,15 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                 banished_from,
                 mut camp_tile,
             } => {
-                // Guarantee exile camp stays strictly outside the banishing town's walls on land.
-                if is_inside_town_perimeter(world, banished_from, camp_tile)
+                // Guarantee exile is never in banishing town's resident list and stays strictly outside its walls/core.
+                if let Some(bt) = world.town_mut(banished_from) {
+                    bt.residents.retain(|&id| id != pid);
+                }
+                let too_close = world
+                    .town(banished_from)
+                    .is_some_and(|t| t.alive && chebyshev_dist(camp_tile, t.center) <= 3);
+                if too_close
+                    || is_inside_town_perimeter(world, banished_from, camp_tile)
                     || !crate::topology::is_passable_on_foot(world, camp_tile.0, camp_tile.1)
                 {
                     camp_tile = find_outside_town_walkable_tile(world, banished_from, 3);

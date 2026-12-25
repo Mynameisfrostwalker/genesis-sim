@@ -666,12 +666,12 @@ pub fn muster_realm_army(
             })
             .collect();
 
-        // Keep at least 6 civilians at home so towns never collapse into ruins from levy drain!
-        let max_levy = eligible.len().saturating_sub(6);
-        let target_count = ((max_levy as u32 * 35 * contract_bp) / 1_000_000)
-            .max(if max_levy >= 2 { 1 } else { 0 })
+        // Keep at least 4 civilians at home; mobilize 50% of eligible adults so even Era I Chiefdoms field visible armies!
+        let max_levy = eligible.len().saturating_sub(4);
+        let target_count = ((max_levy as u32 * 50 * contract_bp) / 1_000_000)
+            .max(if max_levy >= 2 { 2 } else { max_levy as u32 })
             .min(max_levy as u32)
-            .min(6) as usize;
+            .min(12) as usize;
 
         if target_count == 0 {
             continue;
@@ -751,8 +751,8 @@ pub fn muster_realm_army(
         }
     }
 
-    // Require a minimum 3-fighter healthy adult squad (unless tiny besieged/last-stand camp).
-    if soldiers.len() < 3 {
+    // Require a minimum 2-fighter healthy adult squad so even Pop 14-18 Chiefdom wars visibly muster!
+    if soldiers.len() < 2 {
         return None;
     }
 
@@ -1645,7 +1645,7 @@ pub fn resolve_two_phase_battle(
         secondary_tile: Some(atk_army.tile),
         realm_color: win_color,
         participants: scene_participants,
-        ttl_subticks: 16,
+        ttl_subticks: 10,
         label: format!(
             "{} vs {}{}",
             atk_name,
@@ -2248,12 +2248,11 @@ pub fn step_season_wars(world: &mut SimWorld) {
         let war = &mut world.active_wars[wi];
         war.blockade_score = ((def_blockaded - atk_blockaded) * 10).clamp(-25, 25);
 
-        // Ticking war goal score!
+        // War score moves ONLY from real visible battles, occupations, and naval blockades!
+        // Only tick positive war_goal_score when the war goal is genuinely occupied.
         if let Some(gt) = war.target_town {
             if war.occupied_towns.contains(&gt) {
                 war.war_goal_score = (war.war_goal_score + 6).clamp(-40, 40);
-            } else if year > war.start_year {
-                war.war_goal_score = (war.war_goal_score - 3).clamp(-40, 40);
             }
         }
 
@@ -2263,13 +2262,22 @@ pub fn step_season_wars(world: &mut SimWorld) {
         let score = war.score_for(atk);
         let duration = year.saturating_sub(war.start_year);
         let target_town_opt = war.target_town;
+        let had_real_action = !war.battles.is_empty()
+            || !war.occupied_towns.is_empty()
+            || def_blockaded > 0
+            || atk_blockaded > 0;
 
-        if score >= 100 || (score >= 65 && war.war_exhaustion_def >= 30) {
+        if had_real_action && (score >= 100 || (score >= 65 && war.war_exhaustion_def >= 30)) {
             wars_to_end.push((war_id, WarOutcome::AttackerVictory));
             continue;
         }
-        if score <= -100 || (score <= -65 && war.war_exhaustion_atk >= 30) {
+        if had_real_action && (score <= -100 || (score <= -65 && war.war_exhaustion_atk >= 30)) {
             wars_to_end.push((war_id, WarOutcome::DefenderVictory));
+            continue;
+        }
+        // Stalemate after 4+ years of zero contact resolves strictly to WhitePeace (NEVER silent conquest!).
+        if !had_real_action && duration >= 4 {
+            wars_to_end.push((war_id, WarOutcome::WhitePeace));
             continue;
         }
         if duration >= 6 && score.abs() <= 25 && war.war_exhaustion_atk >= 45 && war.war_exhaustion_def >= 45 {
@@ -2277,9 +2285,9 @@ pub fn step_season_wars(world: &mut SimWorld) {
             continue;
         }
         if duration >= 12 {
-            let outcome = if score >= 20 {
+            let outcome = if had_real_action && score >= 20 {
                 WarOutcome::AttackerVictory
-            } else if score <= -20 {
+            } else if had_real_action && score <= -20 {
                 WarOutcome::DefenderVictory
             } else {
                 WarOutcome::WhitePeace
@@ -2310,6 +2318,28 @@ pub fn step_season_wars(world: &mut SimWorld) {
     }
     for (rid, wid, target) in remuster_requests {
         if world.active_wars.iter().any(|w| w.id == wid) {
+            // Active MercenaryCompany camps proactively offer contracts to solvent warring realms!
+            let cap_treasury = world
+                .title(rid)
+                .and_then(|t| t.capital_town.or(t.town_id))
+                .and_then(|tid| world.town(tid))
+                .map(|t| (t.id, t.treasury));
+            if let Some((cap_id, treas)) = cap_treasury {
+                if treas >= 35 {
+                    if let Some(ci) = world.camps.iter().position(|c| {
+                        c.active
+                            && c.kind == crate::types::CampKind::MercenaryCompany
+                            && c.hired_by.is_none()
+                            && c.members.len() >= 2
+                    }) {
+                        world.camps[ci].hired_by = Some(rid);
+                        world.camps[ci].treasury = world.camps[ci].treasury.saturating_add(25);
+                        if let Some(t) = world.town_mut(cap_id) {
+                            t.treasury = t.treasury.saturating_sub(25);
+                        }
+                    }
+                }
+            }
             let _ = muster_realm_army(world, rid, wid, target);
         }
     }

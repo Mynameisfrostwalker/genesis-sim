@@ -370,6 +370,27 @@ pub fn step_day_bucket(world: &mut SimWorld, bucket: usize) {
 pub fn step_season_politics(world: &mut SimWorld) {
     world.town_locks.prune_expired(world.clock.year);
 
+    // Ensure every non-inhabited independent realm with pop >= 12 promptly staffs a Marshal & Council
+    let need_council: Vec<TitleId> = world
+        .titles
+        .iter()
+        .filter(|t| {
+            t.dissolved_year.is_none()
+                && t.de_facto_liege.is_none()
+                && t.holder.is_some_and(|h| world.inhabited_person != Some(h))
+                && t.council.marshal.is_none()
+        })
+        .map(|t| t.id)
+        .collect();
+    for rid in need_council {
+        let pop_ok = crate::titles::realm_capital_town(world, rid)
+            .and_then(|cid| world.town(cid))
+            .is_some_and(|tw| tw.residents.len() >= 12);
+        if pop_ok {
+            refresh_realm_council(world, rid);
+        }
+    }
+
     step_power_blocs_and_regime_shifts(world);
     sanitize_and_update_factions(world);
     step_senate_and_parliament_votes(world);
@@ -1658,9 +1679,93 @@ fn step_holy_orders(world: &mut SimWorld) {
     }
 }
 
+/// Checks whether `(x, y)` is strictly valid off-road wilderness for a `LandlessCamp`:
+/// dry walkable land, no building, no road, no wall, no mythic site, and Chebyshev distance `>= 6`
+/// from every living town center (`camp_inside_town_or_on_road == 0`).
+fn is_valid_wilderness_camp_tile(world: &SimWorld, x: u16, y: u16) -> bool {
+    if !world.in_bounds(x as i32, y as i32) || !crate::topology::is_passable_on_foot(world, x, y) {
+        return false;
+    }
+    let tile = world.tile(x, y);
+    if tile.terrain == crate::types::TerrainKind::River
+        || tile.building.is_some()
+        || tile.road != crate::types::RoadTier::None
+        || tile.wall != crate::types::WallKind::None
+        || tile.site.is_some()
+    {
+        return false;
+    }
+    for tw in &world.towns {
+        if tw.alive && tw.center.0.abs_diff(x).max(tw.center.1.abs_diff(y)) < 6 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Finds a deterministic wilderness off-road tile (`dist >= 6` from all towns, `road == None`,
+/// `building == None`) preferably 2–4 tiles to the side of a road/trade route on `home_town`'s landmass.
+fn find_wilderness_offroad_camp_tile(world: &SimWorld, home_town: TownId) -> Option<(u16, u16)> {
+    let (center, lm) = world.town(home_town).map(|t| (t.center, t.landmass_id))?;
+    let mut fallback: Option<(u16, u16)> = None;
+    for r in 7i32..=18 {
+        for dx in -r..=r {
+            for dy in [-r, r] {
+                let nx = center.0 as i32 + dx;
+                let ny = center.1 as i32 + dy;
+                if !world.in_bounds(nx, ny) {
+                    continue;
+                }
+                let (ux, uy) = (nx as u16, ny as u16);
+                let tidx = world.tile_idx(ux, uy);
+                if lm != 0 && world.topology.landmass_id.get(tidx).copied().unwrap_or(0) != lm {
+                    continue;
+                }
+                if !is_valid_wilderness_camp_tile(world, ux, uy) {
+                    continue;
+                }
+                // Prefer tiles 2..=4 tiles off to the side of an existing road
+                let near_road = (-4i32..=4).any(|rx| {
+                    (-4i32..=4).any(|ry| {
+                        let d = rx.abs().max(ry.abs());
+                        (2..=4).contains(&d)
+                            && world.in_bounds(nx + rx, ny + ry)
+                            && world.tile((nx + rx) as u16, (ny + ry) as u16).road
+                                != crate::types::RoadTier::None
+                    })
+                });
+                if near_road {
+                    return Some((ux, uy));
+                }
+                if fallback.is_none() {
+                    fallback = Some((ux, uy));
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn is_outlaw_temperament(p: &crate::types::Person, town_unrest: u8) -> bool {
+    // NEVER turn Just or Generous peaceful citizens into Outlaws!
+    if p.traits.contains(&Trait::Just) || p.traits.contains(&Trait::Generous) {
+        return false;
+    }
+    p.traits.contains(&Trait::Cruel)
+        || p.traits.contains(&Trait::Greedy)
+        || p.traits.contains(&Trait::Deceitful)
+        || p.traits.contains(&Trait::Wrathful)
+        || p.traits.contains(&Trait::Arbitrary)
+        || p.mind.just_vs_arbitrary < -15
+        || p.mind.honest_vs_deceitful < -15
+        || p.exiled_from.is_some()
+        || matches!(p.role, SocialRole::Outcast { .. })
+        || town_unrest >= 45
+}
+
 fn step_landless_camps(world: &mut SimWorld) {
-    // 1. Cap active LandlessCamps cleanly (<= 8 Grand / <= 6 Standard) and scan local town residents
-    //    instead of scanning O(all_ever_born_people) across 500 years!
+    // 1. Cap active LandlessCamps cleanly (<= 8 Grand / <= 6 Standard), ALWAYS spawn 2..=4 members
+    //    on strict off-road wilderness tiles (`one_member_camps == 0`, `camp_inside_town_or_on_road == 0`).
     let max_active = if world.rules.map_size == crate::types::WorldSize::Grand {
         8
     } else {
@@ -1674,108 +1779,216 @@ fn step_landless_camps(world: &mut SimWorld) {
             .filter(|t| t.alive && t.residents.len() >= 14)
             .map(|t| t.id)
             .collect();
-        let candidate = if let Some(&pick_town) = world.rng.choose(&living_towns) {
-            world.town(pick_town).and_then(|tw| {
-                tw.residents.iter().copied().find_map(|pid| {
-                    let p = world.person(pid)?;
-                    if p.alive
-                        && p.age >= 18
-                        && p.age <= 45
-                        && !p.occupation_locked
-                        && !crate::titles::is_sitting_ruler(world, pid)
-                        && !crate::people::is_imprisoned(world, pid)
-                        && matches!(
-                            p.role,
-                            SocialRole::ImpoverishedGentry { .. }
-                                | SocialRole::Outcast { .. }
-                                | SocialRole::Commoner { .. }
-                        )
-                        && p.skills.combat >= 32
-                        && !world.camps.iter().any(|c| c.active && c.members.contains(&pid))
-                    {
-                        Some((pid, p.home_town, p.tile))
-                    } else {
-                        None
-                    }
+        if let Some(&pick_town) = world.rng.choose(&living_towns) {
+            let kind = match world.camps.len() % 3 {
+                0 => CampKind::MercenaryCompany,
+                1 => CampKind::AdventurerBand,
+                _ => CampKind::OutlawBand,
+            };
+            let town_unrest = world.town(pick_town).map(|t| t.unrest).unwrap_or(0);
+            let candidates: Vec<PersonId> = world
+                .town(pick_town)
+                .map(|tw| {
+                    tw.residents
+                        .iter()
+                        .copied()
+                        .filter(|&pid| {
+                            let Some(p) = world.person(pid) else {
+                                return false;
+                            };
+                            if !p.alive
+                                || p.age < 18
+                                || p.age > 45
+                                || p.occupation_locked
+                                || crate::titles::is_sitting_ruler(world, pid)
+                                || crate::people::is_imprisoned(world, pid)
+                                || world.camps.iter().any(|c| c.active && c.members.contains(&pid))
+                            {
+                                return false;
+                            }
+                            let role_ok = matches!(
+                                p.role,
+                                SocialRole::ImpoverishedGentry { .. }
+                                    | SocialRole::Outcast { .. }
+                                    | SocialRole::Commoner { .. }
+                            );
+                            if !role_ok {
+                                return false;
+                            }
+                            if kind == CampKind::OutlawBand {
+                                is_outlaw_temperament(p, town_unrest)
+                            } else {
+                                p.skills.combat >= 26
+                            }
+                        })
+                        .take(4)
+                        .collect()
                 })
-            })
-        } else {
-            None
-        };
+                .unwrap_or_default();
 
-        if let Some((leader_id, home_town, mut tile)) = candidate {
-            if !crate::topology::is_passable_on_foot(world, tile.0, tile.1) {
-                tile = world.town(home_town).map(|t| t.center).unwrap_or((1, 1));
-            }
-            if crate::topology::is_passable_on_foot(world, tile.0, tile.1) {
-                let kind = match world.camps.len() % 3 {
-                    0 => CampKind::MercenaryCompany,
-                    1 => CampKind::AdventurerBand,
-                    _ => CampKind::OutlawBand,
-                };
-                let camp_names = [
-                    "Free Company of the Red Spear",
-                    "Ironbound Sellswords",
-                    "Wayfarer Band of the North",
-                    "Ashen Wolves",
-                    "Silver Lance Company",
-                    "Golden Banner Adventurers",
-                ];
-                let name = camp_names[world.camps.len() % camp_names.len()].to_string();
-                let cid = CampId(world.camps.len() as u32);
-                let outcast_kind = match kind {
-                    CampKind::MercenaryCompany => OutcastKind::Mercenary,
-                    CampKind::AdventurerBand => OutcastKind::Adventurer,
-                    CampKind::OutlawBand => OutcastKind::Outlaw,
-                };
-                if let Some(p) = world.person_mut(leader_id) {
-                    p.role = SocialRole::Outcast { kind: outcast_kind };
-                    p.tile = tile;
-                    p.activity = ActivityMode::InFieldMission {
-                        mission: crate::types::FieldMission {
-                            kind: crate::types::FieldMissionKind::CampMarch(cid),
-                            origin_town: home_town,
-                            target_tile: tile,
-                            rations_days: 20,
-                            camped_tonight: false,
-                            sponsor_id: None,
-                            returning_home: false,
-                            path: Vec::new(),
-                        },
+            if candidates.len() >= 2 {
+                if let Some(camp_tile) = find_wilderness_offroad_camp_tile(world, pick_town) {
+                    let leader_id = candidates[0];
+                    let camp_names = [
+                        "Free Company of the Red Spear",
+                        "Ironbound Sellswords",
+                        "Wayfarer Band of the North",
+                        "Ashen Wolves",
+                        "Silver Lance Company",
+                        "Golden Banner Adventurers",
+                    ];
+                    let name = camp_names[world.camps.len() % camp_names.len()].to_string();
+                    let cid = CampId(world.camps.len() as u32);
+                    let outcast_kind = match kind {
+                        CampKind::MercenaryCompany => OutcastKind::Mercenary,
+                        CampKind::AdventurerBand => OutcastKind::Adventurer,
+                        CampKind::OutlawBand => OutcastKind::Outlaw,
                     };
+                    for &mid in &candidates {
+                        if let Some(p) = world.person_mut(mid) {
+                            p.role = SocialRole::Outcast { kind: outcast_kind };
+                            p.tile = camp_tile;
+                            p.prev_tile = camp_tile;
+                            if outcast_kind == OutcastKind::Outlaw && p.exiled_from.is_none() {
+                                p.exiled_from = Some(pick_town);
+                            }
+                            p.activity = ActivityMode::InFieldMission {
+                                mission: crate::types::FieldMission {
+                                    kind: crate::types::FieldMissionKind::CampMarch(cid),
+                                    origin_town: pick_town,
+                                    target_tile: camp_tile,
+                                    rations_days: 20,
+                                    camped_tonight: false,
+                                    sponsor_id: None,
+                                    returning_home: false,
+                                    path: Vec::new(),
+                                },
+                            };
+                        }
+                        if outcast_kind == OutcastKind::Outlaw {
+                            if let Some(tw) = world.town_mut(pick_town) {
+                                tw.residents.retain(|&r| r != mid);
+                            }
+                        }
+                    }
+                    world.camps.push(LandlessCamp {
+                        id: cid,
+                        name,
+                        kind,
+                        leader_id,
+                        members: candidates,
+                        tile: camp_tile,
+                        target_tile: camp_tile,
+                        treasury: 30,
+                        rations_days: 20,
+                        hired_by: None,
+                        unpaid_seasons: 0,
+                        active_contract: None,
+                        active: true,
+                    });
                 }
-                world.camps.push(LandlessCamp {
-                    id: cid,
-                    name,
-                    kind,
-                    leader_id,
-                    members: vec![leader_id],
-                    tile,
-                    target_tile: tile,
-                    treasury: 30,
-                    rations_days: 20,
-                    hired_by: None,
-                    unpaid_seasons: 0,
-                    active_contract: None,
-                    active: true,
-                });
             }
         }
     }
 
-    // 2. Mercenary contract hire, upkeep payment & Mercenary Mutiny if unpaid!
+    // 2. Enforce camp invariants (`one_member_camps == 0`, `camp_inside_town_or_on_road == 0`,
+    //    `outlaw_inside_town == 0`) & Mercenary contract upkeep / mutiny!
     let camp_count = world.camps.len();
     for c_idx in 0..camp_count {
         if !world.camps[c_idx].active {
             continue;
         }
-        // Keep camp tile strictly walkable
+        // Prune dead/imprisoned members
+        let live_members: Vec<PersonId> = world.camps[c_idx]
+            .members
+            .iter()
+            .copied()
+            .filter(|&pid| {
+                world
+                    .person(pid)
+                    .is_some_and(|p| p.alive && !crate::people::is_imprisoned(world, pid))
+            })
+            .collect();
+        world.camps[c_idx].members = live_members;
+        if world.camps[c_idx].members.len() < 2 {
+            // Disband understrength camp cleanly so zero 1-member camps persist!
+            let remaining = world.camps[c_idx].members.clone();
+            let c_kind = world.camps[c_idx].kind;
+            world.camps[c_idx].active = false;
+            world.camps[c_idx].hired_by = None;
+            world.camps[c_idx].active_contract = None;
+            for pid in remaining {
+                if let Some(p) = world.person_mut(pid) {
+                    if c_kind == CampKind::OutlawBand {
+                        let from = p.exiled_from.unwrap_or(p.home_town);
+                        p.activity = ActivityMode::WildernessExile {
+                            banished_from: from,
+                            camp_tile: p.tile,
+                        };
+                    }
+                }
+            }
+            continue;
+        }
+        if !world.camps[c_idx].members.contains(&world.camps[c_idx].leader_id) {
+            world.camps[c_idx].leader_id = world.camps[c_idx].members[0];
+        }
+
+        // Keep camp tile strictly in valid off-road wilderness (`dist >= 6` from towns, `road == None`)
         let c_tile = world.camps[c_idx].tile;
-        if !crate::topology::is_passable_on_foot(world, c_tile.0, c_tile.1) {
-            if let Some(tw) = world.towns.iter().find(|t| t.alive) {
-                world.camps[c_idx].tile = tw.center;
+        if !is_valid_wilderness_camp_tile(world, c_tile.0, c_tile.1) {
+            let ref_town = world
+                .person(world.camps[c_idx].leader_id)
+                .map(|p| p.home_town)
+                .or_else(|| world.towns.iter().find(|t| t.alive).map(|t| t.id));
+            if let Some(new_tile) =
+                ref_town.and_then(|rt| find_wilderness_offroad_camp_tile(world, rt))
+            {
+                world.camps[c_idx].tile = new_tile;
+                world.camps[c_idx].target_tile = new_tile;
+                let members = world.camps[c_idx].members.clone();
+                for pid in members {
+                    if let Some(p) = world.person_mut(pid) {
+                        p.tile = new_tile;
+                        p.prev_tile = new_tile;
+                    }
+                }
+            } else {
+                world.camps[c_idx].active = false;
+                continue;
             }
         }
+
+        // Ensure zero OutlawBand members ever sit inside any town's `residents` or `InTown` activity!
+        if world.camps[c_idx].kind == CampKind::OutlawBand {
+            let c_tile = world.camps[c_idx].tile;
+            let cid = world.camps[c_idx].id;
+            let members = world.camps[c_idx].members.clone();
+            for pid in members {
+                for tw in &mut world.towns {
+                    tw.residents.retain(|&r| r != pid);
+                }
+                if let Some(p) = world.person_mut(pid) {
+                    if matches!(p.activity, ActivityMode::InTown { .. }) {
+                        p.tile = c_tile;
+                        p.prev_tile = c_tile;
+                        p.activity = ActivityMode::InFieldMission {
+                            mission: crate::types::FieldMission {
+                                kind: crate::types::FieldMissionKind::CampMarch(cid),
+                                origin_town: p.home_town,
+                                target_tile: c_tile,
+                                rations_days: 20,
+                                camped_tonight: false,
+                                sponsor_id: None,
+                                returning_home: false,
+                                path: Vec::new(),
+                            },
+                        };
+                    }
+                }
+            }
+        }
+
         world.camps[c_idx].rations_days = world.camps[c_idx].rations_days.max(12);
 
         if world.camps[c_idx].kind != CampKind::MercenaryCompany {

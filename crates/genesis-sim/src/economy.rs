@@ -338,6 +338,7 @@ pub fn step_day_economy(world: &mut SimWorld) {
         let mut has_market = 0u32;
         let mut granary_tier = 0u32;
         let mut dwellings_cnt = 0u32;
+        let mut farm_cnt = 0u32;
         for bid in &world.towns[idx].buildings {
             if let Some(b) = world.buildings.get(bid.index()) {
                 match b.kind {
@@ -349,6 +350,7 @@ pub fn step_day_economy(world: &mut SimWorld) {
                     BuildingKind::Market => has_market = b.tier as u32,
                     BuildingKind::Granary => granary_tier = b.tier as u32,
                     BuildingKind::Dwelling => dwellings_cnt += 1,
+                    BuildingKind::FarmPlot => farm_cnt += 1,
                     _ => {}
                 }
             }
@@ -372,6 +374,21 @@ pub fn step_day_economy(world: &mut SimWorld) {
                     let fish_gain = (1 + town.dock_tier as u32 + pop / 25).min(4);
                     town.stockpiles[GoodKind::Fish as usize] =
                         town.stockpiles[GoodKind::Fish as usize].saturating_add(fish_gain);
+                }
+                // Pre-Agriculture / tiny-hamlet daily wild foraging, hunting & shellfish
+                // sustains <= 12 pop cleanly; past 12 pop without farms, real shortages drive farming!
+                if farm_cnt < 3 || !town.known_techs.contains(&TechId::Agriculture) {
+                    let mut forage = pop.min(12);
+                    if tile.forest_density >= 35 || has_fishing {
+                        forage = forage.saturating_add(1).min(12);
+                    }
+                    if season == Season::Winter {
+                        forage = (forage * 75) / 100;
+                    }
+                    if forage > 0 {
+                        town.stockpiles[GoodKind::Grain as usize] =
+                            town.stockpiles[GoodKind::Grain as usize].saturating_add(forage);
+                    }
                 }
                 let timber_base = if tile.forest_density >= 35 || has_reg_timber {
                     3
@@ -942,9 +959,37 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
     let mut revenue_total = 0u32;
     let mut civic_wages_paid = 0u32;
     let mut garrison_wages_paid = 0u32;
+    // Compute dynamic inflation-linked wage multiplier (`80..=320`, i.e. 0.80x..3.20x)
+    // from food_price_bp, local market prices, and treasury liquidity!
+    let dynamic_wage_bp: u16 = world
+        .town(town_id)
+        .map(|t| {
+            let food_idx = t.food_price_bp as u32; // 100..500
+            let bread_ratio = (t.market_prices[GoodKind::Bread as usize] * 100)
+                / GoodKind::Bread.base_price().max(1);
+            let liquidity_bonus = if t.treasury >= 2_500 {
+                45
+            } else if t.treasury >= 800 {
+                20
+            } else if t.treasury < 60 {
+                0
+            } else {
+                10
+            };
+            let raw = (food_idx / 2) + (bread_ratio / 2) + liquidity_bonus;
+            raw.clamp(80, 320) as u16
+        })
+        .unwrap_or(100);
+    if let Some(t) = world.town_mut(town_id) {
+        t.dynamic_wage_bp = dynamic_wage_bp;
+    }
+
     let wage_budget = world
         .town(town_id)
-        .map(|t| (t.treasury / 10).min((workers.len() as u32) * 2))
+        .map(|t| {
+            let base = (t.treasury / 10).min((workers.len() as u32) * 2);
+            ((base * dynamic_wage_bp as u32) / 100).min(t.treasury / 5)
+        })
         .unwrap_or(0);
     if wage_budget > 0 && !workers.is_empty() {
         let per_worker = (wage_budget / (workers.len() as u32)).max(1);
@@ -1000,14 +1045,15 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
             }
             revenue_total += total_civic_excise;
         }
-        // Working commoners & artisans earn real modest seasonal livelihood (1..2g)
+        // Working commoners & artisans earn real modest seasonal livelihood scaled by dynamic_wage_bp!
         let mut worker_earnings_mint = 0u64;
         for &pid in &workers {
-            let earn: u32 = match world.person(pid).map(|p| p.role) {
+            let base_earn: u32 = match world.person(pid).map(|p| p.role) {
                 Some(SocialRole::Burgher { .. } | SocialRole::LandedNoble { .. } | SocialRole::Ruler { .. }) => 2,
                 Some(SocialRole::Commoner { .. } | SocialRole::Clergy { .. }) => 1,
                 _ => 1,
             };
+            let earn = ((base_earn * dynamic_wage_bp as u32) / 100).max(1);
             if let Some(p) = world.person_mut(pid) {
                 p.wealth = p.wealth.saturating_add(earn);
                 worker_earnings_mint += earn as u64;
@@ -1133,7 +1179,8 @@ fn process_town_fiscal_loop(world: &mut SimWorld, town_id: TownId) {
             (b_upkeep, w_upkeep)
         })
         .unwrap_or((0, 0));
-    let upkeep = (garrison_str as u32).max(2) + civic_upkeep + wall_upkeep;
+    let base_garrison_pay = ((garrison_str as u32).max(2) * dynamic_wage_bp as u32) / 100;
+    let upkeep = base_garrison_pay.max(2) + civic_upkeep + wall_upkeep;
     let treasury_now = world.town(town_id).map(|t| t.treasury).unwrap_or(0);
     let at_war = !world.active_wars.is_empty()
         && world.active_wars.iter().any(|w| w.involves(top_id));

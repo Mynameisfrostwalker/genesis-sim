@@ -99,14 +99,33 @@ fn dispatch_caravan_internal(
         return None;
     }
 
+    let target_has_scaffolds = !t_town.scaffolds.is_empty();
+    let target_at_war = crate::war::is_realm_at_war(world, realm_t);
     let (good, amount) = if is_relief {
         pick_famine_relief_cargo(o_town)?
     } else {
-        pick_best_surplus_good(o_town, t_town)?
+        pick_best_surplus_good(
+            o_town,
+            t_town,
+            world.clock.season,
+            target_has_scaffolds,
+            target_at_war,
+        )?
     };
+    if amount < 4 {
+        return None;
+    }
 
     let path = crate::topology::find_town_land_route(world, origin, target)?;
     if path.len() < 2 {
+        return None;
+    }
+
+    // Check origin actually has >= 4 units of `good` BEFORE assigning merchant (`zero_cargo_outbound_caravans == 0`)!
+    if world
+        .town(origin)
+        .is_none_or(|o| o.stockpiles[good as usize] < 4)
+    {
         return None;
     }
 
@@ -157,14 +176,18 @@ fn dispatch_caravan_internal(
     }
     let merchant_id = merchant_id?;
 
-    // Deduct real cargo from origin town stockpile
-    if let Some(o) = world.town_mut(origin) {
-        let take = (amount as u32).min(o.stockpiles[good as usize]);
-        if take == 0 {
-            return None;
+    // Deduct real cargo from origin town stockpile (strictly >= 4 units!)
+    let actual_amount = match world.town_mut(origin) {
+        Some(o) => {
+            let take = (amount as u32).min(o.stockpiles[good as usize]);
+            if take < 4 {
+                return None;
+            }
+            o.stockpiles[good as usize] -= take;
+            take as u16
         }
-        o.stockpiles[good as usize] -= take;
-    }
+        None => return None,
+    };
 
     // Advance a tiny toll purse (conserved from origin treasury -> caravan -> bridge/pass owners -> origin)
     let purse = world
@@ -218,7 +241,7 @@ fn dispatch_caravan_internal(
         prev_tile: start_tile,
         path,
         good,
-        amount,
+        amount: actual_amount,
         gold_carried: purse,
         returning: false,
         active: true,
@@ -333,8 +356,16 @@ fn pick_best_land_trade_target(world: &SimWorld, origin: TownId) -> Option<(Town
             }
         }
 
-        // Priority 2: Profitable surplus arbitrage with +35 intra-realm priority!
-        if let Some((good, _)) = pick_best_surplus_good(o_town, t_town) {
+        // Priority 2: Need-driven surplus arbitrage with +35 intra-realm priority!
+        let target_scaffolds = !t_town.scaffolds.is_empty();
+        let target_at_war = crate::war::is_realm_at_war(world, realm_t);
+        if let Some((good, _)) = pick_best_surplus_good(
+            o_town,
+            t_town,
+            world.clock.season,
+            target_scaffolds,
+            target_at_war,
+        ) {
             let spread = t_town.market_prices[good as usize] as i32
                 - o_town.market_prices[good as usize] as i32;
             let mut score = spread * 8 + 15;
@@ -372,21 +403,57 @@ fn pick_famine_relief_cargo(origin: &Town) -> Option<(GoodKind, u16)> {
     None
 }
 
-fn pick_best_surplus_good(origin: &Town, target: &Town) -> Option<(GoodKind, u16)> {
+fn pick_best_surplus_good(
+    origin: &Town,
+    target: &Town,
+    season: Season,
+    target_has_scaffolds: bool,
+    target_at_war: bool,
+) -> Option<(GoodKind, u16)> {
+    let t_pop = target.residents.len() as u32;
+    let t_food = target.granary_food
+        + target.stockpiles[GoodKind::Grain as usize]
+        + target.stockpiles[GoodKind::Bread as usize]
+        + target.stockpiles[GoodKind::Fish as usize];
+    let target_hungry = target.food_price_bp > 150 || t_food < t_pop.saturating_mul(4).max(24);
+    let target_cold = season == Season::Winter
+        && target.stockpiles[GoodKind::Firewood as usize] < t_pop.max(12);
+
     let mut best: Option<(i32, GoodKind, u16)> = None;
     for g in GoodKind::ALL {
         let stock = origin.stockpiles[g as usize];
         let min_surplus = match g {
-            GoodKind::Grain | GoodKind::Bread | GoodKind::Firewood | GoodKind::Timber => 18,
+            GoodKind::Grain | GoodKind::Bread | GoodKind::Firewood | GoodKind::Timber => 16,
             _ => 8,
         };
         if stock < min_surplus {
             continue;
         }
+        let qty = (stock / 4).clamp(4, 16) as u16;
+        if (qty as u32) > stock || qty < 4 {
+            continue;
+        }
         let spread = target.market_prices[g as usize] as i32 - origin.market_prices[g as usize] as i32;
-        if spread >= 1 || (stock >= min_surplus * 2 && target.stockpiles[g as usize] < 6) {
-            let qty = (stock / 4).clamp(4, 16) as u16;
-            let score = spread * 4 + (stock as i32 / 10);
+        let mut need_bonus = 0i32;
+        if target_hungry && matches!(g, GoodKind::Bread | GoodKind::Grain | GoodKind::Fish) {
+            need_bonus += 45;
+        }
+        if target_cold && g == GoodKind::Firewood {
+            need_bonus += 40;
+        }
+        if target_has_scaffolds
+            && matches!(g, GoodKind::Timber | GoodKind::Stone)
+            && target.stockpiles[g as usize] < 24
+        {
+            need_bonus += 32;
+        }
+        if (target_at_war || target.stockpiles[GoodKind::Arms as usize] < 6)
+            && matches!(g, GoodKind::IronOre | GoodKind::Tools | GoodKind::Arms)
+        {
+            need_bonus += 26;
+        }
+        if spread >= 1 || need_bonus > 0 || (stock >= min_surplus * 2 && target.stockpiles[g as usize] < 6) {
+            let score = spread * 4 + need_bonus + (stock as i32 / 10);
             if best.is_none_or(|(bs, _, _)| score > bs) {
                 best = Some((score, g, qty));
             }
@@ -558,22 +625,61 @@ fn maybe_route_bandit_ambush(world: &mut SimWorld, cidx: usize, pos: (u16, u16))
         .filter(|c| c.active && c.kind == CampKind::OutlawBand)
         .count();
     if active_outlaws < 6 {
-        let outlaw_leader = world
+        // Pick an OFF-ROAD dry walkable wilderness tile 2..=4 tiles to the side of the road
+        // strictly >= 6 tiles from ALL living towns (`camp_inside_town_or_on_road == 0`)!
+        let mut camp_tile_opt: Option<(u16, u16)> = None;
+        'find_offroad: for r in 2i32..=4 {
+            for (dx, dy) in [
+                (r, 0), (-r, 0), (0, r), (0, -r),
+                (r, r), (-r, r), (r, -r), (-r, -r),
+            ] {
+                let nx = pos.0 as i32 + dx;
+                let ny = pos.1 as i32 + dy;
+                if !world.in_bounds(nx, ny) {
+                    continue;
+                }
+                let cand = (nx as u16, ny as u16);
+                let tile = world.tile(cand.0, cand.1);
+                if tile.road != RoadTier::None
+                    || tile.building.is_some()
+                    || tile.wall != WallKind::None
+                    || !tile.terrain.is_walkable_land()
+                {
+                    continue;
+                }
+                let far_all = world.towns.iter().filter(|t| t.alive).all(|t| {
+                    t.center.0.abs_diff(cand.0).max(t.center.1.abs_diff(cand.1)) >= 6
+                });
+                if far_all {
+                    camp_tile_opt = Some(cand);
+                    break 'find_offroad;
+                }
+            }
+        }
+        // Require >= 2 free living Outcasts (`one_member_camps == 0`) before spawning a new OutlawBand!
+        let outcasts: Vec<PersonId> = world
             .people
             .iter()
-            .find(|p| p.alive && matches!(p.role, SocialRole::Outcast { .. }))
-            .map(|p| p.id);
+            .filter(|p| {
+                p.alive
+                    && matches!(p.role, SocialRole::Outcast { .. })
+                    && !world.camps.iter().any(|c| c.active && c.members.contains(&p.id))
+            })
+            .map(|p| p.id)
+            .take(4)
+            .collect();
         world.caravans[cidx].gold_carried -= loot;
-        if let Some(leader_id) = outlaw_leader {
+        if let (Some(camp_tile), true) = (camp_tile_opt, outcasts.len() >= 2) {
+            let leader_id = outcasts[0];
             let cid = crate::id::CampId(world.camps.len() as u32);
             world.camps.push(LandlessCamp {
                 id: cid,
                 name: format!("Road Bandits #{}", cid.0 + 1),
                 kind: CampKind::OutlawBand,
                 leader_id,
-                members: vec![leader_id],
-                tile: pos,
-                target_tile: pos,
+                members: outcasts,
+                tile: camp_tile,
+                target_tile: camp_tile,
                 treasury: loot,
                 rations_days: 20,
                 hired_by: None,
@@ -662,7 +768,9 @@ fn collect_transit_tolls(world: &mut SimWorld, cidx: usize, pos: (u16, u16)) {
                 }
             }
         }
-    } else if tile.terrain == TerrainKind::MountainPass || tile.wall == WallKind::Gatehouse {
+    } else if tile.terrain == TerrainKind::MountainPass
+        || matches!(tile.wall, WallKind::Gatehouse | WallKind::TimberGate)
+    {
         // 2. Mountain Pass & Chokepoint Gatehouse toll collection (2-4g)
         if let Some(owner_tid) = tile.owner_town {
             if owner_tid != world.caravans[cidx].origin_town {
@@ -750,17 +858,31 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
             crate::tech::grant_experiential_tech_progress(world, target, TechId::Mathematics, 3);
         }
 
-        // Load return cargo if target has surplus and march back home
+        // Load return cargo (>= 4 units) if target has surplus needed by origin; else carry 0 cargo (gold profit only)
+        let orig_has_scaffolds = world.town(origin).is_some_and(|o| !o.scaffolds.is_empty());
+        let orig_realm = world
+            .town(origin)
+            .map(|o| crate::titles::top_liege(world, o.barony_title));
+        let orig_at_war = orig_realm.is_some_and(|r| crate::war::is_realm_at_war(world, r));
         let ret_cargo = match (world.town(target), world.town(origin)) {
-            (Some(t), Some(o)) if t.alive && o.alive => pick_best_surplus_good(t, o),
+            (Some(t), Some(o)) if t.alive && o.alive => pick_best_surplus_good(
+                t,
+                o,
+                world.clock.season,
+                orig_has_scaffolds,
+                orig_at_war,
+            ),
             _ => None,
         };
+        world.caravans[cidx].amount = 0;
         if let Some((rg, rqty)) = ret_cargo {
             if let Some(t) = world.town_mut(target) {
                 let take = (rqty as u32).min(t.stockpiles[rg as usize]);
-                t.stockpiles[rg as usize] -= take;
-                world.caravans[cidx].good = rg;
-                world.caravans[cidx].amount = take as u16;
+                if take >= 4 {
+                    t.stockpiles[rg as usize] -= take;
+                    world.caravans[cidx].good = rg;
+                    world.caravans[cidx].amount = take as u16;
+                }
             }
         }
         world.caravans[cidx].returning = true;
@@ -962,7 +1084,15 @@ fn pick_best_sea_trade_target(
             }
         }
 
-        if let Some((good, qty)) = pick_best_surplus_good(o_town, t_town) {
+        let target_scaffolds = !t_town.scaffolds.is_empty();
+        let target_at_war = crate::war::is_realm_at_war(world, realm_t);
+        if let Some((good, qty)) = pick_best_surplus_good(
+            o_town,
+            t_town,
+            world.clock.season,
+            target_scaffolds,
+            target_at_war,
+        ) {
             let spread = t_town.market_prices[good as usize] as i32
                 - o_town.market_prices[good as usize] as i32;
             let mut score = spread * 9 + 18;

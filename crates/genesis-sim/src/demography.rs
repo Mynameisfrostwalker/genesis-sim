@@ -1054,6 +1054,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
         seasonal_ledger: TownLedger::default(),
         colonial_charter_vassal: false,
         food_price_bp: 100,
+        dynamic_wage_bp: 100,
         senate_last_vote: None,
     };
     world.towns.push(town);

@@ -995,57 +995,69 @@ fn step_reformations_and_syncretism(world: &mut SimWorld) {
     }
 
     // 2. Border Syncretism along peaceful multi-faith trade routes & hubs
-    let mut border_pairs: BTreeSet<(FaithId, FaithId)> = BTreeSet::new();
-    for tw in &world.towns {
-        if !tw.alive {
-            continue;
-        }
-        let Some(fa) = tw.faith_id else {
-            continue;
-        };
-        for &partner in &tw.trade_partners {
-            if !crate::diplomacy::can_towns_interact(world, tw.id, partner, true, false) {
+    //    Enforces Sprint 31's 40+ year requirement and 25+ years of established history for both faiths!
+    if year >= 40 {
+        let mut border_pairs: BTreeSet<(FaithId, FaithId)> = BTreeSet::new();
+        for tw in &world.towns {
+            if !tw.alive {
                 continue;
             }
-            if let Some(fb) = world.town(partner).filter(|p| p.alive).and_then(|p| p.faith_id) {
-                if fa != fb {
-                    let already = world
-                        .faith(fa)
-                        .is_some_and(|f| f.syncretic_with.contains(&fb));
-                    if !already {
-                        border_pairs.insert((fa.min(fb), fa.max(fb)));
+            let Some(fa) = tw.faith_id else {
+                continue;
+            };
+            let fa_mature = world
+                .faith(fa)
+                .is_some_and(|f| year.saturating_sub(f.founded_year) >= 25);
+            if !fa_mature {
+                continue;
+            }
+            for &partner in &tw.trade_partners {
+                if !crate::diplomacy::can_towns_interact(world, tw.id, partner, true, false) {
+                    continue;
+                }
+                if let Some(fb) = world.town(partner).filter(|p| p.alive).and_then(|p| p.faith_id) {
+                    if fa != fb {
+                        let fb_mature = world
+                            .faith(fb)
+                            .is_some_and(|f| year.saturating_sub(f.founded_year) >= 25);
+                        let already = world
+                            .faith(fa)
+                            .is_some_and(|f| f.syncretic_with.contains(&fb));
+                        if fb_mature && !already {
+                            border_pairs.insert((fa.min(fb), fa.max(fb)));
+                        }
                     }
                 }
             }
         }
-    }
-    for (fa, fb) in border_pairs {
-        if world.rng.chance_pct(14) {
-            if let Some(f) = world.faiths.get_mut(fa.index()) {
-                f.syncretic_with.insert(fb);
+        for (fa, fb) in border_pairs {
+            if world.rng.chance_pct(14) {
+                if let Some(f) = world.faiths.get_mut(fa.index()) {
+                    f.syncretic_with.insert(fb);
+                }
+                if let Some(f) = world.faiths.get_mut(fb.index()) {
+                    f.syncretic_with.insert(fa);
+                }
+                world.counters.border_syncretisms =
+                    world.counters.border_syncretisms.saturating_add(1);
+                let na = world.faith(fa).map(|f| f.name.clone()).unwrap_or_default();
+                let nb = world.faith(fb).map(|f| f.name.clone()).unwrap_or_default();
+                let hs = world.faith(fa).and_then(|f| f.holy_site_town);
+                let tile = hs.and_then(|tid| world.town(tid).map(|t| t.center));
+                crate::chronicle::log_chronicle(
+                    world,
+                    ChronicleCategory::Faith,
+                    false,
+                    format!("Border Syncretism: {} and {} adopted mutual concord", na, nb),
+                    "Sustained peaceful trade between bordering faithful eased doctrinal hostility."
+                        .to_string(),
+                    hs,
+                    tile,
+                    Vec::new(),
+                    None,
+                );
+                break;
             }
-            if let Some(f) = world.faiths.get_mut(fb.index()) {
-                f.syncretic_with.insert(fa);
-            }
-            world.counters.border_syncretisms =
-                world.counters.border_syncretisms.saturating_add(1);
-            let na = world.faith(fa).map(|f| f.name.clone()).unwrap_or_default();
-            let nb = world.faith(fb).map(|f| f.name.clone()).unwrap_or_default();
-            let hs = world.faith(fa).and_then(|f| f.holy_site_town);
-            let tile = hs.and_then(|tid| world.town(tid).map(|t| t.center));
-            crate::chronicle::log_chronicle(
-                world,
-                ChronicleCategory::Faith,
-                false,
-                format!("Border Syncretism: {} and {} adopted mutual concord", na, nb),
-                "Sustained peaceful trade between bordering faithful eased doctrinal hostility."
-                    .to_string(),
-                hs,
-                tile,
-                Vec::new(),
-                None,
-            );
-            break;
         }
     }
 
@@ -1238,6 +1250,38 @@ fn step_head_of_faith_and_heresy_trials(world: &mut SimWorld) {
                 .clerical_decadence
                 .saturating_sub((-dec_delta) as u8);
         }
+    }
+
+    // 1.5 Organic Divine Favour generation from Temples, Relics & active Holy Pilgrimages
+    let mut devotion_gain: u32 = 0;
+    for tw in &world.towns {
+        if !tw.alive {
+            continue;
+        }
+        let has_temple = tw.buildings.iter().any(|&bid| {
+            world
+                .buildings
+                .get(bid.index())
+                .is_some_and(|b| b.kind == crate::types::BuildingKind::Temple)
+        });
+        if has_temple {
+            devotion_gain = devotion_gain.saturating_add(1);
+        }
+        if !tw.relics.is_empty() {
+            devotion_gain = devotion_gain.saturating_add(1);
+        }
+    }
+    let active_pilgrimages = world
+        .gatherings
+        .iter()
+        .filter(|g| g.kind == crate::types::GatheringKind::HolyPilgrimage)
+        .count() as u32;
+    devotion_gain = devotion_gain.saturating_add(active_pilgrimages.saturating_mul(2));
+    if devotion_gain > 0 {
+        world.divine_favour = world
+            .divine_favour
+            .saturating_add(devotion_gain.min(6))
+            .min(500);
     }
 
     // 2. Zealous heresy trials (STRICT Self-Faith Heresy Guard -> `imprisoned_own_faith_leader == 0`!)

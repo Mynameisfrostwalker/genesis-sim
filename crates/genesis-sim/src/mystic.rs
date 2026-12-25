@@ -12,6 +12,80 @@ use crate::types::{
 };
 use crate::world::SimWorld;
 
+/// Returns crisp human-readable `(power, trade_off)` descriptions for every `ArtifactKind`.
+pub fn artifact_power_and_tradeoff(kind: ArtifactKind) -> (&'static str, &'static str) {
+    match kind {
+        ArtifactKind::StarforgedBlade => (
+            "+25% duel & battle prowess from meteorite steel",
+            "Coveted by rival warriors — sparks honor duels & raids",
+        ),
+        ArtifactKind::BladeOfMurmurs => (
+            "+20% combat edge & whispers enemy plots",
+            "Slowly raises Stress as its murmurs haunt the bearer",
+        ),
+        ArtifactKind::HornOfTheOldKings => (
+            "+18% army morale & levy rallying power",
+            "Draws ambitious claimants seeking the ancient crown",
+        ),
+        ArtifactKind::AegisOfTheFirstWall => (
+            "Cuts enemy siege progress by 25% against the host town",
+            "Targeted first when besiegers sack a city",
+        ),
+        ArtifactKind::CrownOfTheSunlessKing => (
+            "+2 seasonal legitimacy & commanding presence",
+            "Inflicts steady Stress from the weight of the pale crown",
+        ),
+        ArtifactKind::DiademOfConcord => (
+            "-3 town unrest & -4 war exhaustion each season",
+            "Envied by rival courts during diplomatic summits",
+        ),
+        ArtifactKind::SceptreOfTheGoldenScale => (
+            "+12g seasonal trade profit & trims sovereign debt",
+            "Attracts thieves & covetous merchant rivals",
+        ),
+        ArtifactKind::ChaliceOfTheOracle => (
+            "+45 seasonal research & doubles prophetic World Omen frequency",
+            "Coveted by rival scholars and occultists",
+        ),
+        ArtifactKind::TomeOfUnmaking => (
+            "+65 seasonal research speed in arcane & scholarly lore",
+            "Inflicts heavy Stress (+6..8/yr) on its reader",
+        ),
+        ArtifactKind::VeilOfTheMirror => (
+            "+10 secrecy to all active schemes led by the bearer",
+            "Breeds court suspicion if exposed",
+        ),
+        ArtifactKind::LoomOfOaths => (
+            "Upgrades Weak Hooks to Strong Hooks & steadies colonial oaths",
+            "Binds the bearer into tangled feudal obligations",
+        ),
+        ArtifactKind::BoughOfTheWorldTree => (
+            "+10 seasonal granary food & -12 plague severity",
+            "Prized by plagued realms and foreign raiders",
+        ),
+        ArtifactKind::CompassOfTheDrownedStar => (
+            "Boosts ship speed to 6 tiles/day & +15% naval combat power",
+            "Hunted relentlessly by corsairs and rival captains",
+        ),
+        ArtifactKind::LanternOfTheDawn => (
+            "+2 faith fervor & -15 plague severity in host town",
+            "Marks the bearer in religious wars and heresies",
+        ),
+        ArtifactKind::HeartOfTheHearthStone => (
+            "Wards Winter/Ice Age with +16 food, +6 firewood & +5 Great Work progress",
+            "Heavy stone relic coveted by cold northern realms",
+        ),
+        ArtifactKind::VialOfTheMire => (
+            "Mitigates plague lethality & +8% murder scheme lethality",
+            "Dark reputation among pious neighbours",
+        ),
+        ArtifactKind::MasterworkBlade => ("Fine smith-forged steel (+8% duel prowess)", "No curse"),
+        ArtifactKind::MasterworkCodex => ("Illuminated treatise (+15 seasonal research)", "No curse"),
+        ArtifactKind::MasterworkLedger => ("Guild master ledger (+6g seasonal trade)", "No curse"),
+        ArtifactKind::MasterworkCrown => ("Regal circlet (+1 seasonal legitimacy)", "No curse"),
+    }
+}
+
 /// Returns `true` if `town_id` controls a `MythicSite` of the given `SiteKind`.
 pub fn town_has_site_kind(world: &SimWorld, town_id: TownId, kind: SiteKind) -> bool {
     world

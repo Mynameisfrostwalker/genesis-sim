@@ -274,6 +274,20 @@ pub fn step_season_climate(world: &mut SimWorld) {
                     severity: sev,
                     days_remaining: DAYS_PER_SEASON,
                 });
+                if sev >= 45 {
+                    let tname = world.town(tid).map(|t| t.name.clone()).unwrap_or_default();
+                    crate::chronicle::log_chronicle(
+                        world,
+                        crate::types::ChronicleCategory::Climate,
+                        false,
+                        format!("River flooding swept through the lowlands of {}", tname),
+                        "Why: Seasonal snowmelt and heavy rain overflowed local riverbanks.".to_string(),
+                        Some(tid),
+                        Some(center),
+                        Vec::new(),
+                        None,
+                    );
+                }
                 if let Some(t) = world.town_mut(tid) {
                     let grain_loss = (t.stockpiles[GoodKind::Grain as usize] * (sev as u32)) / 260;
                     t.stockpiles[GoodKind::Grain as usize] =
@@ -317,6 +331,20 @@ pub fn step_season_climate(world: &mut SimWorld) {
                     severity: sev,
                     days_remaining: DAYS_PER_SEASON,
                 });
+                if sev >= 45 {
+                    let tname = world.town(tid).map(|t| t.name.clone()).unwrap_or_default();
+                    crate::chronicle::log_chronicle(
+                        world,
+                        crate::types::ChronicleCategory::Climate,
+                        false,
+                        format!("A violent coastal gale battered the harbour of {}", tname),
+                        "Why: Autumn and winter sea storms pounded exposed piers and shipping.".to_string(),
+                        Some(tid),
+                        Some(center),
+                        Vec::new(),
+                        None,
+                    );
+                }
                 // Lightly damage unshielded ships owned by this town at sea
                 let dmg = (sev / 6).max(4);
                 for ship in &mut world.ships {

@@ -525,23 +525,105 @@ impl SimWorld {
         // Keep wars, regencies, town economy breakdowns, and milestones 100% reconciled
         // at end of every day so live frames AND Tick-0 Save->Reload stay bit-exact!
         self.reconcile_wars_and_regencies();
+        self.reconcile_camps_and_outlaws_daily();
         crate::economy::recompute_all_town_economies(self);
         crate::chronicle::update_milestones(self);
 
         // Sync discrete mover prev_tile -> tile at end of every day identically at 1x and 100x
-        // so `step_subtick_visual()` never causes 1x vs 100x `state_hash()` divergence!
+        // (including deactivated armies/ships so mid-day disbands NEVER diverge `state_hash()`!).
         for a in &mut self.armies {
-            if a.active {
-                a.prev_tile = a.tile;
-            }
+            a.prev_tile = a.tile;
         }
         for s in &mut self.ships {
-            if s.active {
-                s.prev_tile = s.tile;
-            }
+            s.prev_tile = s.tile;
         }
         for d in &mut self.deer_herds {
             d.prev_tile = d.tile;
+        }
+    }
+
+    /// Daily invariant guard: prunes dead camp members, disbands any active camp that fell below
+    /// 2 living members (`one_member_camps == 0`), and relocates any stray `OutcastKind::Outlaw`
+    /// still in `ActivityMode::InTown` to `WildernessExile` outside town (`outlaw_inside_town == 0`).
+    fn reconcile_camps_and_outlaws_daily(&mut self) {
+        let mut lone_survivors: Vec<(PersonId, (u16, u16))> = Vec::new();
+        for c_idx in 0..self.camps.len() {
+            if !self.camps[c_idx].active {
+                continue;
+            }
+            let alive_members: Vec<PersonId> = self.camps[c_idx]
+                .members
+                .iter()
+                .copied()
+                .filter(|&pid| self.people.get(pid.index()).is_some_and(|p| p.alive))
+                .collect();
+            self.camps[c_idx].members = alive_members;
+            if self.camps[c_idx].members.len() < 2 {
+                let camp_tile = self.camps[c_idx].tile;
+                if let Some(&lone) = self.camps[c_idx].members.first() {
+                    lone_survivors.push((lone, camp_tile));
+                }
+                self.camps[c_idx].active = false;
+                self.camps[c_idx].hired_by = None;
+                self.camps[c_idx].active_contract = None;
+                self.camps[c_idx].members.clear();
+            } else if !self.camps[c_idx].members.contains(&self.camps[c_idx].leader_id) {
+                self.camps[c_idx].leader_id = self.camps[c_idx].members[0];
+            }
+        }
+        for (pid, _camp_tile) in lone_survivors {
+            let home_town = self.people.get(pid.index()).map(|p| p.home_town);
+            if let Some(ht) = home_town {
+                if let Some(t) = self.town_mut(ht) {
+                    t.residents.retain(|&id| id != pid);
+                }
+                let out_tile = crate::travel::find_outside_town_walkable_tile(self, ht, 3);
+                if let Some(p) = self.person_mut(pid) {
+                    if p.alive {
+                        p.prev_tile = p.tile;
+                        p.tile = out_tile;
+                        p.walk_target = None;
+                        p.walk_path.clear();
+                        p.activity = ActivityMode::WildernessExile {
+                            banished_from: ht,
+                            camp_tile: out_tile,
+                        };
+                    }
+                }
+            }
+        }
+
+        // Evict any living OutcastKind::Outlaw still sitting in ActivityMode::InTown
+        let stray_outlaws: Vec<(PersonId, TownId)> = self
+            .people
+            .iter()
+            .filter(|p| {
+                p.alive
+                    && matches!(
+                        p.role,
+                        SocialRole::Outcast {
+                            kind: OutcastKind::Outlaw
+                        }
+                    )
+                    && matches!(p.activity, ActivityMode::InTown { .. })
+            })
+            .map(|p| (p.id, p.home_town))
+            .collect();
+        for (pid, ht) in stray_outlaws {
+            if let Some(t) = self.town_mut(ht) {
+                t.residents.retain(|&id| id != pid);
+            }
+            let out_tile = crate::travel::find_outside_town_walkable_tile(self, ht, 3);
+            if let Some(p) = self.person_mut(pid) {
+                p.prev_tile = p.tile;
+                p.tile = out_tile;
+                p.walk_target = None;
+                p.walk_path.clear();
+                p.activity = ActivityMode::WildernessExile {
+                    banished_from: ht,
+                    camp_tile: out_tile,
+                };
+            }
         }
     }
 

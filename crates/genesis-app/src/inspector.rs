@@ -146,7 +146,7 @@ fn draw_town_inspector(
             }
             let pinned = app.world.watch_pins.contains(&WatchPin::Town(town_id));
             if ui
-                .add(theme::gold_button("*", pinned).min_size(Vec2::new(24.0, 24.0)))
+                .add(theme::gold_button(if pinned { "★" } else { "☆" }, pinned).min_size(Vec2::new(24.0, 24.0)))
                 .on_hover_text("Pin town to Watchlist")
                 .clicked()
             {
@@ -435,10 +435,11 @@ fn draw_town_overview(
         });
         ui.label(
             RichText::new(format!(
-                "Out: Gar -{}g | Civic -{}g | Upkeep -{}g | Food {}/{} | Iron: {}",
+                "Out: Gar -{}g | Civic -{}g | Upkeep -{}g | Wages: {:.2}x | Food {}/{} | Iron: {}",
                 ldg.garrison_wages,
                 ldg.civic_wages,
                 ldg.upkeep_cost,
+                (town.dynamic_wage_bp as f32) / 100.0,
                 ldg.food_produced,
                 ldg.food_consumed,
                 iron_status
@@ -2005,7 +2006,7 @@ fn draw_character_inspector(
 
                     let pinned = app.world.watch_pins.contains(&WatchPin::Person(person_id));
                     if ui
-                        .add(theme::gold_button(if pinned { "* Pinned" } else { "* Pin" }, pinned))
+                        .add(theme::gold_button(if pinned { "★ Pinned" } else { "★ Pin" }, pinned))
                         .clicked()
                     {
                         app.execute_cmd(PlayerCommand::ToggleWatchPin(WatchPin::Person(person_id)));
@@ -2255,6 +2256,7 @@ fn draw_char_sheet(
 ) {
     let mut jump_town: Option<TownId> = None;
     let mut jump_person: Option<PersonId> = None;
+    let mut jump_tile: Option<(u16, u16)> = None;
     let mut toggle_pin: Option<WatchPin> = None;
 
     // 1. Ambition & Mastery
@@ -2414,12 +2416,17 @@ fn draw_char_sheet(
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let pinned = app.world.watch_pins.contains(&WatchPin::Artifact(aid));
-                                if ui.small_button(if pinned { "*" } else { "o" }).clicked() {
+                                if ui.small_button(if pinned { "★" } else { "☆" }).clicked() {
                                     toggle_pin = Some(WatchPin::Artifact(aid));
                                 }
                             });
                         })
                         .response;
+                    ui.label(
+                        RichText::new(format!("  Power: {} | Trade-off: {}", power, tradeoff))
+                            .color(if art.is_mythic { theme::MYTHIC_CYAN } else { theme::TEXT_MUTED })
+                            .size(10.5),
+                    );
                     if resp.hovered() {
                         *left_tooltip = Some((
                             resp.rect.left_top(),
@@ -2458,6 +2465,127 @@ fn draw_char_sheet(
         }
     });
 
+    // 7. Complete Sheet Summary: Ambition, Path & Guild/Company, Property, Family / Liege / Friends / Rivals
+    theme::section_card(ui, |ui| {
+        ui.label(RichText::new("Ambition & Standing").color(theme::GOLD).strong().size(11.5));
+        if let Some(amb) = &person.ambition {
+            ui.label(
+                RichText::new(format!("Ambition: {} ({}%)", amb, person.ambition_progress))
+                    .color(theme::GOLD_BRIGHT)
+                    .size(11.0),
+            );
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+            ui.painter().rect_filled(rect, CornerRadius::same(2), theme::BG_DARK);
+            let fill = Rect::from_min_size(
+                rect.min,
+                Vec2::new(rect.width() * (person.ambition_progress as f32 / 100.0).clamp(0.0, 1.0), rect.height()),
+            );
+            ui.painter().rect_filled(fill, CornerRadius::same(2), theme::GOLD);
+        } else if person.age < 16 {
+            ui.label(RichText::new("Ambition: Too young to have one").color(theme::TEXT_MUTED).size(11.0));
+        } else {
+            ui.label(RichText::new("Ambition: Content with current station").color(theme::TEXT_MUTED).size(11.0));
+        }
+
+        // Path & Guild / Company
+        let path_txt = match &person.life_path {
+            Some(lp) if lp.completed => format!("{} (Completed)", lp.kind.label()),
+            Some(lp) => format!("{} (step {} of {})", lp.kind.label(), lp.step.clamp(1, LIFE_PATH_TOTAL_STEPS), LIFE_PATH_TOTAL_STEPS),
+            None => "No active Life Path".to_string(),
+        };
+        let company_txt = app
+            .world
+            .camps
+            .iter()
+            .find(|c| c.active && (c.leader_id == person.id || c.members.contains(&person.id)))
+            .map(|c| c.name.clone())
+            .or_else(|| {
+                app.world.town(person.home_town).map(|t| match person.role {
+                    SocialRole::Clergy { .. } => format!("Clergy of {}", t.name),
+                    SocialRole::Burgher { .. } => format!("{} Guild", t.name),
+                    _ => format_social_role(&app.world, person),
+                })
+            })
+            .unwrap_or_else(|| format_social_role(&app.world, person));
+        ui.label(RichText::new(format!("Path: {} | Company: {}", path_txt, company_txt)).color(theme::TEXT_PRIMARY).size(11.0));
+
+        // Property (clickable links jumping camera to building tile!)
+        if person.owned_properties.is_empty() {
+            ui.label(RichText::new("Property: None owned").color(theme::TEXT_MUTED).size(11.0));
+        } else {
+            ui.label(RichText::new("Property:").color(theme::TEXT_MUTED).size(11.0));
+            for &pr_id in person.owned_properties.iter().take(4) {
+                if let Some(pr) = app.world.properties.get(pr_id.index()) {
+                    let b_tile = app.world.buildings.get(pr.building_id.index()).map(|b| b.tile);
+                    let lbl = format!("  {} ({}g)", pr.kind.label(), pr.estimated_value);
+                    if b_tile.is_some() {
+                        if ui.link(RichText::new(lbl).size(11.0)).clicked() {
+                            jump_tile = b_tile;
+                        }
+                    } else {
+                        ui.label(RichText::new(lbl).size(11.0));
+                    }
+                }
+            }
+        }
+    });
+
+    theme::section_card(ui, |ui| {
+        ui.label(RichText::new("Family, Liege, Friends & Rivals").color(theme::GOLD).strong().size(11.5));
+        let mut shown_any = false;
+        let liege_id = titles::primary_title(&app.world, person.id)
+            .and_then(|tid| app.world.title(tid))
+            .and_then(|t| t.de_facto_liege)
+            .and_then(|lid| app.world.title(lid))
+            .and_then(|lt| lt.holder)
+            .filter(|&lid| lid != person.id);
+        let mut links: Vec<(&str, PersonId)> = Vec::new();
+        if let Some(lid) = liege_id {
+            links.push(("Liege", lid));
+        }
+        if let Some(sp) = person.spouse {
+            links.push(("Spouse", sp));
+        }
+        if let Some(fa) = person.father {
+            links.push(("Father", fa));
+        }
+        if let Some(mo) = person.mother {
+            links.push(("Mother", mo));
+        }
+        for (lbl, other) in links {
+            shown_any = true;
+            let op = app.world.get_opinion_breakdown(person.id, other).total;
+            let op_col = if op >= 15 { theme::GOOD_GREEN } else if op <= -15 { theme::BAD_RED } else { theme::TEXT_MUTED };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}:", lbl)).color(theme::TEXT_MUTED).size(11.0));
+                if ui.link(RichText::new(app.world.full_name(other)).size(11.0)).clicked() {
+                    jump_person = Some(other);
+                }
+                ui.label(RichText::new(format!("({:+})", op)).color(op_col).size(10.5));
+            });
+        }
+        for (&other, &rel) in person.relations.iter().take(6) {
+            shown_any = true;
+            let op = app.world.get_opinion_breakdown(person.id, other).total;
+            let r_col = match rel {
+                RelationshipKind::Friend | RelationshipKind::BestFriend | RelationshipKind::Lover | RelationshipKind::Mentor | RelationshipKind::Apprentice => theme::GOOD_GREEN,
+                RelationshipKind::Rival | RelationshipKind::Nemesis | RelationshipKind::SwornVengeance => theme::BAD_RED,
+                RelationshipKind::Ward | RelationshipKind::Hostage => theme::WARN_AMBER,
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{:?}:", rel)).color(r_col).size(11.0));
+                if ui.link(RichText::new(app.world.full_name(other)).size(11.0)).clicked() {
+                    jump_person = Some(other);
+                }
+                let op_col = if op >= 15 { theme::GOOD_GREEN } else if op <= -15 { theme::BAD_RED } else { theme::TEXT_MUTED };
+                ui.label(RichText::new(format!("({:+})", op)).color(op_col).size(10.5));
+            });
+        }
+        if !shown_any {
+            ui.label(RichText::new("No close family, liege, or sworn bonds yet.").color(theme::TEXT_MUTED).size(11.0));
+        }
+    });
+
     if let Some(pin) = toggle_pin {
         app.execute_cmd(PlayerCommand::ToggleWatchPin(pin));
     }
@@ -2465,6 +2593,8 @@ fn draw_char_sheet(
         app.select_town(tid, true);
     } else if let Some(pid) = jump_person {
         app.select_person(pid, false);
+    } else if let Some(tile) = jump_tile {
+        app.focus_tile(tile, Some(2.0));
     }
 }
 

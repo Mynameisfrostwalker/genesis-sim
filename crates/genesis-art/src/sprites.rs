@@ -1,4 +1,4 @@
-//! Procedural pixel-art sprites for all 19 building types (with Dusk/Night lit windows
+﻿//! Procedural pixel-art sprites for all 19 building types (with Dusk/Night lit windows
 //! & multi-tile Grand Monuments), visible Scaffolds, atomic single-pass 16x16 Villagers,
 //! 6 Vessel classes, Harbor Blockade iron chain & pennant, Siege engines & smoke,
 //! Landless Camps, Caravans, Deer herds, and all 12 glowing Mythic Sites.
@@ -220,6 +220,9 @@ pub fn render_villager_atomic(
         // Armored chestplate sheen
         s.fill_rect(6, body_top, 4, 3, [164, 174, 190]);
         s.hline(6, 9, body_top, [212, 220, 232]);
+        // Subtle helmet plume so watchmen/soldiers read instantly in battle
+        s.set_rgb(7, head_top - 2, realm_rgb);
+        s.set_rgb(8, head_top - 2, lighten(realm_rgb, 0.25));
     } else {
         // Natural hair cap
         s.hline(6, 9, head_top, hair);
@@ -471,6 +474,12 @@ pub struct SpriteAtlas {
     pub tent_outlaw: Sprite,
     pub caravan_wagon: Sprite,
     pub deer_herd: Sprite,
+    /// Forest wolf predator sprite
+    pub wolf: Sprite,
+    /// Matching wooden palisade gate & watchtower sprites (for wall_tier == 1)
+    pub timber_gate_open: Sprite,
+    pub timber_gate_locked: Sprite,
+    pub timber_tower: Sprite,
     /// All 12 Mythic Sites `[site_idx 0..12][anim_frame 0..2]`
     pub mythic_sites: [[Sprite; 2]; 12],
 }
@@ -579,6 +588,10 @@ impl SpriteAtlas {
             tent_outlaw: bake_camp_tent([72, 68, 78], [218, 68, 68]),
             caravan_wagon: bake_caravan_wagon(),
             deer_herd: bake_deer_herd(),
+            wolf: bake_wolf(),
+            timber_gate_open: bake_timber_gate(false),
+            timber_gate_locked: bake_timber_gate(true),
+            timber_tower: bake_timber_tower(),
             mythic_sites,
         }
     }
@@ -1003,6 +1016,7 @@ fn bake_town_hall(tier: u8, lit: bool) -> Sprite {
     }
 }
 
+
 fn bake_temple(tier: u8, lit: bool) -> Sprite {
     match tier {
         1 => {
@@ -1088,6 +1102,7 @@ fn bake_temple(tier: u8, lit: bool) -> Sprite {
         }
     }
 }
+
 
 fn bake_dock_pier_dir(dir: u8) -> Sprite {
     let mut s = Sprite::new(16, 16);
@@ -1922,6 +1937,7 @@ fn bake_mythic_site(kind: SiteKind, frame: u8) -> Sprite {
 }
 
 
+
 /// 4 distinct farm crop growth stages driven by `Building::crop_growth`:
 /// 0 = freshly tilled soil, 1 = tender sprouts, 2 = lush green grain, 3 = golden ripe wheat!
 fn bake_farm_stage(stage: u8) -> Sprite {
@@ -2201,4 +2217,139 @@ fn bake_great_work(kind: GreatWorkKind) -> Sprite {
             s
         }
     }
+}
+
+/// Snarling grey-brown Forest Wolf sprite (facing right; flipped at blit time when facing left).
+fn bake_wolf() -> Sprite {
+    let mut s = Sprite::new(16, 16);
+    let fur = [112, 108, 104];
+    let fur_dk = [72, 68, 66];
+    let fur_hi = [152, 146, 138];
+    let belly = [182, 176, 166];
+    let amber = [244, 198, 68];
+
+    // Ground shadow
+    s.hline(3, 12, 13, [20, 22, 30, 125]);
+    // Bushy tail (left)
+    s.fill_rect(1, 7, 3, 2, rgb_to_rgba(fur_dk, 255));
+    s.set_rgb(2, 6, fur);
+    s.set_rgb(1, 8, fur_hi);
+    // Body & shoulder ruff
+    s.fill_rect(4, 7, 7, 4, rgb_to_rgba(fur, 255));
+    s.hline(5, 10, 7, rgb_to_rgba(fur_hi, 255));
+    s.hline(5, 9, 10, rgb_to_rgba(belly, 255));
+    // Thick shoulder mane
+    s.fill_rect(9, 6, 3, 4, rgb_to_rgba(fur_hi, 255));
+    // Four sturdy legs
+    s.vline(4, 11, 13, rgb_to_rgba(fur_dk, 255));
+    s.vline(6, 11, 13, rgb_to_rgba(fur, 255));
+    s.vline(9, 11, 13, rgb_to_rgba(fur_dk, 255));
+    s.vline(11, 11, 13, rgb_to_rgba(fur, 255));
+    // Head, pointed ears & snarling snout (right)
+    s.fill_rect(10, 5, 4, 4, rgb_to_rgba(fur, 255));
+    s.set_rgb(10, 4, fur_dk); // back ear
+    s.set_rgb(12, 4, fur_dk); // front ear
+    s.set_rgb(12, 5, fur_hi);
+    s.fill_rect(13, 7, 2, 2, rgb_to_rgba(fur_dk, 255)); // snout
+    s.set_rgb(14, 7, [28, 24, 26]); // nose
+    s.set_rgb(13, 8, [238, 232, 218]); // fang gleam
+    // Glowing amber predator eye
+    s.set_rgb(12, 6, amber);
+
+    s.add_outline(OUTLINE_DARK);
+    s
+}
+
+/// Matching wooden Timber Palisade Gatehouse (`wall_tier == 1`, zero stone pixels!).
+fn bake_timber_gate(locked: bool) -> Sprite {
+    let mut s = Sprite::new(16, 16);
+    let log_hi = [164, 116, 66];
+    let log_mid = [126, 84, 46];
+    let log_dk = [86, 56, 32];
+    let beam = [104, 68, 38];
+    let iron = [92, 98, 108];
+
+    // Heavy left & right vertical log towers flanking the gate passage
+    for &(tx, tw) in &[(0, 5), (11, 5)] {
+        for x in tx..(tx + tw) {
+            let col = if (x & 1) == 0 { log_mid } else { log_hi };
+            s.vline(x, 2, 14, rgb_to_rgba(col, 255));
+            s.set_rgb(x, 1, log_hi); // pointed stake tip
+        }
+        s.vline(tx + tw - 1, 2, 14, rgb_to_rgba(log_dk, 255));
+        // Horizontal rope/timber bracing bands
+        s.hline(tx, tx + tw - 1, 6, rgb_to_rgba(beam, 255));
+        s.hline(tx, tx + tw - 1, 11, rgb_to_rgba(beam, 255));
+    }
+
+    // Overhead timber crossbeam lintel (warm wood, never stone!)
+    s.fill_rect(4, 3, 8, 3, rgb_to_rgba(log_mid, 255));
+    s.hline(4, 11, 3, rgb_to_rgba(log_hi, 255));
+    s.hline(4, 11, 5, rgb_to_rgba(log_dk, 255));
+    // Short parapet stakes above the lintel
+    for &px in &[5, 7, 9, 10] {
+        s.vline(px, 1, 2, rgb_to_rgba(log_hi, 255));
+    }
+
+    if locked {
+        // Closed heavy oak double doors with diagonal/cross iron straps
+        s.fill_rect(5, 6, 6, 8, rgb_to_rgba([96, 62, 34], 255));
+        s.vline(7, 6, 13, rgb_to_rgba(log_dk, 255));
+        s.vline(8, 6, 13, rgb_to_rgba(log_dk, 255));
+        s.hline(5, 10, 8, rgb_to_rgba(iron, 255));
+        s.hline(5, 10, 11, rgb_to_rgba(iron, 255));
+        s.set_rgb(6, 9, [238, 198, 72]); // brass lock bolt
+        s.set_rgb(9, 9, [238, 198, 72]);
+    } else {
+        // Open dark gate archway with warm dirt road threshold
+        s.fill_rect(5, 6, 6, 8, [34, 24, 18, 255]);
+        s.fill_rect(5, 12, 6, 2, [152, 118, 78, 255]);
+        // Slightly ajar wooden gate leaves visible inside jambs
+        s.vline(5, 6, 12, rgb_to_rgba(log_mid, 255));
+        s.vline(10, 6, 12, rgb_to_rgba(log_mid, 255));
+    }
+
+    // Small warm torch brackets on each side of the gate
+    s.set_rgb(4, 7, [255, 196, 78]);
+    s.set_rgb(11, 7, [255, 196, 78]);
+
+    s.add_outline(OUTLINE_DARK);
+    s
+}
+
+/// Matching circular wooden Palisade Watchtower (`wall_tier == 1`; realm pennant drawn dynamically!).
+fn bake_timber_tower() -> Sprite {
+    let mut s = Sprite::new(16, 16);
+    let log_hi = [168, 118, 66];
+    let log_mid = [126, 84, 46];
+    let log_dk = [82, 54, 30];
+    let roof_hi = [152, 96, 54];
+    let roof_dk = [96, 58, 32];
+
+    // Ground shadow
+    s.hline(3, 12, 14, [20, 22, 30, 125]);
+    // Sturdy wooden palisade shaft
+    s.fill_rect(3, 7, 10, 7, rgb_to_rgba(log_mid, 255));
+    for x in (4..12).step_by(2) {
+        s.vline(x, 7, 13, rgb_to_rgba(log_hi, 255));
+    }
+    s.vline(12, 7, 13, rgb_to_rgba(log_dk, 255));
+    // Horizontal iron/rope bracing rings
+    s.hline(3, 12, 9, rgb_to_rgba(log_dk, 255));
+    s.hline(3, 12, 12, rgb_to_rgba(log_dk, 255));
+    // Upper lookout deck / parapet platform
+    s.fill_rect(2, 5, 12, 3, rgb_to_rgba(log_hi, 255));
+    s.hline(2, 13, 7, rgb_to_rgba(log_dk, 255));
+    // Lookout dark window slits
+    s.fill_rect(5, 6, 2, 1, [34, 24, 18, 255]);
+    s.fill_rect(9, 6, 2, 1, [34, 24, 18, 255]);
+    // Conical wooden shingle roof cap
+    s.fill_rect(2, 4, 12, 1, rgb_to_rgba(roof_dk, 255));
+    s.fill_rect(4, 3, 8, 1, rgb_to_rgba(roof_hi, 255));
+    s.fill_rect(6, 2, 4, 1, rgb_to_rgba(roof_hi, 255));
+    // Flag mast pole (realm pennant painted dynamically in renderer.rs)
+    s.vline(8, 0, 2, rgb_to_rgba(log_dk, 255));
+
+    s.add_outline(OUTLINE_DARK);
+    s
 }
