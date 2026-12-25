@@ -836,6 +836,7 @@ pub fn muster_realm_army(
         target_tile,
         target_town,
         path: Vec::new(),
+        stuck_phases: 0,
         embarked_ship: None,
         morale: start_morale,
         rations_days: 20,
@@ -1014,6 +1015,7 @@ pub fn step_phase_armies(world: &mut SimWorld) {
         }
 
         if besieging_town.is_some() {
+            world.armies[ai].stuck_phases = 0;
             continue;
         }
 
@@ -1022,6 +1024,7 @@ pub fn step_phase_armies(world: &mut SimWorld) {
         world.armies[ai].target_town = target_town;
 
         let Some(goal_tid) = target_town else {
+            world.armies[ai].stuck_phases = 0;
             continue;
         };
         let (goal_center, goal_lm) = match world.town(goal_tid) {
@@ -1034,20 +1037,70 @@ pub fn step_phase_armies(world: &mut SimWorld) {
             .get(world.tile_idx(cur_tile.0, cur_tile.1))
             .copied()
             .unwrap_or(0);
+        let start_tile = cur_tile;
 
-        // Same landmass -> march overland (`1.25x` speed on Roads!)! Different landmass -> embark at port!
+        // Helper: record `visited_towns` for soldiers passing within 4 tiles of any living town.
+        let record_army_visited = |world: &mut SimWorld, ai_idx: usize, pos: (u16, u16)| {
+            let near_towns: Vec<TownId> = world
+                .towns
+                .iter()
+                .filter(|t| t.alive && crate::travel::chebyshev_dist(t.center, pos) <= 4)
+                .map(|t| t.id)
+                .collect();
+            if near_towns.is_empty() {
+                return;
+            }
+            let soldiers = world.armies[ai_idx].soldiers.clone();
+            for pid in soldiers {
+                if let Some(p) = world.person_mut(pid) {
+                    for &tid in &near_towns {
+                        p.visited_towns.insert(tid);
+                    }
+                }
+            }
+        };
+
+        // Same landmass -> march overland using cached A* `army.path` (`1.25x` speed on Roads)!
         if my_lm == 0 || goal_lm == 0 || my_lm == goal_lm {
+            let target_changed = world.armies[ai].target_tile != goal_center;
             world.armies[ai].target_tile = goal_center;
             world.armies[ai].prev_tile = cur_tile;
+            if target_changed
+                || world.armies[ai].path.is_empty()
+                || world.armies[ai].stuck_phases >= 4
+            {
+                let new_path =
+                    crate::topology::find_land_route(world, cur_tile, goal_center)
+                        .unwrap_or_default();
+                world.armies[ai].path = new_path;
+            }
+
             let on_road = world.tile(cur_tile.0, cur_tile.1).road != RoadTier::None;
             let march_steps = if on_road && world.rng.chance_pct(25) { 2 } else { 1 };
             for _ in 0..march_steps {
                 if crate::travel::chebyshev_dist(cur_tile, goal_center) <= 2 {
                     break;
                 }
-                if let Some(next) =
-                    crate::travel::step_one_land_tile(world, cur_tile, goal_center, true, None)
-                {
+                let mut next_opt: Option<(u16, u16)> = None;
+                while let Some(&wp) = world.armies[ai].path.first() {
+                    if wp == cur_tile {
+                        world.armies[ai].path.remove(0);
+                        continue;
+                    }
+                    if crate::travel::chebyshev_dist(cur_tile, wp) <= 1
+                        && crate::topology::is_passable_on_foot(world, wp.0, wp.1)
+                    {
+                        next_opt = Some(world.armies[ai].path.remove(0));
+                    } else {
+                        world.armies[ai].path.clear();
+                    }
+                    break;
+                }
+                if next_opt.is_none() {
+                    next_opt =
+                        crate::travel::step_one_land_tile(world, cur_tile, goal_center, true, None);
+                }
+                if let Some(next) = next_opt {
                     cur_tile = next;
                     world.armies[ai].tile = cur_tile;
                     let soldiers = world.armies[ai].soldiers.clone();
@@ -1061,8 +1114,52 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                     break;
                 }
             }
+
+            if cur_tile != start_tile {
+                world.armies[ai].stuck_phases = 0;
+                record_army_visited(world, ai, cur_tile);
+            } else if crate::travel::chebyshev_dist(cur_tile, goal_center) > 2 {
+                world.armies[ai].stuck_phases = world.armies[ai].stuck_phases.saturating_add(1);
+                if world.armies[ai].stuck_phases >= 8 {
+                    // Try alternate reachable enemy town on same landmass, or embark / return cleanly!
+                    let alt_target = world.towns.iter().find_map(|t| {
+                        if !t.alive || t.id == goal_tid {
+                            return None;
+                        }
+                        if my_lm != 0 && t.landmass_id != 0 && t.landmass_id != my_lm {
+                            return None;
+                        }
+                        let top = crate::titles::top_liege(world, t.barony_title);
+                        let is_enemy = world
+                            .active_wars
+                            .iter()
+                            .find(|w| w.id == war_id)
+                            .is_some_and(|w| w.is_opposing(realm_id, top) || w.is_opposing(realm_id, t.barony_title));
+                        if is_enemy { Some((t.id, t.center)) } else { None }
+                    });
+                    if let Some((alt_id, alt_center)) = alt_target {
+                        let alt_path =
+                            crate::topology::find_land_route(world, cur_tile, alt_center)
+                                .unwrap_or_default();
+                        if !alt_path.is_empty() {
+                            world.armies[ai].target_town = Some(alt_id);
+                            world.armies[ai].target_tile = alt_center;
+                            world.armies[ai].path = alt_path;
+                            world.armies[ai].stuck_phases = 0;
+                        } else if world.armies[ai].stuck_phases >= 12 {
+                            disband_army(world, army_id);
+                            continue;
+                        }
+                    } else if world.armies[ai].stuck_phases >= 12 {
+                        disband_army(world, army_id);
+                        continue;
+                    }
+                }
+            }
+
             // Arrived at target town!
             if crate::travel::chebyshev_dist(cur_tile, goal_center) <= 2 {
+                world.armies[ai].stuck_phases = 0;
                 let goal_top = world
                     .town(goal_tid)
                     .map(|t| crate::titles::top_liege(world, t.barony_title))
@@ -1102,7 +1199,7 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                 }
             }
         } else {
-            // Overseas target: march to nearest friendly ocean port on our landmass and embark!
+            // Overseas target: march via A* to nearest friendly ocean port on our landmass and embark!
             let port_town = world
                 .towns
                 .iter()
@@ -1119,19 +1216,75 @@ pub fn step_phase_armies(world: &mut SimWorld) {
 
             if let Some((pid_port, port_center)) = port_town {
                 if crate::travel::chebyshev_dist(cur_tile, port_center) <= 3 {
-                    let _ = crate::maritime::try_embark_army_for_invasion(
+                    let embarked = crate::maritime::try_embark_army_for_invasion(
                         world, army_id, pid_port, goal_tid,
                     );
-                } else if let Some(next) =
-                    crate::travel::step_one_land_tile(world, cur_tile, port_center, true, None)
-                {
-                    world.armies[ai].tile = next;
-                    let soldiers = world.armies[ai].soldiers.clone();
-                    for pid in soldiers {
-                        if let Some(p) = world.person_mut(pid) {
-                            p.tile = next;
+                    if embarked {
+                        world.armies[ai].stuck_phases = 0;
+                    } else {
+                        world.armies[ai].stuck_phases =
+                            world.armies[ai].stuck_phases.saturating_add(1);
+                        if world.armies[ai].stuck_phases >= 12 {
+                            disband_army(world, army_id);
                         }
                     }
+                } else {
+                    if world.armies[ai].target_tile != port_center
+                        || world.armies[ai].path.is_empty()
+                    {
+                        world.armies[ai].target_tile = port_center;
+                        world.armies[ai].path =
+                            crate::topology::find_land_route(world, cur_tile, port_center)
+                                .unwrap_or_default();
+                    }
+                    let mut next_opt: Option<(u16, u16)> = None;
+                    while let Some(&wp) = world.armies[ai].path.first() {
+                        if wp == cur_tile {
+                            world.armies[ai].path.remove(0);
+                            continue;
+                        }
+                        if crate::travel::chebyshev_dist(cur_tile, wp) <= 1
+                            && crate::topology::is_passable_on_foot(world, wp.0, wp.1)
+                        {
+                            next_opt = Some(world.armies[ai].path.remove(0));
+                        } else {
+                            world.armies[ai].path.clear();
+                        }
+                        break;
+                    }
+                    if next_opt.is_none() {
+                        next_opt = crate::travel::step_one_land_tile(
+                            world,
+                            cur_tile,
+                            port_center,
+                            true,
+                            None,
+                        );
+                    }
+                    if let Some(next) = next_opt {
+                        world.armies[ai].tile = next;
+                        world.armies[ai].stuck_phases = 0;
+                        let soldiers = world.armies[ai].soldiers.clone();
+                        for pid in soldiers {
+                            if let Some(p) = world.person_mut(pid) {
+                                p.prev_tile = p.tile;
+                                p.tile = next;
+                            }
+                        }
+                        record_army_visited(world, ai, next);
+                    } else {
+                        world.armies[ai].stuck_phases =
+                            world.armies[ai].stuck_phases.saturating_add(1);
+                        if world.armies[ai].stuck_phases >= 12 {
+                            disband_army(world, army_id);
+                        }
+                    }
+                }
+            } else {
+                // No friendly ocean port on this landmass to reach an overseas target; disband cleanly rather than stalling forever!
+                world.armies[ai].stuck_phases = world.armies[ai].stuck_phases.saturating_add(1);
+                if world.armies[ai].stuck_phases >= 8 {
+                    disband_army(world, army_id);
                 }
             }
         }

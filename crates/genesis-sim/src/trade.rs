@@ -381,6 +381,11 @@ fn pick_best_land_trade_target(world: &SimWorld, origin: TownId) -> Option<(Town
             if is_new_world_colony_pair(world, origin, other) {
                 score += 20; // Encourage intra-colony New World trade!
             }
+            if t_town.founding_origin == crate::types::FoundingOrigin::TradeOutpost
+                || o_town.founding_origin == crate::types::FoundingOrigin::TradeOutpost
+            {
+                score += 25; // Trade Outposts actively attract overland caravans!
+            }
             let dist = (o_town.center.0.abs_diff(t_town.center.0)
                 + o_town.center.1.abs_diff(t_town.center.1)) as i32;
             score -= dist / 4;
@@ -544,14 +549,27 @@ fn step_caravan_one_tile(world: &mut SimWorld, i: usize) -> bool {
     world.caravans[i].path.remove(0);
     world.caravans[i].tile = next_tile;
 
-    // Keep Trader person synced tile-for-tile with their caravan
+    // Keep Trader person synced tile-for-tile with their caravan & record visited towns
     if let Some(mid) = world.caravans[i].merchant_id {
         let carry = carry_for_good(world.caravans[i].good);
+        let nearby_towns: Vec<TownId> = world
+            .towns
+            .iter()
+            .filter(|t| {
+                t.alive
+                    && t.center.0.abs_diff(next_tile.0) <= 4
+                    && t.center.1.abs_diff(next_tile.1) <= 4
+            })
+            .map(|t| t.id)
+            .collect();
         if let Some(p) = world.person_mut(mid) {
             if p.alive {
                 p.prev_tile = prev;
                 p.tile = next_tile;
                 p.carrying = carry;
+                for tid in nearby_towns {
+                    p.visited_towns.insert(tid);
+                }
             }
         }
     }
@@ -1106,6 +1124,11 @@ fn pick_best_sea_trade_target(
             }
             if is_new_world_colony_pair(world, origin, other) {
                 score += 28; // New World sibling-colony sea trade!
+            }
+            if t_town.founding_origin == crate::types::FoundingOrigin::TradeOutpost
+                || o_town.founding_origin == crate::types::FoundingOrigin::TradeOutpost
+            {
+                score += 20; // Trade Outposts actively attract sea trade cogs!
             }
             if best.is_none_or(|(bs, _, _, _, _)| score > bs) {
                 best = Some((score, other, good, qty, false));

@@ -182,7 +182,7 @@ pub fn evaluate_era_requirements(world: &SimWorld, town_id: TownId) -> EraRequir
         Era::Era1 => (
             Some(Era::Era2),
             vec![
-                (world.clock.year >= 10, "Year 10+ reached".to_string()),
+                (world.clock.year >= 16, "Year 16+ reached".to_string()),
                 (pop >= 14, "14+ residents".to_string()),
                 (count_era_techs(Era::Era1) >= 4, "4 Era I technologies".to_string()),
                 (

@@ -18,10 +18,11 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
 use genesis_sim::{
-    text, titles, AuthorityLevel, ChronicleCategory, GreatWorkKind, InteractionKind, LifePathKind,
-    MysticismMode, ObligationLevel, PactKind, PersonId, PlayerCommand, RelationshipKind, SimWorld,
-    SuccessionLaw, TechId, TitleId, TitleTier, TownId, WarDirective, WarType, WorldPreset,
-    WorldRules, WorldSize, LIFE_PATH_TOTAL_STEPS, TOTAL_MILESTONES,
+    text, titles, AuthorityLevel, BuildingKind, CampKind, ChronicleCategory, FoundingOrigin,
+    GreatWorkKind, InteractionKind, LifePathKind, MysticismMode, ObligationLevel, PactKind,
+    PersonId, PlayerCommand, RelationshipKind, SignatureOrderKind, SimWorld, SuccessionLaw,
+    TechId, TitleId, TitleTier, TownId, WarDirective, WarType, WorldPreset, WorldRules,
+    WorldSize, LIFE_PATH_TOTAL_STEPS, TOTAL_MILESTONES,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -81,6 +82,9 @@ pub struct TargetPickerState {
     pub succession: SuccessionLaw,
     pub zealous_policy: bool,
     pub selected_vassal_towns: BTreeSet<TownId>,
+    pub property_town_id: Option<TownId>,
+    pub signature_target_town: Option<TownId>,
+    pub signature_target_person: Option<PersonId>,
 }
 
 impl Default for TargetPickerState {
@@ -94,6 +98,9 @@ impl Default for TargetPickerState {
             succession: SuccessionLaw::Primogeniture,
             zealous_policy: false,
             selected_vassal_towns: BTreeSet::new(),
+            property_town_id: None,
+            signature_target_town: None,
+            signature_target_person: None,
         }
     }
 }
@@ -1305,11 +1312,13 @@ fn draw_target_picker_modal(app: &mut GenesisApp, ctx: &egui::Context, kind: Tar
         TargetPickerKind::SwayOrBribe => "Sway, Gift Gold or Preach",
         TargetPickerKind::PlotOrChallenge => "Plot Against or Challenge Rival",
         TargetPickerKind::SwearVengeance => "Swear Vengeance",
-        TargetPickerKind::BuyOrUpgradeProperty => "Buy or Upgrade Property",
+        TargetPickerKind::BuyOrUpgradeProperty => "Property & Guild",
         TargetPickerKind::DelveSiteOrRuin => "Delve Mythic Site or Historical Ruin",
         TargetPickerKind::ConquestAdventure => "Launch Conquest Adventure",
-        TargetPickerKind::LifePathSelect => "Select 5-Step Life Path",
+        TargetPickerKind::LifePathSelect => "Life Path & Next Step Actions",
         TargetPickerKind::CultureAction => "Cultural Diplomacy & Hybridization",
+        TargetPickerKind::SignatureOrders => "Signature Realm Orders",
+        TargetPickerKind::FoundColonyOrOutpost => "Found Inland Outpost or Overseas Colony",
     };
 
     egui::Window::new("target_picker_modal")
@@ -1749,15 +1758,136 @@ fn draw_target_picker_modal(app: &mut GenesisApp, ctx: &egui::Context, kind: Tar
                     }
 
                     TargetPickerKind::BuyOrUpgradeProperty => {
-                        draw_local_person_picker(app, ui, actor_id, |ui, pid| {
-                            if ui.small_button("Buy Property").clicked() {
-                                pending_cmd = Some(PlayerCommand::ExecuteInteraction {
-                                    target: pid,
-                                    kind: InteractionKind::BuyProperty,
-                                    use_hook: None,
-                                });
+                        let Some(actor) = app.world.person(actor_id).cloned() else { return };
+                        let mut allowed_towns: Vec<TownId> = vec![actor.home_town];
+                        for &vt in &actor.visited_towns {
+                            if !allowed_towns.contains(&vt) && app.world.town(vt).is_some_and(|t| t.alive) {
+                                allowed_towns.push(vt);
+                            }
+                        }
+                        let selected_town = app
+                            .target_picker_state
+                            .property_town_id
+                            .filter(|t| allowed_towns.contains(t))
+                            .unwrap_or(actor.home_town);
+                        app.target_picker_state.property_town_id = Some(selected_town);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Town (visited only):").color(theme::TEXT_MUTED).size(11.5));
+                            for tid in &allowed_towns {
+                                let nm = app.world.town(*tid).map(|t| t.name.as_str()).unwrap_or("Town");
+                                if theme::tab_button(ui, nm, *tid == selected_town) {
+                                    app.target_picker_state.property_town_id = Some(*tid);
+                                }
                             }
                         });
+                        ui.label(
+                            RichText::new(format!("Personal Purse: {}g", actor.wealth))
+                                .color(theme::GOLD_BRIGHT)
+                                .size(11.5),
+                        );
+                        ui.separator();
+
+                        // 1. Commission New Property
+                        ui.label(RichText::new("Commission New Property").color(theme::GOLD).strong());
+                        let is_coastal = app.world.town(selected_town).is_some_and(|t| t.has_ocean_access);
+                        for (kind, cost, yield_desc) in [
+                            (BuildingKind::Dwelling, 35u32, "Housing & rent income"),
+                            (BuildingKind::FarmPlot, 30, "Seasonal crops & food rent"),
+                            (BuildingKind::Smithy, 65, "Tools, arms & guild profit"),
+                            (BuildingKind::Weaver, 55, "Cloth & market trade profit"),
+                            (BuildingKind::Windmill, 60, "Flour milling fee income"),
+                            (BuildingKind::Tavern, 65, "Ale sales & tavern rumours"),
+                            (BuildingKind::Market, 85, "Merchant stalls & tolls"),
+                            (BuildingKind::Pasture, 45, "Livestock, wool & meat"),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{} - {}g ({})", kind.label(), cost, yield_desc)).size(11.5));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let can_afford = actor.wealth >= cost;
+                                    if ui.add_enabled(can_afford, theme::gold_button("Commission", false)).clicked() {
+                                        pending_cmd = Some(PlayerCommand::BuyOrCommissionProperty {
+                                            town_id: selected_town,
+                                            kind,
+                                            existing_property: None,
+                                        });
+                                    }
+                                });
+                            });
+                        }
+                        if is_coastal {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Personal Trade Cog Ship - 75g (Coastal sea trade profits)").size(11.5));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.add_enabled(actor.wealth >= 75, theme::gold_button("Buy Ship", false)).clicked() {
+                                        pending_cmd = Some(PlayerCommand::BuyPersonalTradeShip { town_id: selected_town });
+                                    }
+                                });
+                            });
+                        }
+
+                        ui.separator();
+                        // 2. Buy Existing Local Property
+                        ui.label(RichText::new("Buy Existing Local Property").color(theme::GOLD).strong());
+                        let local_for_sale: Vec<_> = app
+                            .world
+                            .properties
+                            .iter()
+                            .filter(|pr| pr.town_id == selected_town && pr.owner_id != Some(actor_id))
+                            .take(12)
+                            .cloned()
+                            .collect();
+                        if local_for_sale.is_empty() {
+                            ui.label(RichText::new("No existing properties listed in this town.").color(theme::TEXT_MUTED).size(11.0));
+                        } else {
+                            for pr in local_for_sale {
+                                let owner = pr.owner_id.map(|o| app.world.full_name(o)).unwrap_or_else(|| "Town Commons".to_string());
+                                let btier = app.world.buildings.get(pr.building_id.index()).map(|b| b.tier).unwrap_or(1);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} T{} | {} | {}g | Rent {}g/s",
+                                            pr.kind.label(), btier, owner, pr.estimated_value, pr.rent_per_season
+                                        ))
+                                        .size(11.0),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.add_enabled(actor.wealth >= pr.estimated_value, egui::Button::new("Buy")).clicked() {
+                                            pending_cmd = Some(PlayerCommand::BuyOrCommissionProperty {
+                                                town_id: selected_town,
+                                                kind: pr.kind,
+                                                existing_property: Some(pr.id),
+                                            });
+                                        }
+                                    });
+                                });
+                            }
+                        }
+
+                        ui.separator();
+                        // 3. Upgrade Owned Property
+                        ui.label(RichText::new("Your Properties in This Town").color(theme::GOLD).strong());
+                        let owned: Vec<_> = app
+                            .world
+                            .properties
+                            .iter()
+                            .filter(|pr| pr.town_id == selected_town && pr.owner_id == Some(actor_id))
+                            .cloned()
+                            .collect();
+                        if owned.is_empty() {
+                            ui.label(RichText::new("You own no properties in this town yet.").color(theme::TEXT_MUTED).size(11.0));
+                        } else {
+                            for pr in owned {
+                                let btier = app.world.buildings.get(pr.building_id.index()).map(|b| b.tier).unwrap_or(1);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "- {} T{} | Value {}g | Rent {}g/s | {} tenants",
+                                        pr.kind.label(), btier, pr.estimated_value, pr.rent_per_season, pr.tenants.len()
+                                    ))
+                                    .size(11.0),
+                                );
+                            }
+                        }
                     }
 
                     TargetPickerKind::DelveSiteOrRuin => {
@@ -1808,18 +1938,73 @@ fn draw_target_picker_modal(app: &mut GenesisApp, ctx: &egui::Context, kind: Tar
                     }
 
                     TargetPickerKind::LifePathSelect => {
+                        let home_town = app.world.person(actor_id).map(|p| p.home_town);
                         let current = app.world.person(actor_id).and_then(|p| p.life_path.clone());
                         if let Some(lp) = current {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Active: {}, step {} of {} - Next: {}",
-                                    lp.kind.label(),
-                                    lp.step.clamp(1, LIFE_PATH_TOTAL_STEPS),
-                                    LIFE_PATH_TOTAL_STEPS,
-                                    lp.kind.step_objective(lp.step)
-                                ))
-                                .color(theme::GOLD_BRIGHT),
-                            );
+                            theme::section_card(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Active: {}, step {} of {} - Next: {}",
+                                        lp.kind.label(),
+                                        lp.step.clamp(1, LIFE_PATH_TOTAL_STEPS),
+                                        LIFE_PATH_TOTAL_STEPS,
+                                        lp.kind.step_objective(lp.step)
+                                    ))
+                                    .color(theme::GOLD_BRIGHT),
+                                );
+                                if let Some(ht) = home_town {
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        match lp.kind {
+                                            LifePathKind::CraftAndMerchant => {
+                                                if ui.add(theme::gold_button("Commission / Buy Property", false)).clicked() {
+                                                    app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::BuyOrUpgradeProperty);
+                                                }
+                                                if ui.button("Buy Trade Cog (75g)").clicked() {
+                                                    pending_cmd = Some(PlayerCommand::BuyPersonalTradeShip { town_id: ht });
+                                                }
+                                                if ui.button("Buy Mayor Charter / Ennoble").clicked() {
+                                                    pending_cmd = Some(PlayerCommand::BuyMayorCharterOrEnnoblement { town_id: ht });
+                                                }
+                                            }
+                                            LifePathKind::SwordAndAdventurer => {
+                                                if ui.add(theme::gold_button("Enlist in Watch / Company", false)).clicked() {
+                                                    pending_cmd = Some(PlayerCommand::EnlistInWatchOrCompany { town_id: ht });
+                                                }
+                                                if ui.button("Found Adventurer Band").clicked() {
+                                                    pending_cmd = Some(PlayerCommand::FoundAdventurerOrMercBand { kind: CampKind::AdventurerBand });
+                                                }
+                                                if ui.button("Found Mercenary Company").clicked() {
+                                                    pending_cmd = Some(PlayerCommand::FoundAdventurerOrMercBand { kind: CampKind::MercenaryCompany });
+                                                }
+                                                if ui.button("Delve Site / Ruin").clicked() {
+                                                    app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::DelveSiteOrRuin);
+                                                }
+                                            }
+                                            LifePathKind::Faith => {
+                                                if ui.add(theme::gold_button("Go on Pilgrimage", false)).clicked() {
+                                                    let target = app.world.towns.iter().find(|t| t.alive && t.id != ht).map(|t| t.id).unwrap_or(ht);
+                                                    pending_cmd = Some(PlayerCommand::GoOnPilgrimage { target_town: target });
+                                                }
+                                                if ui.button("Tend Plague / Preach").clicked() {
+                                                    pending_cmd = Some(PlayerCommand::TendPlagueOrPreach { town_id: ht });
+                                                }
+                                                if ui.button("Found / Join Order").clicked() {
+                                                    pending_cmd = Some(PlayerCommand::FoundOrJoinOrder { town_id: ht });
+                                                }
+                                            }
+                                            LifePathKind::Shadow => {
+                                                if ui.add(theme::gold_button("Plot / Pry Secret", false)).clicked() {
+                                                    app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::PlotOrChallenge);
+                                                }
+                                                if ui.button("Sway / Bribe").clicked() {
+                                                    app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::SwayOrBribe);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            });
                             ui.separator();
                         }
                         for lp in [
@@ -1841,6 +2026,120 @@ fn draw_target_picker_modal(app: &mut GenesisApp, ctx: &egui::Context, kind: Tar
                                 ui.label(RichText::new(format!("Step 1 of 5: {}", lp.step_objective(1))).color(theme::TEXT_MUTED).size(11.0));
                             });
                             ui.add_space(4.0);
+                        }
+                    }
+
+                    TargetPickerKind::SignatureOrders => {
+                        let towns: Vec<(TownId, String)> = app
+                            .world
+                            .towns
+                            .iter()
+                            .filter(|t| t.alive)
+                            .map(|t| (t.id, t.name.clone()))
+                            .collect();
+                        let sel_town = app
+                            .target_picker_state
+                            .signature_target_town
+                            .or_else(|| towns.first().map(|(id, _)| *id));
+                        app.target_picker_state.signature_target_town = sel_town;
+
+                        ui.horizontal(|ui| {
+                            ui.label("Target Town:");
+                            let cur_nm = sel_town
+                                .and_then(|tid| app.world.town(tid))
+                                .map(|t| t.name.as_str())
+                                .unwrap_or("None");
+                            egui::ComboBox::from_id_salt("sig_order_town_combo")
+                                .selected_text(cur_nm)
+                                .show_ui(ui, |ui| {
+                                    for (tid, nm) in &towns {
+                                        ui.selectable_value(&mut app.target_picker_state.signature_target_town, Some(*tid), nm);
+                                    }
+                                });
+                        });
+                        ui.separator();
+
+                        for order in SignatureOrderKind::ALL {
+                            let (cost, desc) = match order {
+                                SignatureOrderKind::SenateElectionBribe => (80, "Bribe electors to boost realm legitimacy and opinion."),
+                                SignatureOrderKind::CharterTradeEnclave => (100, "Charter a trade enclave & dispatch a caravan to target town."),
+                                SignatureOrderKind::HirePrivateers => (110, "Commission a Corsair Raider to harass rival shipping."),
+                                SignatureOrderKind::ClanRaidingExpedition => (75, "Launch a raiding party against target town."),
+                                SignatureOrderKind::HonorDuelLeadership => (25, "Challenge a rival to a public Honor Duel."),
+                                SignatureOrderKind::ExcommunicateRuler => (90, "Denounce a rival ruler, damaging legitimacy & clergy opinion."),
+                                SignatureOrderKind::SponsorMissionaryVoyage => (85, "Send a missionary expedition to spread your faith."),
+                            };
+                            theme::card_frame().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("{} ({}g)", order.label(), cost)).color(theme::GOLD_BRIGHT).strong().size(12.0));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.add(theme::gold_button("Issue Order", false)).clicked() {
+                                            pending_cmd = Some(PlayerCommand::SignatureRealmOrder {
+                                                order,
+                                                target_town: app.target_picker_state.signature_target_town,
+                                                target_person: app.target_picker_state.signature_target_person,
+                                            });
+                                        }
+                                    });
+                                });
+                                ui.label(RichText::new(desc).color(theme::TEXT_MUTED).size(11.0));
+                            });
+                            ui.add_space(3.0);
+                        }
+                    }
+
+                    TargetPickerKind::FoundColonyOrOutpost => {
+                        let home_id = app.world.person(actor_id).map(|p| p.home_town);
+                        let (inland_sites, overseas_sites) = home_id
+                            .and_then(|tid| app.world.town(tid))
+                            .map(|t| (t.charted_inland_sites.clone(), t.charted_colony_sites.clone()))
+                            .unwrap_or_default();
+
+                        ui.label(RichText::new("Charted Inland Outpost & Colony Sites").color(theme::GOLD_BRIGHT).strong());
+                        if inland_sites.is_empty() {
+                            ui.label(RichText::new("No inland sites charted yet. Dispatch scouts or wait for explorers.").color(theme::TEXT_MUTED).size(11.0));
+                            ui.horizontal(|ui| {
+                                if ui.add(theme::gold_button("Dispatch Overcrowded Colony", false)).clicked() {
+                                    pending_cmd = Some(PlayerCommand::FoundFrontierTown {
+                                        origin: FoundingOrigin::OvercrowdedColony,
+                                    });
+                                }
+                            });
+                        } else {
+                            for (sx, sy, origin) in inland_sites {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("({}, {}) - {}", sx, sy, origin.label()));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.add(theme::gold_button("Send Settlers", false)).clicked() {
+                                            pending_cmd = Some(PlayerCommand::FoundInlandColony {
+                                                site: (sx, sy),
+                                                origin,
+                                            });
+                                        }
+                                    });
+                                });
+                            }
+                        }
+
+                        ui.separator();
+                        ui.label(RichText::new("Charted Overseas Colony Sites").color(theme::MYTHIC_CYAN).strong());
+                        if overseas_sites.is_empty() {
+                            ui.label(RichText::new("No overseas colony sites charted yet (requires Era II & Shipbuilding).").color(theme::TEXT_MUTED).size(11.0));
+                        } else {
+                            for (sx, sy) in overseas_sites {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("({}, {}) - Overseas Colony", sx, sy));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.add(theme::gold_button("Launch Voyage", false)).clicked() {
+                                            pending_cmd = Some(PlayerCommand::FoundInlandColony {
+                                                site: (sx, sy),
+                                                origin: FoundingOrigin::OverseasColony,
+                                            });
+                                        }
+                                    });
+                                });
+                            }
                         }
                     }
 

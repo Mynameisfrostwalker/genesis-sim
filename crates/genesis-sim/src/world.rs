@@ -505,6 +505,7 @@ impl SimWorld {
         crate::trade::step_day_trade(self);
         crate::plague::step_day_plagues(self);
         crate::demography::step_day_demography(self);
+        crate::people::record_nearby_visited_towns(self);
         crate::god_mode::step_day_prayers(self);
         crate::inhabit::step_day_inhabit(self);
 

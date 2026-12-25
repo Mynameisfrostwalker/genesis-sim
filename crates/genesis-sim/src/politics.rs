@@ -1682,7 +1682,7 @@ fn step_holy_orders(world: &mut SimWorld) {
 /// Checks whether `(x, y)` is strictly valid off-road wilderness for a `LandlessCamp`:
 /// dry walkable land, no building, no road, no wall, no mythic site, and Chebyshev distance `>= 6`
 /// from every living town center (`camp_inside_town_or_on_road == 0`).
-fn is_valid_wilderness_camp_tile(world: &SimWorld, x: u16, y: u16) -> bool {
+pub fn is_valid_wilderness_camp_tile(world: &SimWorld, x: u16, y: u16) -> bool {
     if !world.in_bounds(x as i32, y as i32) || !crate::topology::is_passable_on_foot(world, x, y) {
         return false;
     }
@@ -1705,7 +1705,7 @@ fn is_valid_wilderness_camp_tile(world: &SimWorld, x: u16, y: u16) -> bool {
 
 /// Finds a deterministic wilderness off-road tile (`dist >= 6` from all towns, `road == None`,
 /// `building == None`) preferably 2–4 tiles to the side of a road/trade route on `home_town`'s landmass.
-fn find_wilderness_offroad_camp_tile(world: &SimWorld, home_town: TownId) -> Option<(u16, u16)> {
+pub fn find_wilderness_offroad_camp_tile(world: &SimWorld, home_town: TownId) -> Option<(u16, u16)> {
     let (center, lm) = world.town(home_town).map(|t| (t.center, t.landmass_id))?;
     let mut fallback: Option<(u16, u16)> = None;
     for r in 7i32..=18 {

@@ -352,6 +352,14 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
             let n = fbm(nx, ny, seed_h);
             let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
             let detail = smooth_noise(vx * 0.14, vy * 0.14, seed_t);
+            // Domain-warped multi-octave fbm mountain massifs (~7-12% of land, zero grid spiderwebs!)
+            let warp_x = (fbm(nx + 0.17, ny + 0.63, seed_t) - 0.5) * 0.22;
+            let warp_y = (fbm(nx + 0.71, ny + 0.19, seed_t.wrapping_add(4099)) - 0.5) * 0.22;
+            let mtn = fbm(
+                (nx + warp_x) * 1.35,
+                (ny + warp_y) * 1.35,
+                seed_t.wrapping_add(9973),
+            );
 
             // Mandatory navigable ocean frame (3 tiles on border)
             let edge_margin = (x.min(world.width - 1 - x)).min(y.min(world.height - 1 - y));
@@ -374,7 +382,7 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                     } else {
                         1.0 - new_dist + (n - 0.5) * 0.56
                     };
-                    classify_temperate_land(land_val, moist, detail, ny, false)
+                    classify_temperate_land(land_val, moist, mtn, ny, false)
                 }
 
                 WorldPreset::TwinContinentsStrait => {
@@ -392,7 +400,7 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                     } else {
                         1.0 - best_d + (n - 0.5) * 0.52
                     };
-                    classify_temperate_land(land_val, moist, detail, ny, false)
+                    classify_temperate_land(land_val, moist, mtn, ny, false)
                 }
 
                 WorldPreset::ShatteredArchipelago => {
@@ -455,7 +463,7 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                                 TerrainKind::Steppe
                             }
                         } else {
-                            classify_temperate_land(land_val, moist, detail, ny, false)
+                            classify_temperate_land(land_val, moist, mtn, ny, false)
                         }
                     }
                 }
@@ -496,7 +504,7 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                     if west_strait || east_strait || inner_d < 0.78 || ring_val <= 0.08 {
                         TerrainKind::DeepOcean
                     } else {
-                        classify_temperate_land(ring_val + 0.30, moist, detail, ny, false)
+                        classify_temperate_land(ring_val + 0.30, moist, mtn, ny, false)
                     }
                 }
 
@@ -507,7 +515,7 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                     let center_isl = ((vx - 80.0) / 11.5).powi(2) + ((vy - 53.0) / 9.5).powi(2);
                     let best_d = nw.min(ne).min(south).min(center_isl);
                     let land_val = 1.0 - best_d + (n - 0.5) * 0.45;
-                    classify_temperate_land(land_val, moist, detail, ny, false)
+                    classify_temperate_land(land_val, moist, mtn, ny, false)
                 }
 
                 WorldPreset::FracturedFjordsNorth => {
@@ -571,7 +579,7 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                     let isl3 = ((vx - 22.0) / 10.0).powi(2) + ((vy - 86.0) / 9.0).powi(2);
                     let best_d = main_d.min(isl1).min(isl2).min(isl3);
                     let land_val = 1.0 - best_d + (n - 0.5) * 0.55;
-                    classify_temperate_land(land_val, moist, detail, ny, true)
+                    classify_temperate_land(land_val, moist, mtn, ny, true)
                 }
             };
 
@@ -582,23 +590,23 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
     }
 
     carve_rivers_and_lakes(world, preset);
+    ensure_landmass_connectivity(world);
 }
 
 fn classify_temperate_land(
     land_val: f32,
     moist: f32,
-    detail: f32,
+    mtn: f32,
     ny: f32,
     allow_tundra: bool,
 ) -> TerrainKind {
-    // Localized ridge noise produces ~8-12% scenic Mountain spines & ~12-16% Hills
-    // while keeping 72-80% of continental interiors lush Plains, Forests, Floodplains & Steppe!
-    let ridge = 1.0 - (detail - 0.5).abs() * 2.0;
+    // Domain-warped multi-octave fbm mountain massifs (~7-12% Mountain peaks + rolling Hills
+    // foothills) leaving 72-80% of continental interiors open fertile Plains, Forests & Floodplains!
     if land_val <= 0.14 {
         TerrainKind::DeepOcean
-    } else if ridge > 0.86 && land_val > 0.42 {
+    } else if mtn > 0.71 && land_val > 0.42 {
         TerrainKind::Mountain
-    } else if ridge > 0.74 && land_val > 0.34 {
+    } else if mtn > 0.63 && land_val > 0.32 {
         TerrainKind::Hills
     } else if allow_tundra && ny < 0.16 && moist < 0.52 {
         TerrainKind::Tundra
@@ -612,6 +620,220 @@ fn classify_temperate_land(
         TerrainKind::FertileFloodplain
     } else {
         TerrainKind::Plains
+    }
+}
+
+/// Guarantees that every walkable land pocket on the same physical non-water continent is
+/// connected by carving 2-tile-wide `TerrainKind::MountainPass` saddles wherever mountains
+/// sever a continent (`disconnected_same_landmass_towns == 0`).
+fn ensure_landmass_connectivity(world: &mut SimWorld) {
+    let w = world.width as usize;
+    let h = world.height as usize;
+    let total = w * h;
+    if total == 0 {
+        return;
+    }
+
+    #[inline]
+    fn is_physical_land(t: TerrainKind) -> bool {
+        !t.is_water()
+    }
+
+    #[inline]
+    fn is_walkable_continent_tile(t: TerrainKind) -> bool {
+        t.is_walkable_land()
+    }
+
+    // 1. Flood-fill physical continents (including Mountain tiles)
+    let mut phys_id = vec![0u16; total];
+    let mut next_phys = 1u16;
+    let mut queue: Vec<usize> = Vec::new();
+    for idx in 0..total {
+        if phys_id[idx] != 0 || !is_physical_land(world.tiles[idx].terrain) {
+            continue;
+        }
+        let pid = next_phys;
+        next_phys = next_phys.saturating_add(1);
+        phys_id[idx] = pid;
+        queue.clear();
+        queue.push(idx);
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let cx = cur % w;
+            let cy = cur / w;
+            let neighbors = [
+                (cx.wrapping_sub(1), cy),
+                (cx + 1, cy),
+                (cx, cy.wrapping_sub(1)),
+                (cx, cy + 1),
+            ];
+            for (nx, ny) in neighbors {
+                if nx < w && ny < h {
+                    let nidx = ny * w + nx;
+                    if phys_id[nidx] == 0 && is_physical_land(world.tiles[nidx].terrain) {
+                        phys_id[nidx] = pid;
+                        queue.push(nidx);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Iteratively merge any disconnected walkable components sharing a physical continent
+    for _pass in 0..4 {
+        let mut walk_id = vec![0u16; total];
+        let mut next_walk = 1u16;
+        let mut comp_phys: Vec<u16> = vec![0];
+        let mut comp_tiles: Vec<Vec<(u16, u16)>> = vec![Vec::new()];
+
+        for idx in 0..total {
+            if walk_id[idx] != 0 || !is_walkable_continent_tile(world.tiles[idx].terrain) {
+                continue;
+            }
+            let wid = next_walk;
+            next_walk = next_walk.saturating_add(1);
+            let pid = phys_id[idx];
+            walk_id[idx] = wid;
+            queue.clear();
+            queue.push(idx);
+            let mut tiles = Vec::new();
+            let mut head = 0usize;
+            while head < queue.len() {
+                let cur = queue[head];
+                head += 1;
+                let cx = cur % w;
+                let cy = cur / w;
+                tiles.push((cx as u16, cy as u16));
+                let neighbors = [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ];
+                for (nx, ny) in neighbors {
+                    if nx < w && ny < h {
+                        let nidx = ny * w + nx;
+                        if walk_id[nidx] == 0
+                            && phys_id[nidx] == pid
+                            && is_walkable_continent_tile(world.tiles[nidx].terrain)
+                        {
+                            walk_id[nidx] = wid;
+                            queue.push(nidx);
+                        }
+                    }
+                }
+            }
+            comp_phys.push(pid);
+            comp_tiles.push(tiles);
+        }
+
+        // Group walkable components by physical continent (deterministic BTreeMap)
+        let mut by_phys: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+        for cid in 1..comp_tiles.len() {
+            let pid = comp_phys[cid];
+            if pid != 0 {
+                by_phys.entry(pid).or_default().push(cid);
+            }
+        }
+
+        let mut carved_any = false;
+        for (_pid, mut cids) in by_phys {
+            if cids.len() < 2 {
+                continue;
+            }
+            cids.sort_by(|&a, &b| comp_tiles[b].len().cmp(&comp_tiles[a].len()).then_with(|| a.cmp(&b)));
+
+            // Collect mountain-adjacent frontier tiles for a component (fallback to all tiles)
+            let frontier_of = |world: &SimWorld, tiles: &[(u16, u16)]| -> Vec<(u16, u16)> {
+                let mut f: Vec<(u16, u16)> = tiles
+                    .iter()
+                    .copied()
+                    .filter(|&(tx, ty)| {
+                        let x = tx as i32;
+                        let y = ty as i32;
+                        [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+                            world.in_bounds(x + dx, y + dy)
+                                && world.tile((x + dx) as u16, (y + dy) as u16).terrain
+                                    == TerrainKind::Mountain
+                        })
+                    })
+                    .collect();
+                if f.is_empty() {
+                    f.extend_from_slice(tiles);
+                }
+                f
+            };
+
+            let mut main_frontier = frontier_of(world, &comp_tiles[cids[0]]);
+            for &other_cid in &cids[1..] {
+                let other_frontier = frontier_of(world, &comp_tiles[other_cid]);
+                let mut best_pair: Option<(u32, (u16, u16), (u16, u16))> = None;
+                // Subsample deterministically if huge so worst-case is O(1) fast
+                let step_a = (main_frontier.len() / 240).max(1);
+                let step_b = (other_frontier.len() / 240).max(1);
+                for &a in main_frontier.iter().step_by(step_a) {
+                    for &b in other_frontier.iter().step_by(step_b) {
+                        let dx = a.0.abs_diff(b.0) as u32;
+                        let dy = a.1.abs_diff(b.1) as u32;
+                        let d2 = dx * dx + dy * dy;
+                        if best_pair.is_none_or(|(bd, _, _)| d2 < bd) {
+                            best_pair = Some((d2, a, b));
+                        }
+                    }
+                }
+                if let Some((_, a, b)) = best_pair {
+                    carve_mountain_pass_saddle(world, a, b);
+                    carved_any = true;
+                }
+                main_frontier.extend(other_frontier);
+            }
+        }
+        if !carved_any {
+            break;
+        }
+    }
+}
+
+fn carve_mountain_pass_saddle(world: &mut SimWorld, a: (u16, u16), b: (u16, u16)) {
+    let mut x = a.0 as i32;
+    let mut y = a.1 as i32;
+    let gx = b.0 as i32;
+    let gy = b.1 as i32;
+    let dx_total = (gx - x).abs();
+    let dy_total = (gy - y).abs();
+    // Perpendicular offset for 2-tile-wide saddle
+    let (px, py) = if dx_total >= dy_total { (0, 1) } else { (1, 0) };
+
+    for _ in 0..256 {
+        if world.in_bounds(x, y) {
+            let ux = x as u16;
+            let uy = y as u16;
+            if world.tile(ux, uy).terrain == TerrainKind::Mountain {
+                let tile = world.tile_mut(ux, uy);
+                tile.terrain = TerrainKind::MountainPass;
+                tile.elevation = 148;
+            }
+            if world.in_bounds(x + px, y + py) {
+                let ux2 = (x + px) as u16;
+                let uy2 = (y + py) as u16;
+                if world.tile(ux2, uy2).terrain == TerrainKind::Mountain {
+                    let tile = world.tile_mut(ux2, uy2);
+                    tile.terrain = TerrainKind::MountainPass;
+                    tile.elevation = 148;
+                }
+            }
+        }
+        if x == gx && y == gy {
+            break;
+        }
+        // 4-connected step so the carved pass is strictly 4-connected!
+        if (gx - x).abs() >= (gy - y).abs() {
+            x += (gx - x).signum();
+        } else {
+            y += (gy - y).signum();
+        }
     }
 }
 
@@ -1109,16 +1331,17 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
                 continue;
             }
             let mut land_neighbors = 0i32;
-            let mut near_ocean = false;
+            let mut min_ocean_dist = 9i32;
             let mut near_river = false;
-            for dy in -5i32..=5 {
-                for dx in -5i32..=5 {
+            for dy in -7i32..=7 {
+                for dx in -7i32..=7 {
                     let nx = x as i32 + dx;
                     let ny = y as i32 + dy;
                     if world.in_bounds(nx, ny) {
                         let (ux, uy) = (nx as u16, ny as u16);
-                        if crate::topology::is_ocean_tile(world, ux, uy) {
-                            near_ocean = true;
+                        let cheb = dx.abs().max(dy.abs());
+                        if cheb < min_ocean_dist && crate::topology::is_ocean_tile(world, ux, uy) {
+                            min_ocean_dist = cheb;
                         }
                         if dx.abs() <= 2 && dy.abs() <= 2 {
                             if crate::topology::is_passable_on_foot(world, ux, uy) {
@@ -1135,6 +1358,7 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
                 continue;
             }
             let is_coastal = find_initial_port_tile(world, (x, y), lid).is_some();
+            let is_genuinely_inland = !is_coastal && min_ocean_dist >= 6;
             let mut score = t.fertility as i32 * 2 + land_neighbors * 3;
             if near_river {
                 score += 22;
@@ -1142,7 +1366,21 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
             if t.terrain == TerrainKind::FertileFloodplain {
                 score += 22;
             }
-            if !is_coastal && !near_ocean {
+            if is_genuinely_inland {
+                // Strongly favor deep continental interiors (dist_to_ocean >= 8) and continental heartlands!
+                if min_ocean_dist >= 8 {
+                    score += 20;
+                } else {
+                    score += 8;
+                }
+                let center_x = if world.preset == WorldPreset::OldWorldAndNewWorld {
+                    ((world.width as f32) * 0.24) as u16
+                } else {
+                    world.width / 2
+                };
+                let center_y = world.height / 2;
+                let dist_center = (x.abs_diff(center_x) + y.abs_diff(center_y)) as i32;
+                score += (36 - dist_center / 2).max(0);
                 if matches!(t.terrain, TerrainKind::Hills | TerrainKind::MountainPass) || t.ore_richness >= 45 {
                     score += 14;
                 }
@@ -1153,9 +1391,19 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
             let jitter = (hash_u64(((x as u64) << 16) ^ (y as u64) ^ world.seed) % 35) as i32;
             let entry = (score + jitter, (x, y));
             all_candidates.push(entry);
-            if is_coastal {
-                coastal_candidates.push(entry);
-            } else if !near_ocean {
+            if is_coastal && min_ocean_dist <= 3 {
+                let mut coastal_score = score + jitter;
+                if min_ocean_dist <= 2 {
+                    coastal_score += 18;
+                }
+                if world.preset == WorldPreset::OldWorldAndNewWorld
+                    && x > ((world.width as f32) * 0.28) as u16
+                {
+                    // Prefer an open-sea eastern-facing port on the Old World shore
+                    coastal_score += 24;
+                }
+                coastal_candidates.push((coastal_score, (x, y)));
+            } else if is_genuinely_inland {
                 inland_candidates.push(entry);
             }
         }
@@ -1169,11 +1417,11 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
     let min_sq_strict = ((MIN_TOWN_SPACING + 2) as u32).pow(2);
     let min_sq_hard = (MIN_TOWN_SPACING as u32).pow(2);
 
+    // Only Archipelago & Fractured Fjords are maritime-first; all continental presets (including
+    // InlandSeaRing) pick genuinely inland heartland sites FIRST for both wanderer & town starts!
     let is_maritime_preset = matches!(
         world.preset,
-        WorldPreset::ShatteredArchipelago
-            | WorldPreset::FracturedFjordsNorth
-            | WorldPreset::InlandSeaRing
+        WorldPreset::ShatteredArchipelago | WorldPreset::FracturedFjordsNorth
     );
 
     if world.preset == WorldPreset::ShatteredArchipelago {
@@ -1193,7 +1441,7 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
         }
     } else if world.preset == WorldPreset::TwinContinentsStrait && desired >= 2 {
         // Balance west & east continents AND pick genuinely INLAND sites FIRST!
-        let target_coastal = if desired <= 3 { 1 } else { (desired / 3).max(1) }.min(desired.saturating_sub(1));
+        let target_coastal = if desired <= 4 { 1 } else { (desired / 3).max(1) }.min(desired.saturating_sub(1));
         let target_inland = desired.saturating_sub(target_coastal);
         let mut need_west = desired.div_ceil(2);
         let mut need_east = desired - need_west;
@@ -1256,10 +1504,17 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
                 }
             }
         }
-    } else if !is_maritime_preset && desired >= 2 {
-        // Continental presets: pick `desired - target_coastal` genuinely INLAND sites FIRST,
-        // then pick `target_coastal` coastal port sites!
-        let target_coastal = if desired <= 3 { 1 } else { (desired / 3).max(1) }.min(desired.saturating_sub(1));
+    } else if !is_maritime_preset {
+        // Continental presets: pick `desired - target_coastal` genuinely INLAND sites FIRST
+        // (including `desired == 1` -> inland heartland!), then `target_coastal` coastal port sites!
+        let target_coastal = if desired <= 1 {
+            0
+        } else if desired <= 4 {
+            1
+        } else {
+            (desired / 3).max(1)
+        }
+        .min(desired.saturating_sub(1));
         let target_inland = desired.saturating_sub(target_coastal);
         let mut inland_picked = 0usize;
         for &(_, pos) in &inland_candidates {
@@ -1290,6 +1545,17 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
             if site_respects_spacing(pos, &chosen, min_sq_strict) {
                 chosen.push(pos);
                 coastal_picked += 1;
+            }
+        }
+        if coastal_picked < target_coastal {
+            for &(_, pos) in &coastal_candidates {
+                if coastal_picked >= target_coastal || chosen.len() >= desired {
+                    break;
+                }
+                if site_respects_spacing(pos, &chosen, min_sq_hard) {
+                    chosen.push(pos);
+                    coastal_picked += 1;
+                }
             }
         }
         for &(_, pos) in &inland_candidates {
@@ -1361,6 +1627,8 @@ fn create_starting_town(
             WorldPreset::ShatteredArchipelago
                 | WorldPreset::FracturedFjordsNorth
                 | WorldPreset::InlandSeaRing
+                | WorldPreset::OldWorldAndNewWorld
+                | WorldPreset::TwinContinentsStrait
         )
     {
         known_techs.insert(TechId::Sailing);
@@ -1483,6 +1751,7 @@ fn create_starting_town(
         intel: BTreeMap::new(),
         trade_partners: BTreeSet::new(),
         charted_colony_sites: Vec::new(),
+        charted_inland_sites: Vec::new(),
         explored_sea_sectors: BTreeSet::new(),
         cultural_isolation_years: 0,
         foreign_rule_years: 0,
@@ -1739,7 +2008,8 @@ fn create_wanderer_band(
         town_name
     };
 
-    // Pick a walkable start tile 4-6 tiles from `target_site`
+    // Pick a walkable start tile 4-6 tiles from `target_site` on the same landmass
+    let target_land_id = crate::topology::landmass_at(world, target_site.0, target_site.1);
     let mut start_tile = target_site;
     let offsets: [(i32, i32); 8] = [
         (-5, -2), (5, -2), (-4, 4), (4, 4),
@@ -1750,6 +2020,7 @@ fn create_wanderer_band(
         let nx = (target_site.0 as i32 + ox).clamp(2, world.width as i32 - 3) as u16;
         let ny = (target_site.1 as i32 + oy).clamp(2, world.height as i32 - 3) as u16;
         if crate::topology::is_passable_on_foot(world, nx, ny)
+            && crate::topology::landmass_at(world, nx, ny) == target_land_id
             && world.tile(nx, ny).building.is_none()
         {
             start_tile = (nx, ny);
@@ -1906,6 +2177,7 @@ fn create_wanderer_band(
         if let Some(p) = world.person_mut(pid) {
             p.tile = chosen_tile;
             p.prev_tile = chosen_tile;
+            p.visited_towns.clear();
             p.vis.x = chosen_tile.0 as f32 + 0.5;
             p.vis.y = chosen_tile.1 as f32 + 0.5;
             p.vis.initialized = true;
@@ -1964,6 +2236,8 @@ pub fn found_town_from_band(world: &mut SimWorld, band_idx: usize) -> TownId {
             WorldPreset::ShatteredArchipelago
                 | WorldPreset::FracturedFjordsNorth
                 | WorldPreset::InlandSeaRing
+                | WorldPreset::OldWorldAndNewWorld
+                | WorldPreset::TwinContinentsStrait
         )
     {
         known_techs.insert(TechId::Sailing);
@@ -2080,6 +2354,7 @@ pub fn found_town_from_band(world: &mut SimWorld, band_idx: usize) -> TownId {
         intel: BTreeMap::new(),
         trade_partners: BTreeSet::new(),
         charted_colony_sites: Vec::new(),
+        charted_inland_sites: Vec::new(),
         explored_sea_sectors: BTreeSet::new(),
         cultural_isolation_years: 0,
         foreign_rule_years: 0,
@@ -2140,6 +2415,7 @@ pub fn found_town_from_band(world: &mut SimWorld, band_idx: usize) -> TownId {
     for &pid in &members {
         if let Some(p) = world.person_mut(pid) {
             p.home_town = town_id;
+            p.visited_towns.insert(town_id);
             if pid == leader {
                 p.role = SocialRole::Ruler {
                     primary_title: barony_id,
@@ -2441,6 +2717,7 @@ fn spawn_founding_person(
         memories: Vec::new(),
         epitaph: None,
         cooldowns: BTreeMap::new(),
+        visited_towns: BTreeSet::from([town_id]),
     };
     world.people.push(person);
     if let Some(t) = world.town_mut(town_id) {

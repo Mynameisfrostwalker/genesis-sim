@@ -247,6 +247,29 @@ pub fn render_world(
             };
             buf.blit_sprite_exact(t_sprite, sx0, sy0, sw, sh);
 
+            // Make MountainPass unmistakable as a walkable pale-ochre saddle trail flanked by rocky shoulders
+            if tile.terrain == TerrainKind::MountainPass && !in_volcanic_ash {
+                let sh_w = (sw / 4).max(2);
+                let rock_hi = [132, 126, 118, 230];
+                let rock_dk = [78, 76, 82, 235];
+                let trail_base = [212, 186, 134, 240];
+                let trail_hi = [238, 218, 168, 230];
+                // Pale ochre saddle corridor across the tile
+                buf.fill_rect_blend(sx0, sy0, sw, sh, trail_base);
+                let tw = (sw / 2).max(3);
+                buf.fill_rect_blend(sx0 + (sw - tw) / 2, sy0, tw, sh, trail_hi);
+                // Flanking rocky cliff shoulders so it reads as a pass carved through peaks
+                buf.fill_rect_blend(sx0, sy0, sh_w, sh, rock_hi);
+                buf.fill_rect_blend(sx0, sy0, (sh_w / 2).max(1), sh, rock_dk);
+                buf.fill_rect_blend(sx1 - sh_w, sy0, sh_w, sh, rock_hi);
+                buf.fill_rect_blend(sx1 - (sh_w / 2).max(1), sy0, (sh_w / 2).max(1), sh, rock_dk);
+                // Stepping-stone trail pips
+                if sw >= 6 {
+                    buf.fill_rect_blend(sx0 + sw / 2 - 1, sy0 + sh / 4, 2, 2, [176, 148, 98, 220]);
+                    buf.fill_rect_blend(sx0 + sw / 2, sy0 + sh * 3 / 4, 2, 2, [176, 148, 98, 220]);
+                }
+            }
+
             // 1b. Crisp coastal foam line along water edges touching land
             if tile.terrain.is_water() && zoom >= 0.7 {
                 let foam = [152, 206, 238, 130];
@@ -972,6 +995,14 @@ pub fn render_world(
             let sw = (tile_screen_x(tx + 1) - sx0).max(1);
             let sh = (tile_screen_y(ty + 1) - sy0).max(1);
             buf.blit_sprite_exact(sprites.get_camp_tent(camp.kind), sx0, sy0, sw, sh);
+            // Crisp crimson raid diamond badge above Outlaw/Clan camps so raids stand out at a glance
+            if camp.kind == genesis_sim::CampKind::OutlawBand && !is_atlas {
+                let bx = sx0 + sw / 2;
+                let by = sy0 - (4.0 * zoom).round().max(3.0) as i32;
+                buf.fill_rect_blend(bx - 3, by - 3, 7, 7, [27, 32, 45, 230]);
+                buf.stroke_rect_blend(bx - 3, by - 3, 7, 7, [238, 72, 68, 255]);
+                buf.fill_rect_blend(bx - 1, by - 1, 3, 3, [252, 118, 96, 255]);
+            }
             if lit {
                 lights.push(LightEmitter {
                     sx: sx0 + sw / 2,
@@ -1243,7 +1274,7 @@ pub fn render_world(
             draw_highlight_ring(&mut buf, sx0, sy0, sw, sh, [242, 246, 255, 220], OUTLINE_DARK);
         }
 
-        // Field camper wilderness tent + warm night campfire glow, plus travel cloak/pack pip
+        // Field camper wilderness tent + warm night campfire glow, plus travel cloak/pack pip & crisp mission badges
         if let ActivityMode::InFieldMission { mission } = &person.activity {
             if !is_atlas {
                 // Distinct tiny travel pack / scroll accent on shoulder
@@ -1252,9 +1283,50 @@ pub fn render_world(
                 let pack_col = match mission.kind {
                     genesis_sim::FieldMissionKind::DiplomaticEnvoy => [244, 232, 192, 255],
                     genesis_sim::FieldMissionKind::Pilgrimage(_) => [246, 208, 86, 255],
+                    genesis_sim::FieldMissionKind::SettlerExpedition => [98, 206, 118, 255],
                     _ => [138, 92, 52, 255],
                 };
                 buf.fill_rect_blend(pack_x, pack_y, (3.0 * zoom).round().max(2.0) as i32, (4.0 * zoom).round().max(2.0) as i32, pack_col);
+
+                // Crisp overhead mission badge for key player/world actions
+                let bx = sx0 + sw / 2;
+                let by = sy0 - (5.0 * zoom).round().max(4.0) as i32;
+                match mission.kind {
+                    genesis_sim::FieldMissionKind::SettlerExpedition => {
+                        // Emerald & gold settlement banner badge
+                        buf.fill_rect_blend(bx - 4, by - 3, 9, 7, [27, 32, 45, 235]);
+                        buf.stroke_rect_blend(bx - 4, by - 3, 9, 7, [104, 218, 128, 255]);
+                        buf.fill_rect_blend(bx - 2, by, 5, 3, [238, 208, 128, 255]);
+                        buf.fill_rect_blend(bx - 3, by - 1, 7, 1, [104, 218, 128, 255]);
+                    }
+                    genesis_sim::FieldMissionKind::Pilgrimage(_) => {
+                        // Radiant golden pilgrim cross/sun badge
+                        buf.fill_rect_blend(bx - 3, by - 3, 7, 7, [27, 32, 45, 235]);
+                        buf.stroke_rect_blend(bx - 3, by - 3, 7, 7, [246, 212, 82, 255]);
+                        buf.fill_rect_blend(bx, by - 2, 1, 5, [255, 236, 132, 255]);
+                        buf.fill_rect_blend(bx - 2, by, 5, 1, [255, 236, 132, 255]);
+                    }
+                    genesis_sim::FieldMissionKind::DiplomaticEnvoy => {
+                        // Ivory wax-sealed envoy scroll badge
+                        buf.fill_rect_blend(bx - 4, by - 3, 9, 7, [27, 32, 45, 235]);
+                        buf.fill_rect_blend(bx - 3, by - 2, 7, 5, [244, 234, 202, 255]);
+                        buf.fill_rect_blend(bx - 1, by, 2, 2, [216, 62, 62, 255]);
+                    }
+                    genesis_sim::FieldMissionKind::CampMarch(_) => {
+                        if matches!(
+                            person.role,
+                            genesis_sim::SocialRole::Outcast {
+                                kind: genesis_sim::OutcastKind::Outlaw
+                            }
+                        ) {
+                            // Crimson outlaw/clan raid badge
+                            buf.fill_rect_blend(bx - 3, by - 3, 7, 7, [27, 32, 45, 235]);
+                            buf.stroke_rect_blend(bx - 3, by - 3, 7, 7, [238, 72, 68, 255]);
+                            buf.fill_rect_blend(bx - 1, by - 1, 3, 3, [252, 118, 96, 255]);
+                        }
+                    }
+                    _ => {}
+                }
             }
             if mission.camped_tonight {
                 if !is_atlas {
@@ -2074,6 +2146,7 @@ fn make_preview_person(
             tunic_color_idx,
         },
         home_town: TownId::new(0),
+        visited_towns: Default::default(),
         tile: (0, 0),
         prev_tile: (0, 0),
         walk_target: None,
@@ -2233,7 +2306,7 @@ fn minimap_terrain_rgb(kind: TerrainKind, pal: &SeasonPalette) -> [u8; 3] {
         TerrainKind::DenseDeepwoods => pal.canopy_dark,
         TerrainKind::Hills => pal.hills_ground,
         TerrainKind::Mountain => pal.snow_cap,
-        TerrainKind::MountainPass => pal.rock_mid,
+        TerrainKind::MountainPass => [206, 180, 132],
         TerrainKind::Marsh => pal.marsh_base,
         TerrainKind::Steppe => pal.steppe_base,
         TerrainKind::Desert => pal.desert_base,

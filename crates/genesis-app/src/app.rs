@@ -133,6 +133,8 @@ pub enum TargetPickerKind {
     ConquestAdventure,
     LifePathSelect,
     CultureAction,
+    SignatureOrders,
+    FoundColonyOrOutpost,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

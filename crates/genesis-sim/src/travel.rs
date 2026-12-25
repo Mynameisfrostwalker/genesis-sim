@@ -7,7 +7,7 @@ use crate::id::{PersonId, TownId};
 use crate::types::{
     ActivityMode, CarryKind, ChronicleCategory, DayPhase, DeathCause, FieldMission,
     FieldMissionKind, FoundingOrigin, GoodKind, IntelRecord, OutcastKind, Season, SocialRole,
-    TechId, TownTask, VisualScene, VisualSceneKind, WeatherKind,
+    TechId, TerrainKind, TownTask, VisualScene, VisualSceneKind, WeatherKind,
 };
 use crate::world::SimWorld;
 
@@ -724,6 +724,49 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
             _ => {}
         }
     }
+
+    // 3. Authoritative Exile Integrity Guard (runs identically on 1x & 100x at Dawn & Night):
+    // Guarantee no living exiled person is ever in `banished_from.residents`, `InTown` at `banished_from`,
+    // or standing within <= 4 tiles of `banished_from.center` (`exiled_inside_banishing_town == 0`).
+    if matches!(phase, DayPhase::Dawn | DayPhase::Night) {
+        let exiled_ids: Vec<(PersonId, TownId)> = world
+            .people
+            .iter()
+            .filter_map(|p| {
+                if p.alive {
+                    p.exiled_from.map(|bt| (p.id, bt))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (pid, bt) in exiled_ids {
+            if let Some(t) = world.town_mut(bt) {
+                t.residents.retain(|&id| id != pid);
+            }
+            let needs_relocate = world.person(pid).is_some_and(|p| {
+                let in_banished_town =
+                    matches!(p.activity, ActivityMode::InTown { .. }) && p.home_town == bt;
+                let too_close = world
+                    .town(bt)
+                    .is_some_and(|t| t.alive && chebyshev_dist(p.tile, t.center) <= 4);
+                in_banished_town || too_close
+            });
+            if needs_relocate {
+                let camp = find_outside_town_walkable_tile(world, bt, 4);
+                if let Some(p) = world.person_mut(pid) {
+                    p.prev_tile = camp;
+                    p.tile = camp;
+                    if matches!(p.activity, ActivityMode::InTown { .. }) && p.home_town == bt {
+                        p.activity = ActivityMode::WildernessExile {
+                            banished_from: bt,
+                            camp_tile: camp,
+                        };
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn find_nearby_hospitable_town(
@@ -836,15 +879,25 @@ fn record_en_route_discoveries(
         }
     }
 
-    // Nearby town discovery -> Physical First Contact + bidirectional carrier intel!
+    // Nearby town discovery -> Physical First Contact + bidirectional carrier intel + visited_towns!
     let mut made_first_contact = false;
     let nearby_towns: Vec<TownId> = world
         .towns
         .iter()
-        .filter(|t| t.alive && t.id != origin_town && chebyshev_dist(t.center, tile) <= 6)
+        .filter(|t| t.alive && chebyshev_dist(t.center, tile) <= 6)
         .map(|t| t.id)
         .collect();
     for other in nearby_towns {
+        if let Some(ot) = world.town(other) {
+            if chebyshev_dist(ot.center, tile) <= 4 {
+                if let Some(p) = world.person_mut(person_id) {
+                    p.visited_towns.insert(other);
+                }
+            }
+        }
+        if other == origin_town {
+            continue;
+        }
         let already_known = world
             .town(origin_town)
             .is_some_and(|t| t.known_towns.contains(&other));
@@ -855,6 +908,78 @@ fn record_en_route_discoveries(
             made_first_contact = true;
         }
         exchange_carrier_intel(world, origin_town, other);
+    }
+
+    // Chart promising inland colony/outpost sites (>= 5 tiles from ocean, >= MIN_TOWN_SPACING from all towns)!
+    if world.in_bounds(tile.0 as i32, tile.1 as i32) && world.tile(tile.0, tile.1).terrain.is_habitable() {
+        let can_chart_more = world
+            .town(origin_town)
+            .is_some_and(|t| t.charted_inland_sites.len() < 6);
+        let far_from_towns = can_chart_more
+            && world.towns.iter().all(|t| {
+                !t.alive || chebyshev_dist(t.center, tile) >= crate::types::MIN_TOWN_SPACING
+            });
+        if far_from_towns {
+            let mut near_ocean = false;
+            let mut near_river = false;
+            let mut near_pass = false;
+            for dy in -5i32..=5 {
+                for dx in -5i32..=5 {
+                    let nx = tile.0 as i32 + dx;
+                    let ny = tile.1 as i32 + dy;
+                    if !world.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    let tt = world.tile(nx as u16, ny as u16).terrain;
+                    if matches!(tt, TerrainKind::DeepOcean | TerrainKind::ShallowWater) {
+                        near_ocean = true;
+                    } else if dx.abs() <= 2 && dy.abs() <= 2 {
+                        if tt == TerrainKind::River {
+                            near_river = true;
+                        } else if tt == TerrainKind::MountainPass {
+                            near_pass = true;
+                        }
+                    }
+                }
+            }
+            if !near_ocean {
+                let already_charted = world.town(origin_town).is_some_and(|t| {
+                    t.charted_inland_sites
+                        .iter()
+                        .any(|&(sx, sy, _)| chebyshev_dist((sx, sy), tile) < 10)
+                });
+                if !already_charted {
+                    let tinfo = world.tile(tile.0, tile.1);
+                    let near_mythic = world
+                        .mythic_sites
+                        .iter()
+                        .any(|s| chebyshev_dist(s.tile, tile) <= 8);
+                    let origin_dist = world
+                        .town(origin_town)
+                        .map(|t| chebyshev_dist(t.center, tile))
+                        .unwrap_or(0);
+                    let site_origin = if near_pass || origin_dist >= 18 {
+                        FoundingOrigin::RoyalBorderFortress
+                    } else if near_river || tinfo.road != crate::types::RoadTier::None {
+                        FoundingOrigin::TradeOutpost
+                    } else if tinfo.ore_richness >= 30
+                        || matches!(
+                            tinfo.terrain,
+                            TerrainKind::Hills | TerrainKind::DenseDeepwoods | TerrainKind::Forest
+                        )
+                    {
+                        FoundingOrigin::ResourceOutpost
+                    } else if near_mythic {
+                        FoundingOrigin::MonasticShrine
+                    } else {
+                        FoundingOrigin::OvercrowdedColony
+                    };
+                    if let Some(ot) = world.town_mut(origin_town) {
+                        ot.charted_inland_sites.push((tile.0, tile.1, site_origin));
+                    }
+                }
+            }
+        }
     }
 
     // Nearby Mythic Site discovery + causal Chronicle log!
@@ -1064,7 +1189,7 @@ fn handle_mission_arrival(world: &mut SimWorld, pid: PersonId, mission: FieldMis
             }
         }
         FieldMissionKind::SettlerExpedition => {
-            // Attempt to found a frontier town if spacing and habitability allow.
+            // Attempt to found an inland colony/outpost (honoring charted FoundingOrigin) if spacing & habitability allow!
             let tile = mission.target_tile;
             let spacing_ok = world.towns.iter().all(|t| {
                 !t.alive || chebyshev_dist(t.center, tile) >= crate::types::MIN_TOWN_SPACING
@@ -1072,14 +1197,47 @@ fn handle_mission_arrival(world: &mut SimWorld, pid: PersonId, mission: FieldMis
             let habitable = world.in_bounds(tile.0 as i32, tile.1 as i32)
                 && world.tile(tile.0, tile.1).terrain.is_habitable();
             if spacing_ok && habitable && world.living_town_count() < 28 {
-                let _ = crate::maritime::found_settlement_from_expedition(
+                let chosen_origin = world
+                    .town(mission.origin_town)
+                    .and_then(|t| {
+                        t.charted_inland_sites
+                            .iter()
+                            .find(|&&(sx, sy, _)| chebyshev_dist((sx, sy), tile) <= 4)
+                            .map(|&(_, _, orig)| orig)
+                    })
+                    .unwrap_or(FoundingOrigin::OvercrowdedColony);
+                // Gather any co-traveling SettlerExpedition members marching to this same site!
+                let mut settlers = vec![pid];
+                for p in &world.people {
+                    if p.alive
+                        && p.id != pid
+                        && matches!(
+                            &p.activity,
+                            ActivityMode::InFieldMission { mission: m }
+                                if m.kind == FieldMissionKind::SettlerExpedition
+                                    && chebyshev_dist(m.target_tile, tile) <= 3
+                        )
+                    {
+                        settlers.push(p.id);
+                    }
+                }
+                if let Some(ot) = world.town_mut(mission.origin_town) {
+                    ot.charted_inland_sites
+                        .retain(|&(sx, sy, _)| chebyshev_dist((sx, sy), tile) > 4);
+                }
+                if crate::maritime::found_settlement_from_expedition(
                     world,
                     mission.origin_town,
                     tile,
-                    vec![pid],
-                    FoundingOrigin::OvercrowdedColony,
+                    settlers,
+                    chosen_origin,
                     false,
-                );
+                )
+                .is_some()
+                {
+                    world.counters.inland_colonies_founded =
+                        world.counters.inland_colonies_founded.saturating_add(1);
+                }
             } else {
                 return_traveler_home(world, pid, mission.origin_town);
             }
@@ -1373,7 +1531,7 @@ pub fn banish_person(world: &mut SimWorld, person_id: PersonId, from_town: TownI
         }
     }
 
-    let camp_tile = find_outside_town_walkable_tile(world, from_town, 3);
+    let camp_tile = find_outside_town_walkable_tile(world, from_town, 4);
     let from_lm = world.town(from_town).map(|t| t.landmass_id).unwrap_or(0);
 
     // Check for another known reachable town on the same landmass to walk to for refuge.
@@ -1398,6 +1556,7 @@ pub fn banish_person(world: &mut SimWorld, person_id: PersonId, from_town: TownI
         p.role = SocialRole::Outcast {
             kind: OutcastKind::Exile,
         };
+        p.prev_tile = camp_tile;
         p.tile = camp_tile;
         p.activity = ActivityMode::WildernessExile {
             banished_from: from_town,

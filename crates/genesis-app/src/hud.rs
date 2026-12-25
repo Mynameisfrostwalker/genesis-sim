@@ -1106,6 +1106,12 @@ fn draw_bottom_action_bar(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rec
                                 if role_btn_gated(ui, "Sponsor Delve", false, "Sponsor an expedition to a Mythic Site of Power or Historical Ruin.", gate(genesis_sim::InhabitGateAction::Delve), &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::DelveSiteOrRuin);
                                 }
+                                if role_btn(ui, "Signature Orders", false, "Issue unique realm-defining orders: Bribe Senate, Charter Enclave, Privateers, Raids, Honor Duel, Excommunicate, or Missionaries.", &mut hovered_tooltip) {
+                                    app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::SignatureOrders);
+                                }
+                                if role_btn(ui, "Found Outpost/Colony", false, "Dispatch settlers to charted inland sites (Resource/Trade Outpost, Fortress, Shrine) or overseas colonies.", &mut hovered_tooltip) {
+                                    app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::FoundColonyOrOutpost);
+                                }
                             }
                             RoleBarKind::Noble => {
                                 let gate = |a| genesis_sim::inhabit::inhabit_button_gate(&app.world, pid, a);
@@ -1148,7 +1154,7 @@ fn draw_bottom_action_bar(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rec
                                 if role_btn(ui, "Work & Craft", false, "Focus your locked occupation on daily craft production and mastery.", &mut hovered_tooltip) {
                                     app.execute_cmd(PlayerCommand::SetDailyOrder(DailyOrder::WorkFocus));
                                 }
-                                if role_btn(ui, "Buy Property", false, "Purchase a Cottage, Workshop, Ship, or Estate to climb the social ladder.", &mut hovered_tooltip) {
+                                if role_btn(ui, "Property & Guild", false, "Commission, buy, or upgrade property in visited towns, or purchase a Trade Cog.", &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::BuyOrUpgradeProperty);
                                 }
                                 if role_btn_gated(ui, "Trade & Guild", false, "Focus on market trading and local merchant contacts.", g_trade, &mut hovered_tooltip) {
@@ -1160,10 +1166,8 @@ fn draw_bottom_action_bar(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rec
                                 if role_btn_gated(ui, "Delve Site", false, "Venture into a Mythic Site of Power or Historical Ruin for glory and artifacts.", g_delve, &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::DelveSiteOrRuin);
                                 }
-                                if role_btn_gated(ui, "Found Colony", false, "Lead an overcrowded frontier settler expedition to found a new town.", g_colony, &mut hovered_tooltip) {
-                                    app.execute_cmd(PlayerCommand::FoundFrontierTown {
-                                        origin: genesis_sim::FoundingOrigin::OvercrowdedColony,
-                                    });
+                                if role_btn_gated(ui, "Found Outpost/Colony", false, "Lead a frontier settler expedition to a charted inland site or overseas colony.", g_colony, &mut hovered_tooltip) {
+                                    app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::FoundColonyOrOutpost);
                                 }
                                 if role_btn(ui, "Life Path", false, "Choose or track your 5-step Life Path progression.", &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::LifePathSelect);

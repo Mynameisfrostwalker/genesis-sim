@@ -800,6 +800,7 @@ pub fn spawn_new_person(
         memories: Vec::new(),
         epitaph: None,
         cooldowns: BTreeMap::new(),
+        visited_towns: BTreeSet::from([town_id]),
     };
     world.people.push(person);
     if let Some(t) = world.town_mut(town_id) {
@@ -820,7 +821,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
         return;
     }
 
-    let Some((pop, cap, under_siege, granary, treasury, land_id, center, culture_id, faith_id, barony_id, techs)) =
+    let Some((pop, cap, under_siege, granary, treasury, land_id, center, culture_id, faith_id, barony_id, techs, charted_sites)) =
         world.town(parent_id).map(|t| {
             (
                 t.residents.len(),
@@ -834,28 +835,78 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
                 t.faith_id,
                 t.barony_title,
                 t.known_techs.clone(),
+                t.charted_inland_sites.clone(),
             )
         })
     else {
         return;
     };
 
+    let has_charted = !charted_sites.is_empty();
+    let min_pop = if has_charted { 26 } else { 32 };
+    let min_fill_pct = if has_charted { 70 } else { 82 };
+
     // Never drain a smaller town below viable adult core when founding an overland colony!
     if under_siege
-        || pop < 32
+        || pop < min_pop
         || cap == 0
-        || (pop * 100) / cap < 82
+        || (pop * 100) / cap < min_fill_pct
         || granary < (pop as u32) * 3
         || treasury < 70
     {
         return;
     }
-    if !world.rng.chance_pct(22) {
+    if !world.rng.chance_pct(if has_charted { 32 } else { 22 }) {
         return;
     }
 
-    // Find a habitable empty frontier site on the EXACT SAME landmass (`>= 24` tiles from all towns)
-    let Some(new_center) = find_overland_colony_site(world, center, land_id) else {
+    // Priority 1: Consume a scouted `charted_inland_sites` entry if still valid & spaced!
+    let min_sq = ((MIN_TOWN_SPACING + 2) as u32).pow(2);
+    let mut chosen_site: Option<((u16, u16), FoundingOrigin, bool)> = None;
+    if has_charted {
+        let mut valid_idx: Option<usize> = None;
+        for (idx, &(sx, sy, origin_kind)) in charted_sites.iter().enumerate() {
+            if !world.in_bounds(sx as i32, sy as i32) {
+                continue;
+            }
+            if crate::topology::landmass_at(world, sx, sy) != land_id {
+                continue;
+            }
+            let tile = world.tile(sx, sy);
+            if !tile.terrain.is_habitable() || tile.building.is_some() || tile.site.is_some() {
+                continue;
+            }
+            let far_enough = world.towns.iter().filter(|t| t.alive).all(|t| {
+                let tdx = t.center.0.abs_diff(sx) as u32;
+                let tdy = t.center.1.abs_diff(sy) as u32;
+                tdx * tdx + tdy * tdy >= min_sq
+            });
+            if far_enough {
+                chosen_site = Some(((sx, sy), origin_kind, true));
+                valid_idx = Some(idx);
+                break;
+            }
+        }
+        // Prune consumed or stale entries from parent's `charted_inland_sites`
+        if let Some(pt) = world.town_mut(parent_id) {
+            if let Some(rm) = valid_idx {
+                if rm < pt.charted_inland_sites.len() {
+                    pt.charted_inland_sites.remove(rm);
+                }
+            } else {
+                pt.charted_inland_sites.clear();
+            }
+        }
+    }
+
+    // Priority 2: Organic overland frontier site on the EXACT SAME landmass after Year 12
+    if chosen_site.is_none() && world.clock.year >= 12 {
+        if let Some(pos) = find_overland_colony_site(world, center, land_id) {
+            chosen_site = Some((pos, FoundingOrigin::OvercrowdedColony, false));
+        }
+    }
+
+    let Some((new_center, founding_origin, used_charted_site)) = chosen_site else {
         return;
     };
 
@@ -965,7 +1016,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
         culture_id,
         faith_id,
         founded_year: year,
-        founding_origin: FoundingOrigin::OvercrowdedColony,
+        founding_origin,
         founded_by_town: Some(parent_id),
         colony_stage: ColonyStage::Metropole,
         colonial_autonomy_desire: 0,
@@ -995,7 +1046,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
         canals_count: 0,
         levees_count: 0,
         paved_roads: false,
-        is_border_fortress: false,
+        is_border_fortress: founding_origin == FoundingOrigin::RoyalBorderFortress,
         treasury: 0,
         debt_total: 0,
         unpaid_garrison_seasons: 0,
@@ -1039,6 +1090,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
         intel: BTreeMap::new(),
         trade_partners: BTreeSet::new(),
         charted_colony_sites: Vec::new(),
+        charted_inland_sites: Vec::new(),
         explored_sea_sectors: BTreeSet::new(),
         cultural_isolation_years: 0,
         foreign_rule_years: 0,
@@ -1118,6 +1170,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
             p.home_town = new_tid;
             p.tile = new_center;
             p.home_property = None;
+            p.visited_towns.insert(new_tid);
             p.activity = ActivityMode::InTown {
                 task: TownTask::Idle,
             };
@@ -1194,6 +1247,11 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
     crate::worldgen::claim_town_territory(world, new_tid, 6);
     crate::topology::invalidate_and_rebuild_incremental(world);
 
+    if !has_ocean || used_charted_site {
+        world.counters.inland_colonies_founded =
+            world.counters.inland_colonies_founded.saturating_add(1);
+    }
+
     let parent_name = world
         .town(parent_id)
         .map(|t| t.name.clone())
@@ -1204,10 +1262,11 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
         true,
         format!("Settlers from {} founded {}", parent_name, new_name),
         format!(
-            "Overcrowding in {} prompted {} pioneers to settle a new frontier town at {}.",
-            parent_name,
+            "Pioneers ({}) from {} established {} as {}.",
             volunteers.len(),
-            new_name
+            parent_name,
+            new_name,
+            founding_origin.label()
         ),
         Some(new_tid),
         Some(new_center),

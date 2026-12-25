@@ -1533,6 +1533,7 @@ fn make_minimal_valid_world() -> SimWorld {
             seasonal_ledger: TownLedger::default(),
             colonial_charter_vassal: false,
             dynamic_wage_bp: 100,
+            charted_inland_sites: Vec::new(),
         }],
         people: vec![Person {
             id: PersonId(0),
@@ -1549,6 +1550,7 @@ fn make_minimal_valid_world() -> SimWorld {
                 tunic_color_idx: 0,
             },
             home_town: TownId(0),
+            visited_towns: BTreeSet::new(),
             tile: (5, 5),
             prev_tile: (5, 5),
             walk_target: None,
@@ -2556,5 +2558,382 @@ fn v6_dynamic_wages_and_early_foraging() {
         0,
         "Y31 forbidden violations:\n{}",
         format_diagnostics_report(&d)
+    );
+}
+
+// ============================================================================
+// 9. v7.0 10-Run Exhaustive Bug-Hunt (5 Continental Sims + 5 Inhabited Roles)
+// ============================================================================
+
+#[test]
+fn v7_ten_run_exhaustive_bug_hunt() {
+    let ruler_only = [
+        InteractionKind::AppointCouncil,
+        InteractionKind::DismissCouncil,
+        InteractionKind::GrantTitle,
+        InteractionKind::RevokeTitle,
+        InteractionKind::ModifyFeudalContract,
+        InteractionKind::Imprison,
+        InteractionKind::Execute,
+        InteractionKind::BanishExile,
+        InteractionKind::Pardon,
+        InteractionKind::EnnobleOrKnight,
+    ];
+
+    // --- Runs 1-5: Continental wanderer_start: true (Y0 -> Y80) ---
+    let runs = [
+        (WorldPreset::OldWorldAndNewWorld, 314159u64),
+        (WorldPreset::TwinContinentsStrait, 683132u64),
+        (WorldPreset::Classic, 102030u64),
+        (WorldPreset::GreatRiverlandsDelta, 888456u64),
+        (WorldPreset::MountainSpinePangaea, 777123u64),
+    ];
+    let mut total_inland_colonies = 0u32;
+    for (idx, (preset, seed)) in runs.iter().enumerate() {
+        let mut world = SimWorld::new_with_rules(
+            *seed,
+            *preset,
+            WorldRules {
+                wanderer_start: true,
+                ..Default::default()
+            },
+        );
+
+        let mut land_total = 0usize;
+        let mut mtn_tiles = 0usize;
+        for t in &world.tiles {
+            if matches!(
+                t.terrain,
+                TerrainKind::DeepOcean | TerrainKind::ShallowWater | TerrainKind::Lake | TerrainKind::River
+            ) {
+                continue;
+            }
+            land_total += 1;
+            if t.terrain == TerrainKind::Mountain {
+                mtn_tiles += 1;
+            }
+        }
+        let mtn_pct = (mtn_tiles as f64 * 100.0) / (land_total.max(1) as f64);
+
+        // Step to Y2 so wanderers found their initial settlements, then measure inland starts.
+        world.step_years(2);
+        let mut inland_starts = 0usize;
+        let mut coastal_starts = 0usize;
+        for tw in world.towns.iter().filter(|t| t.alive) {
+            let (cx, cy) = tw.center;
+            let mut near_ocean = false;
+            'scan: for dy in -5i32..=5 {
+                for dx in -5i32..=5 {
+                    let nx = cx as i32 + dx;
+                    let ny = cy as i32 + dy;
+                    if world.in_bounds(nx, ny) {
+                        let tr = world.tile(nx as u16, ny as u16).terrain;
+                        if matches!(tr, TerrainKind::DeepOcean | TerrainKind::ShallowWater) {
+                            near_ocean = true;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if near_ocean {
+                coastal_starts += 1;
+            } else {
+                inland_starts += 1;
+            }
+        }
+        let start_total = inland_starts + coastal_starts;
+
+        // Advance remaining 78 years -> Y80.
+        world.step_years(78);
+        let d = world.run_diagnostics();
+        total_inland_colonies += d.inland_colonies_founded;
+        eprintln!(
+            "[v7 Run {} {:?} seed={}] mtn={:.1}% starts={}/{} inland={} coastal={} | Y80 pop={} towns={} inland_col={} overseas_col={} wars={}/{} battles={} sieges={} disc={} stuck={} viol={}",
+            idx + 1,
+            preset,
+            seed,
+            mtn_pct,
+            start_total,
+            start_total,
+            inland_starts,
+            coastal_starts,
+            d.living_population,
+            d.living_towns,
+            d.inland_colonies_founded,
+            d.overseas_colonies_founded,
+            world.active_wars.len(),
+            world.past_wars.len(),
+            d.three_pillar_battles,
+            world.sieges.len(),
+            d.disconnected_same_landmass_towns,
+            d.stuck_armies,
+            d.total_forbidden_violations()
+        );
+
+        assert!(
+            mtn_pct <= 22.0,
+            "Run {} {:?}: mountain % {:.1}% > 22.0%",
+            idx + 1,
+            preset,
+            mtn_pct
+        );
+        assert!(
+            start_total > 0 && inland_starts * 2 >= start_total,
+            "Run {} {:?}: expected >= 50% inland starts (dist_to_ocean >= 5), got {}/{}",
+            idx + 1,
+            preset,
+            inland_starts,
+            start_total
+        );
+        assert_eq!(
+            d.disconnected_same_landmass_towns, 0,
+            "Run {} {:?}: disconnected_same_landmass_towns != 0",
+            idx + 1,
+            preset
+        );
+        assert_eq!(
+            d.stuck_armies, 0,
+            "Run {} {:?}: stuck_armies != 0",
+            idx + 1,
+            preset
+        );
+        assert_eq!(
+            d.total_forbidden_violations(),
+            0,
+            "Run {} {:?} violations:\n{}",
+            idx + 1,
+            preset,
+            format_diagnostics_report(&d)
+        );
+    }
+    assert!(
+        total_inland_colonies >= 1,
+        "Expected total inland_colonies_founded >= 1 across Runs 1-5, got {}",
+        total_inland_colonies
+    );
+
+    // --- Runs 6-10: 5 Inhabited Roles + All New v7 Commands & Signature Orders ---
+    let mut world = SimWorld::new_with_rules(
+        314159,
+        WorldPreset::OldWorldAndNewWorld,
+        WorldRules {
+            map_size: WorldSize::Standard,
+            mysticism: MysticismMode::Grounded,
+            starting_camps: Some(6),
+            wanderer_start: false,
+        },
+    );
+    world.step_years(35);
+
+    let all_living_towns: Vec<TownId> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive)
+        .map(|t| t.id)
+        .collect();
+    let coastal_town = world
+        .towns
+        .iter()
+        .find(|t| t.alive && t.has_ocean_access)
+        .map(|t| t.id)
+        .unwrap_or(all_living_towns[0]);
+    let other_town = all_living_towns
+        .iter()
+        .copied()
+        .find(|&tid| tid != all_living_towns[0])
+        .unwrap_or(all_living_towns[0]);
+
+    let find_adult = |w: &SimWorld, pred: &dyn Fn(&Person) -> bool| -> Option<PersonId> {
+        w.people
+            .iter()
+            .find(|p| p.alive && p.age >= 18 && pred(p))
+            .map(|p| p.id)
+    };
+    let commoner_id = find_adult(&world, &|p| matches!(p.role, genesis_sim::SocialRole::Commoner { .. }))
+        .or_else(|| find_adult(&world, &|p| !matches!(p.role, genesis_sim::SocialRole::Ruler { .. })))
+        .expect("commoner");
+    let burgher_id = find_adult(&world, &|p| matches!(p.role, genesis_sim::SocialRole::Burgher { .. }))
+        .unwrap_or(commoner_id);
+    let noble_id = find_adult(&world, &|p| matches!(p.role, genesis_sim::SocialRole::LandedNoble { .. }))
+        .unwrap_or(commoner_id);
+    let clergy_id = find_adult(&world, &|p| matches!(p.role, genesis_sim::SocialRole::Clergy { .. }))
+        .unwrap_or(commoner_id);
+    let ruler_id = find_adult(&world, &|p| matches!(p.role, genesis_sim::SocialRole::Ruler { .. }))
+        .expect("ruler");
+
+    let roles: [(&str, PersonId, bool); 5] = [
+        ("Commoner", commoner_id, false),
+        ("Burgher/Trader", burgher_id, false),
+        ("Noble", noble_id, false),
+        ("Clergy", clergy_id, false),
+        ("Ruler", ruler_id, true),
+    ];
+
+    for (ridx, (label, pid, is_ruler)) in roles.iter().enumerate() {
+        if let Some(p) = world.person_mut(*pid) {
+            p.wealth = p.wealth.max(500);
+            p.prestige = p.prestige.max(100);
+        }
+        let res = world.execute(PlayerCommand::Inhabit(*pid));
+        assert!(res.ok, "Run {} ({}) inhabit failed: {}", ridx + 6, label, res.message);
+
+        let home = world.person(*pid).unwrap().home_town;
+        // 1. Verify get_targeted_interactions never leaks BuyProperty or Ruler-only actions
+        if let Some(target_pid) = world
+            .people
+            .iter()
+            .find(|p| p.alive && p.age >= 18 && p.id != *pid)
+            .map(|p| p.id)
+        {
+            let opts = world.get_targeted_interactions(*pid, target_pid);
+            assert!(
+                !opts.iter().any(|o| o.kind == InteractionKind::BuyProperty),
+                "Run {} ({}): BuyProperty leaked into NPC interaction menu!",
+                ridx + 6,
+                label
+            );
+            if !*is_ruler {
+                for forbidden in &ruler_only {
+                    assert!(
+                        !opts.iter().any(|o| o.kind == *forbidden),
+                        "Run {} ({}): Ruler-only {:?} leaked to non-Ruler!",
+                        ridx + 6,
+                        label,
+                        forbidden
+                    );
+                }
+            }
+        }
+
+        // 2. Verify BuyOrCommissionProperty rejects unvisited town & succeeds in home_town
+        if let Some(unvisited) = all_living_towns
+            .iter()
+            .copied()
+            .find(|&tid| tid != home && !world.person(*pid).unwrap().visited_towns.contains(&tid))
+        {
+            let rej = world.execute(PlayerCommand::BuyOrCommissionProperty {
+                town_id: unvisited,
+                kind: BuildingKind::Dwelling,
+                existing_property: None,
+            });
+            assert!(
+                !rej.ok,
+                "Run {} ({}): BuyOrCommissionProperty MUST reject unvisited town {:?}",
+                ridx + 6,
+                label,
+                unvisited
+            );
+        }
+        let props_before = world.person(*pid).unwrap().owned_properties.len();
+        let buy_home = world.execute(PlayerCommand::BuyOrCommissionProperty {
+            town_id: home,
+            kind: BuildingKind::Dwelling,
+            existing_property: None,
+        });
+        let props_after = world.person(*pid).unwrap().owned_properties.len();
+        eprintln!(
+            "[v7 Run {} {}] BuyOrCommissionProperty(home): ok={} props={}->{} msg={}",
+            ridx + 6,
+            label,
+            buy_home.ok,
+            props_before,
+            props_after,
+            buy_home.message
+        );
+
+        let _ = world.execute(PlayerCommand::AscendToGodMode);
+    }
+
+    // Exercise remaining v7 commands cleanly & print exact ok/err messages
+    let _ = world.execute(PlayerCommand::Inhabit(burgher_id));
+    if let Some(p) = world.person_mut(burgher_id) {
+        p.wealth = 500;
+        p.prestige = 200;
+        p.visited_towns.insert(coastal_town);
+        p.visited_towns.insert(other_town);
+    }
+    let r_ship = world.execute(PlayerCommand::BuyPersonalTradeShip { town_id: coastal_town });
+    let r_enlist = world.execute(PlayerCommand::EnlistInWatchOrCompany { town_id: other_town });
+    let r_band = world.execute(PlayerCommand::FoundAdventurerOrMercBand {
+        kind: genesis_sim::CampKind::AdventurerBand,
+    });
+    let r_charter = world.execute(PlayerCommand::BuyMayorCharterOrEnnoblement { town_id: other_town });
+    let r_pilg = world.execute(PlayerCommand::GoOnPilgrimage { target_town: other_town });
+    let r_tend = world.execute(PlayerCommand::TendPlagueOrPreach { town_id: other_town });
+    let r_order = world.execute(PlayerCommand::FoundOrJoinOrder { town_id: other_town });
+    eprintln!(
+        "[v7 Commands] Ship={}:{} | Enlist={}:{} | Band={}:{} | Charter={}:{} | Pilgrimage={}:{} | Tend={}:{} | Order={}:{}",
+        r_ship.ok, r_ship.message,
+        r_enlist.ok, r_enlist.message,
+        r_band.ok, r_band.message,
+        r_charter.ok, r_charter.message,
+        r_pilg.ok, r_pilg.message,
+        r_tend.ok, r_tend.message,
+        r_order.ok, r_order.message
+    );
+    let _ = world.execute(PlayerCommand::AscendToGodMode);
+
+    // Ruler: FoundInlandColony + ALL 7 SignatureRealmOrders
+    let _ = world.execute(PlayerCommand::Inhabit(ruler_id));
+    if let Some(p) = world.person_mut(ruler_id) {
+        p.wealth = 2000;
+        p.prestige = 300;
+    }
+    let ruler_home = world.person(ruler_id).unwrap().home_town;
+    if let Some(tw) = world.town_mut(ruler_home) {
+        tw.treasury = tw.treasury.max(2000);
+    }
+    // Find a valid dry inland tile >= MIN_TOWN_SPACING away
+    let mut found_site = None;
+    'site: for y in 12..world.height.saturating_sub(12) {
+        for x in 12..world.width.saturating_sub(12) {
+            if !world.tile(x, y).terrain.is_walkable_land() {
+                continue;
+            }
+            if world
+                .towns
+                .iter()
+                .all(|t| !t.alive || genesis_sim::travel::chebyshev_dist(t.center, (x, y)) >= 14)
+            {
+                found_site = Some((x, y));
+                break 'site;
+            }
+        }
+    }
+    if let Some(site) = found_site {
+        let r_col = world.execute(PlayerCommand::FoundInlandColony {
+            site,
+            origin: genesis_sim::FoundingOrigin::TradeOutpost,
+        });
+        eprintln!("[v7 FoundInlandColony] ok={} msg={}", r_col.ok, r_col.message);
+    }
+    for sig in genesis_sim::SignatureOrderKind::ALL {
+        let target_p = world
+            .people
+            .iter()
+            .find(|p| p.alive && p.age >= 18 && p.id != ruler_id)
+            .map(|p| p.id);
+        let r_sig = world.execute(PlayerCommand::SignatureRealmOrder {
+            order: sig,
+            target_town: Some(other_town),
+            target_person: target_p,
+        });
+        eprintln!(
+            "[v7 Signature {:?}] ok={} msg={}",
+            sig, r_sig.ok, r_sig.message
+        );
+    }
+    let _ = world.execute(PlayerCommand::AscendToGodMode);
+
+    let d_final = world.run_diagnostics();
+    eprintln!(
+        "[v7 Post-Commands Diagnostics]\n{}",
+        format_diagnostics_report(&d_final)
+    );
+    assert_eq!(
+        d_final.total_forbidden_violations(),
+        0,
+        "Post-command forbidden violations:\n{}",
+        format_diagnostics_report(&d_final)
     );
 }

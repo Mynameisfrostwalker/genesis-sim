@@ -2338,7 +2338,15 @@ pub fn found_settlement_from_expedition(
     };
     power_blocs.normalize();
 
-    let camp_label = if has_ocean {
+    let camp_label = if origin == FoundingOrigin::TradeOutpost {
+        "Trade outpost".to_string()
+    } else if origin == FoundingOrigin::RoyalBorderFortress {
+        "Border fortress".to_string()
+    } else if origin == FoundingOrigin::MonasticShrine {
+        "Monastic shrine".to_string()
+    } else if origin == FoundingOrigin::ResourceOutpost {
+        "Resource outpost".to_string()
+    } else if has_ocean {
         "Coastal outpost".to_string()
     } else {
         "Frontier camp".to_string()
@@ -2384,7 +2392,7 @@ pub fn found_settlement_from_expedition(
         levees_count: 0,
         paved_roads: false,
         is_border_fortress: false,
-        treasury: 55,
+        treasury: if origin == FoundingOrigin::TradeOutpost { 75 } else { 55 },
         debt_total: 0,
         unpaid_garrison_seasons: 0,
         regional_goods: vec![GoodKind::Grain, GoodKind::Timber, GoodKind::Fish],
@@ -2430,6 +2438,7 @@ pub fn found_settlement_from_expedition(
         intel: BTreeMap::new(),
         trade_partners: BTreeSet::new(),
         charted_colony_sites: Vec::new(),
+        charted_inland_sites: Vec::new(),
         explored_sea_sectors: BTreeSet::new(),
         cultural_isolation_years: 0,
         foreign_rule_years: 0,
@@ -2464,6 +2473,7 @@ pub fn found_settlement_from_expedition(
     for &pid in &settlers {
         if let Some(p) = world.person_mut(pid) {
             p.home_town = new_town_id;
+            p.visited_towns.insert(new_town_id);
             p.tile = center;
             p.activity = ActivityMode::InTown {
                 task: TownTask::Idle,

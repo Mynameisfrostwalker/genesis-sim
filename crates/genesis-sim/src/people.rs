@@ -972,6 +972,32 @@ pub fn step_subtick_walking(_world: &mut SimWorld) {
     // execute the exact same state transitions.
 }
 
+/// Authoritative daily `visited_towns` update: whenever any living person (villager, scout,
+/// diplomat, settler, merchant, soldier, or wanderer) is within 4 tiles of a living town,
+/// record that town in `p.visited_towns`. Deterministic & RNG-free.
+pub fn record_nearby_visited_towns(world: &mut SimWorld) {
+    let living_towns: Vec<(TownId, u16, u16)> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive)
+        .map(|t| (t.id, t.center.0, t.center.1))
+        .collect();
+    if living_towns.is_empty() {
+        return;
+    }
+    for p in &mut world.people {
+        if !p.alive {
+            continue;
+        }
+        let (px, py) = p.tile;
+        for &(tid, tx, ty) in &living_towns {
+            if px.abs_diff(tx) <= 4 && py.abs_diff(ty) <= 4 {
+                p.visited_towns.insert(tid);
+            }
+        }
+    }
+}
+
 /// High-level strategic & social decision categories evaluated by `personality_decision_score`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionKind {
