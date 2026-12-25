@@ -42,6 +42,7 @@ pub struct NewWorldModalState {
     pub map_size: WorldSize,
     pub mysticism: MysticismMode,
     pub starting_camps: u8,
+    pub wanderer_start: bool,
 }
 
 impl NewWorldModalState {
@@ -52,6 +53,7 @@ impl NewWorldModalState {
             map_size: rules.map_size,
             mysticism: rules.mysticism,
             starting_camps: rules.resolved_starting_camps(),
+            wanderer_start: rules.wanderer_start,
         }
     }
 
@@ -64,6 +66,7 @@ impl NewWorldModalState {
             map_size: self.map_size,
             mysticism: self.mysticism,
             starting_camps: Some(self.starting_camps.clamp(1, 12)),
+            wanderer_start: self.wanderer_start,
         }
     }
 }
@@ -2249,8 +2252,18 @@ fn draw_new_world_modal(app: &mut GenesisApp, ctx: &egui::Context) {
                         app.new_world_state.seed_text = (t % 9_999_999).max(1).to_string();
                     }
                     ui.separator();
-                    ui.label(RichText::new("Starting Camps:").color(theme::GOLD).strong());
-                    ui.add(egui::Slider::new(&mut app.new_world_state.starting_camps, 1..=12));
+                    ui.label(RichText::new("Starting Bands:").color(theme::GOLD).strong());
+                    ui.add(egui::Slider::new(&mut app.new_world_state.starting_camps, 2..=8));
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Start Style:").color(theme::GOLD).strong());
+                    if theme::tab_button(ui, "Wanderer Arrival (Towns 0)", app.new_world_state.wanderer_start) {
+                        app.new_world_state.wanderer_start = true;
+                    }
+                    if theme::tab_button(ui, "Pre-Settled Hamlets", !app.new_world_state.wanderer_start) {
+                        app.new_world_state.wanderer_start = false;
+                    }
                 });
             });
 

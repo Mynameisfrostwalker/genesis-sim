@@ -439,17 +439,23 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
             world.people[idx].vis.y = cur_tile.1 as f32 + 0.5 + oy;
             world.people[idx].vis.initialized = true;
             world.people[idx].vis.pause_secs = h1 * 1.4;
+            world.people[idx].vis.last_auth_tile = cur_tile;
         }
 
-        // Snap cleanly if authoritatively teleported > 5 tiles away (e.g., emigration / load)
+        // Snap cleanly if authoritatively moved > 5 tiles away (e.g., emigration / load)
         let dx_auth = (cur_tile.0 as f32 + 0.5) - world.people[idx].vis.x;
         let dy_auth = (cur_tile.1 as f32 + 0.5) - world.people[idx].vis.y;
-        if dx_auth * dx_auth + dy_auth * dy_auth > 25.0 {
+        if dx_auth * dx_auth + dy_auth * dy_auth > 36.0 {
             let ox = world.people[idx].vis.lane_ox;
             let oy = world.people[idx].vis.lane_oy;
             world.people[idx].vis.x = cur_tile.0 as f32 + 0.5 + ox;
             world.people[idx].vis.y = cur_tile.1 as f32 + 0.5 + oy;
             world.people[idx].vis.waypoints.clear();
+            world.people[idx].vis.vis_goal = None;
+            world.people[idx].vis.last_auth_tile = cur_tile;
+        } else if cur_tile != world.people[idx].vis.last_auth_tile {
+            // Re-anchor visual goal when the authoritative sim step moves the person
+            world.people[idx].vis.last_auth_tile = cur_tile;
         }
 
         if world.people[idx].vis.chat_timer > 0.0 {
@@ -457,7 +463,6 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
         }
         if world.people[idx].vis.pause_secs > 0.0 {
             world.people[idx].vis.pause_secs = (world.people[idx].vis.pause_secs - dt).max(0.0);
-            // Gentle in-place idle/work breathing motion while chopping/foraging/chatting
             if matches!(
                 activity_task,
                 Some(TownTask::ChoppingWood | TownTask::Hauling | TownTask::Foraging | TownTask::Working(_))
@@ -469,12 +474,16 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
 
         let town_center = town_centers.get(home_town.index()).copied().unwrap_or(cur_tile);
         let under_siege = town_under_siege.get(home_town.index()).copied().unwrap_or(false);
+        let vis_tile = (
+            world.people[idx].vis.x.floor().clamp(0.0, (world.width - 1) as f32) as u16,
+            world.people[idx].vis.y.floor().clamp(0.0, (world.height - 1) as f32) as u16,
+        );
 
-        // If no smooth waypoints left, pick an organic next waypoint based on schedule & task
+        // If no smooth waypoints left, pick an organic next waypoint (STRICTLY in `vis.vis_goal`!)
         if world.people[idx].vis.waypoints.is_empty() {
             let mut next_tile: Option<(u16, u16)> = world.people[idx]
                 .walk_target
-                .filter(|&g| g != cur_tile && is_walkable_villager_tile(world, g.0, g.1));
+                .filter(|&g| g != vis_tile && is_walkable_villager_tile(world, g.0, g.1));
 
             if next_tile.is_none() && !under_siege {
                 if let Some(task) = activity_task {
@@ -484,7 +493,7 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
                         let rad = 1.2 + vis_rand_01(pid.0.wrapping_mul(4217)) * 1.4;
                         let gx = (town_center.0 as f32 + angle.cos() * rad).round().clamp(0.0, (world.width - 1) as f32) as u16;
                         let gy = (town_center.1 as f32 + angle.sin() * rad).round().clamp(0.0, (world.height - 1) as f32) as u16;
-                        if is_walkable_villager_tile(world, gx, gy) && (gx, gy) != cur_tile {
+                        if is_walkable_villager_tile(world, gx, gy) && (gx, gy) != vis_tile {
                             next_tile = Some((gx, gy));
                         }
                     } else {
@@ -493,7 +502,7 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
                             pid,
                             role,
                             task,
-                            cur_tile,
+                            vis_tile,
                             town_center,
                             salt.wrapping_add(pid.0.wrapping_mul(13)) as usize,
                         );
@@ -502,7 +511,7 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
             }
 
             if let Some(goal) = next_tile {
-                let path = compute_local_walk_path(world, cur_tile, goal, 24);
+                let path = compute_local_walk_path(world, vis_tile, goal, 24);
                 let ox = world.people[idx].vis.lane_ox;
                 let oy = world.people[idx].vis.lane_oy;
                 if !path.is_empty() {
@@ -510,7 +519,7 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
                         .into_iter()
                         .map(|(px, py)| (px as f32 + 0.5 + ox, py as f32 + 0.5 + oy))
                         .collect();
-                    world.people[idx].walk_target = Some(goal);
+                    world.people[idx].vis.vis_goal = Some(goal);
                 } else {
                     world.people[idx].vis.pause_secs =
                         1.5 + vis_rand_01(pid.0.wrapping_mul(313) ^ salt) * 2.0;
@@ -543,7 +552,6 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
         let dist = (vx * vx + vy * vy).sqrt();
 
         if dist <= step_dist.max(0.05) {
-            // Arrived at waypoint
             let gx = tx_f.floor().clamp(0.0, (world.width - 1) as f32) as u16;
             let gy = ty_f.floor().clamp(0.0, (world.height - 1) as f32) as u16;
             let siege_ok = !under_siege
@@ -551,26 +559,22 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
             if is_walkable_villager_tile(world, gx, gy) && siege_ok {
                 world.people[idx].vis.x = tx_f;
                 world.people[idx].vis.y = ty_f;
-                world.people[idx].tile = (gx, gy);
-                world.people[idx].prev_tile = (gx, gy);
             }
             world.people[idx].vis.waypoints.remove(0);
             if world.people[idx].vis.waypoints.is_empty() {
-                world.people[idx].walk_target = None;
-                // Natural 1.8–4.5s pause at trees, scaffolds, fields, wells, or hearths!
+                world.people[idx].vis.vis_goal = None;
                 let p_hash = vis_rand_01(pid.0.wrapping_mul(1999) ^ salt ^ (gx as u32 * 31 + gy as u32));
                 world.people[idx].vis.pause_secs = if phase == DayPhase::Night {
                     3.2 + p_hash * 3.0
                 } else {
                     1.6 + p_hash * 2.8
                 };
-                // Brief organic chat chance when pausing near another living villager
                 if phase != DayPhase::Night && p_hash > 0.72 {
                     let near_other = world.people.iter().enumerate().any(|(oi, op)| {
                         oi != idx
                             && op.alive
                             && op.home_town == home_town
-                            && (op.tile.0.abs_diff(gx) <= 1 && op.tile.1.abs_diff(gy) <= 1)
+                            && (op.tile.0.abs_diff(gx) <= 2 && op.tile.1.abs_diff(gy) <= 2)
                     });
                     if near_other {
                         world.people[idx].vis.chat_timer = 2.4;
@@ -589,17 +593,108 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
                 world.people[idx].vis.y = ny;
                 world.people[idx].vis.facing_left = vx < -0.02;
                 world.people[idx].vis.bob_phase += dt * base_speed * 6.5;
-                if (ntx, nty) != cur_tile {
-                    world.people[idx].prev_tile = cur_tile;
-                    world.people[idx].tile = (ntx, nty);
-                }
             } else {
                 // Hard barrier safety: never step on water or walls!
                 world.people[idx].vis.waypoints.clear();
-                world.people[idx].walk_target = None;
+                world.people[idx].vis.vis_goal = None;
                 world.people[idx].vis.pause_secs = 0.8;
             }
         }
+    }
+}
+
+/// Daily nomadic Year-1 `WandererBand` progression:
+/// bands trek smoothly across untouched land to their chosen clearing, kindle a glowing
+/// Campfire (`campfire_lit = true`), camp 2 days exploring/foraging, and formally found
+/// their first hamlet with initial `Dwelling` scaffolds queued!
+pub fn step_day_wanderer_bands(world: &mut SimWorld) {
+    let band_count = world.wanderer_bands.len();
+    let mut ready_to_found: Vec<usize> = Vec::new();
+
+    for bi in 0..band_count {
+        if world.wanderer_bands[bi].founded_town.is_some() {
+            continue;
+        }
+        let (cur, target, leader, members) = {
+            let b = &world.wanderer_bands[bi];
+            (b.tile, b.target_site, b.leader, b.members.clone())
+        };
+
+        if cur != target {
+            // Move 1-2 walkable steps closer to chosen clearing site
+            let step_dx = (target.0 as i32 - cur.0 as i32).signum();
+            let step_dy = (target.1 as i32 - cur.1 as i32).signum();
+            let mut next = cur;
+            let candidates = [
+                (cur.0 as i32 + step_dx, cur.1 as i32 + step_dy),
+                (cur.0 as i32 + step_dx, cur.1 as i32),
+                (cur.0 as i32, cur.1 as i32 + step_dy),
+            ];
+            for (nx, ny) in candidates {
+                if world.in_bounds(nx, ny) && is_walkable_villager_tile(world, nx as u16, ny as u16) {
+                    next = (nx as u16, ny as u16);
+                    break;
+                }
+            }
+            if next == cur {
+                // Force arrival if blocked by tricky coastline
+                next = target;
+            }
+            world.wanderer_bands[bi].tile = next;
+            let w_max = world.width as i32 - 1;
+            let h_max = world.height as i32 - 1;
+            for (mi, &pid) in members.iter().enumerate() {
+                let (ox, oy) = ring_offset(mi);
+                let px = (next.0 as i32 + (ox / 2)).clamp(0, w_max) as u16;
+                let py = (next.1 as i32 + (oy / 2)).clamp(0, h_max) as u16;
+                let dest = if is_walkable_villager_tile(world, px, py) {
+                    (px, py)
+                } else {
+                    next
+                };
+                if let Some(p) = world.person_mut(pid) {
+                    if p.alive {
+                        p.prev_tile = p.tile;
+                        p.tile = dest;
+                        p.walk_target = Some(target);
+                        p.activity = ActivityMode::InTown {
+                            task: if mi == 0 {
+                                TownTask::Exploring
+                            } else {
+                                TownTask::Foraging
+                            },
+                        };
+                    }
+                }
+            }
+            record_terrain_discovery(world, leader, next);
+        } else {
+            if !world.wanderer_bands[bi].campfire_lit {
+                world.wanderer_bands[bi].campfire_lit = true;
+                let leader_name = world.full_name(leader);
+                let tname = world.wanderer_bands[bi].town_name.clone();
+                crate::chronicle::log_chronicle(
+                    world,
+                    ChronicleCategory::Founding,
+                    false,
+                    format!("{} kindled the first campfire near {}", leader_name, tname),
+                    "The wanderers chose a sheltered clearing with fresh timber and soil.".to_string(),
+                    None,
+                    Some(target),
+                    vec![leader],
+                    None,
+                );
+            }
+            world.wanderer_bands[bi].camp_days = world.wanderer_bands[bi].camp_days.saturating_add(1);
+            if world.wanderer_bands[bi].camp_days >= 2 {
+                ready_to_found.push(bi);
+            }
+        }
+    }
+
+    for bi in ready_to_found {
+        let tid = crate::worldgen::found_town_from_band(world, bi);
+        world.wanderer_bands[bi].founded_town = Some(tid);
     }
 }
 

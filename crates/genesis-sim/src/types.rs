@@ -150,11 +150,15 @@ impl WorldSize {
 
     pub const fn default_starting_camps(self) -> u8 {
         match self {
-            Self::Small => 4,
-            Self::Standard => 5,
-            Self::Grand => 6,
+            Self::Small => 2,
+            Self::Standard => 3,
+            Self::Grand => 4,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
@@ -215,6 +219,8 @@ pub struct WorldRules {
     pub map_size: WorldSize,
     pub mysticism: MysticismMode,
     pub starting_camps: Option<u8>,
+    #[serde(default = "default_true")]
+    pub wanderer_start: bool,
 }
 
 impl Default for WorldRules {
@@ -223,6 +229,7 @@ impl Default for WorldRules {
             map_size: WorldSize::Grand,
             mysticism: MysticismMode::Grounded,
             starting_camps: None,
+            wanderer_start: true,
         }
     }
 }
@@ -1335,6 +1342,34 @@ pub struct IntelRecord {
     pub is_rumor_only: bool, // True until physical contact occurs!
 }
 
+#[derive(Copy, Clone, Default, Debug, Serialize, Deserialize)]
+pub struct FleetRoster {
+    pub cogs: u8,
+    pub caravels: u8,
+    pub war_galleys: u8,
+    pub repair_progress: u8,
+}
+
+impl FleetRoster {
+    #[inline]
+    pub fn total(&self) -> u16 {
+        self.cogs as u16 + self.caravels as u16 + self.war_galleys as u16
+    }
+}
+
+#[derive(Copy, Clone, Default, Debug, Serialize, Deserialize)]
+pub struct TownLedger {
+    pub tax_income: i32,
+    pub toll_income: i32,
+    pub trade_profit: i32,
+    pub garrison_wages: i32,
+    pub civic_wages: i32,
+    pub upkeep_cost: i32,
+    pub food_produced: i32,
+    pub food_consumed: i32,
+    pub net_gold_flow: i32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Town {
     pub id: TownId,
@@ -1436,6 +1471,44 @@ pub struct Town {
     pub explored_sea_sectors: BTreeSet<u16>,
     pub cultural_isolation_years: u16,
     pub foreign_rule_years: u16,
+    #[serde(default)]
+    pub first_field_sown: bool,
+    #[serde(default)]
+    pub first_hut_built: bool,
+    #[serde(default)]
+    pub fleet_roster: FleetRoster,
+    #[serde(default)]
+    pub last_news_year: BTreeMap<TitleId, u16>,
+    #[serde(default)]
+    pub rumor_leads: Vec<(TownId, (u16, u16))>,
+    #[serde(default)]
+    pub war_scar_seasons: u8,
+    #[serde(default)]
+    pub war_exhaustion: u8,
+    #[serde(default)]
+    pub transit_tolls_this_year: u32,
+    #[serde(default)]
+    pub transit_tolls_last_year: u32,
+    #[serde(default)]
+    pub seasonal_ledger: TownLedger,
+    #[serde(default)]
+    pub colonial_charter_vassal: bool,
+}
+
+/// Nomadic Year-1 wanderer band trekking across untouched land before kindling a hearth
+/// and formally founding the world's first hamlets.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WandererBand {
+    pub id: u16,
+    pub leader: PersonId,
+    pub members: Vec<PersonId>,
+    pub culture_id: CultureId,
+    pub tile: (u16, u16),
+    pub target_site: (u16, u16),
+    pub town_name: String,
+    pub campfire_lit: bool,
+    pub camp_days: u8,
+    pub founded_town: Option<TownId>,
 }
 
 // ============================================================================
@@ -2313,6 +2386,8 @@ pub struct PersonVisState {
     pub waypoints: Vec<(f32, f32)>,
     pub chat_timer: f32,
     pub step_cooldown: f32,
+    pub vis_goal: Option<(u16, u16)>,
+    pub last_auth_tile: (u16, u16),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2738,6 +2813,10 @@ pub struct Faith {
     pub doctrines: Vec<Doctrine>, // 3 mechanical doctrines
     pub fervor: u8,               // 0..=100
     pub founded_year: u32,
+    #[serde(default)]
+    pub clerical_decadence: u8,   // 0..=100
+    #[serde(default)]
+    pub syncretic_with: BTreeSet<FaithId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4263,6 +4342,76 @@ pub struct SimDiagnostics {
     pub higher_power_battles: u32,
     pub higher_power_wins: u32,
     pub higher_power_win_rate: f32,
+
+    // --- v4 Sprint 3-8 Forbidden Counters (ALL MUST == 0!) ---
+    #[serde(default)]
+    pub independent_newly_founded_colony: u32,
+    #[serde(default)]
+    pub iron_producer_no_iron_bug: u32,
+    #[serde(default)]
+    pub late_first_field_spam: u32,
+    #[serde(default)]
+    pub besieged_or_revolting_towns_booming: u32,
+    #[serde(default)]
+    pub indebted_town_booming: u32,
+
+    // --- v4 Sprint 3-8 Liveness Metrics ---
+    #[serde(default)]
+    pub sovereign_loans_issued: u32,
+    #[serde(default)]
+    pub debt_defaults_or_foreclosures: u32,
+    #[serde(default)]
+    pub estate_buyouts: u32,
+    #[serde(default)]
+    pub land_concentration_revolts: u32,
+    #[serde(default)]
+    pub supply_starved_gear_degrades: u32,
+    #[serde(default)]
+    pub resource_or_chokepoint_wars: u32,
+    #[serde(default)]
+    pub route_linked_bandits_and_pirates: u32,
+    #[serde(default)]
+    pub cobblestone_roads_upgraded: u32,
+    #[serde(default)]
+    pub transit_tolls_collected: u32,
+    #[serde(default)]
+    pub delayed_overseas_news_delivered: u32,
+    #[serde(default)]
+    pub rumor_leads_generated: u32,
+    #[serde(default)]
+    pub ships_built: u32,
+    #[serde(default)]
+    pub ships_sunk_or_captured: u32,
+    #[serde(default)]
+    pub commerce_raids_at_sea: u32,
+    #[serde(default)]
+    pub forward_outposts_founded: u32,
+    #[serde(default)]
+    pub colonial_autonomy_revolts: u32,
+    #[serde(default)]
+    pub three_pillar_battles: u32,
+    #[serde(default)]
+    pub ransoms_paid: u32,
+    #[serde(default)]
+    pub personality_macro_events: u32,
+    #[serde(default)]
+    pub mid_game_regime_shifts: u32,
+    #[serde(default)]
+    pub claimant_wars_fought: u32,
+    #[serde(default)]
+    pub liberty_faction_demands: u32,
+    #[serde(default)]
+    pub regency_events_or_coups: u32,
+    #[serde(default)]
+    pub vassal_border_wars: u32,
+    #[serde(default)]
+    pub mercenary_mutinies: u32,
+    #[serde(default)]
+    pub refugee_tech_transfers: u32,
+    #[serde(default)]
+    pub puritan_reformations: u32,
+    #[serde(default)]
+    pub border_syncretisms: u32,
 }
 
 impl SimDiagnostics {
@@ -4316,5 +4465,10 @@ impl SimDiagnostics {
             + self.traitor_remains_heir
             + self.peace_driver_while_at_war
             + self.vassal_foreign_war_drift
+            + self.independent_newly_founded_colony
+            + self.iron_producer_no_iron_bug
+            + self.late_first_field_spam
+            + self.besieged_or_revolting_towns_booming
+            + self.indebted_town_booming
     }
 }

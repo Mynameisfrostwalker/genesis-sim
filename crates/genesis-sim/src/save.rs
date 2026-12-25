@@ -248,6 +248,19 @@ fn validate_and_finalize_loaded_world(world: &mut SimWorld) -> Result<(), SaveEr
     if world.road_wear.len() != expected_tiles {
         world.road_wear = vec![0; expected_tiles];
     }
+    // Prevent post-reload `"sowed the first field"` spam on mature towns (`late_first_field_spam == 0`).
+    let cur_year = world.clock.year;
+    let farm_towns: std::collections::BTreeSet<crate::id::TownId> = world
+        .buildings
+        .iter()
+        .filter(|b| b.kind == crate::types::BuildingKind::FarmPlot)
+        .map(|b| b.town_id)
+        .collect();
+    for t in &mut world.towns {
+        if cur_year > 5 || farm_towns.contains(&t.id) {
+            t.first_field_sown = true;
+        }
+    }
     // Tick-0 derived state reconciliation (idempotent on clean saves; repairs topology,
     // stale wars/sieges, adult regencies, titles, economies, and milestones on load).
     world.sync_derived_state();

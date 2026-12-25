@@ -534,6 +534,47 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
         return false;
     }
 
+    // Track authentic early-game milestone flags (`first_hut_built` / `first_field_sown`)
+    if sc.kind == BuildingKind::Dwelling {
+        let should_log = world.town(sc.town_id).is_some_and(|t| !t.first_hut_built && world.clock.year <= 10);
+        if let Some(t) = world.town_mut(sc.town_id) {
+            t.first_hut_built = true;
+        }
+        if should_log {
+            let tn = world.town(sc.town_id).map(|t| t.name.clone()).unwrap_or_default();
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Economy,
+                false,
+                format!("The first timber roof rose in {}", tn),
+                "Families moved from the open campfire beneath sturdy rafters.".to_string(),
+                Some(sc.town_id),
+                Some(sc.tile),
+                Vec::new(),
+                None,
+            );
+        }
+    } else if sc.kind == BuildingKind::FarmPlot {
+        let should_log = world.town(sc.town_id).is_some_and(|t| !t.first_field_sown && world.clock.year <= 5);
+        if let Some(t) = world.town_mut(sc.town_id) {
+            t.first_field_sown = true;
+        }
+        if should_log {
+            let tn = world.town(sc.town_id).map(|t| t.name.clone()).unwrap_or_default();
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Economy,
+                false,
+                format!("{} sowed its first tilled field", tn),
+                "Fresh furrows promised the hamlet's first autumn harvest.".to_string(),
+                Some(sc.town_id),
+                Some(sc.tile),
+                Vec::new(),
+                None,
+            );
+        }
+    }
+
     // New building creation
     let bid = BuildingId(world.buildings.len() as u32);
     let mut prop_id_opt = None;
@@ -1331,6 +1372,16 @@ fn advance_great_work(world: &mut SimWorld, town_id: TownId) {
 fn pick_ai_great_work(world: &SimWorld, town_id: TownId) -> Option<GreatWorkKind> {
     let town = world.town(town_id)?;
     let has_masonry = town.known_techs.contains(&TechId::Masonry);
+    let pop = town
+        .residents
+        .iter()
+        .filter(|&&id| world.person(id).is_some_and(|p| p.alive))
+        .count();
+    let era3_ready = town.era >= Era::Era3
+        && has_masonry
+        && pop >= 32
+        && town.treasury >= 350
+        && town.stockpiles[GoodKind::Stone as usize] >= 40;
     let candidates = [
         GreatWorkKind::GreatCathedral,
         GreatWorkKind::GrandMonument,
@@ -1344,19 +1395,24 @@ fn pick_ai_great_work(world: &SimWorld, town_id: TownId) -> Option<GreatWorkKind
             continue;
         }
         match kind {
-            GreatWorkKind::GreatCathedral if has_masonry && town.faith_id.is_some() => {
+            GreatWorkKind::GreatCathedral if era3_ready && town.faith_id.is_some() => {
                 return Some(kind);
             }
             GreatWorkKind::GreatTollBridge
-                if has_masonry && find_bridge_span(world, town.center, 10).is_some() =>
+                if has_masonry && pop >= 24 && find_bridge_span(world, town.center, 10).is_some() =>
             {
                 return Some(kind);
             }
-            GreatWorkKind::DrainMarsh if world.tile(town.center.0, town.center.1).terrain == TerrainKind::Marsh => {
+            GreatWorkKind::DrainMarsh
+                if pop >= 18 && world.tile(town.center.0, town.center.1).terrain == TerrainKind::Marsh =>
+            {
                 return Some(kind);
             }
-            GreatWorkKind::GrandMonument | GreatWorkKind::DeepCistern => return Some(kind),
-            GreatWorkKind::ClearAncientRuins if !world.ruins.is_empty() => return Some(kind),
+            GreatWorkKind::GrandMonument if era3_ready => return Some(kind),
+            GreatWorkKind::DeepCistern if has_masonry && pop >= 24 => return Some(kind),
+            GreatWorkKind::ClearAncientRuins if pop >= 20 && !world.ruins.is_empty() => {
+                return Some(kind);
+            }
             _ => {}
         }
     }

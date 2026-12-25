@@ -7,10 +7,10 @@
 use crate::id::{ArmyId, BuildingId, PersonId, ShipId, TitleId, TownId, WarId};
 use crate::types::{
     text, ActivityMode, ArtifactKind, AuthorityLevel, Building, BuildingKind, ChronicleCategory,
-    ColonyStage, CouncilSeats, DayPhase, DeathCause, Era, FeudalContract, FoundingOrigin, GearTier,
-    GoodKind, GovernmentForm, ObligationLevel, PowerBlocs, SettlementStage, Ship, ShipKind,
-    SiteKind, SocialRole, SuccessionLaw, TechId, Title, TitleTier, Town, TownTask, WarDirective,
-    WayOfLife, WorldPreset, MIN_TOWN_SPACING,
+    ColonyStage, CouncilSeats, DayPhase, DeathCause, Era, FeudalContract, FleetRoster,
+    FoundingOrigin, GearTier, GoodKind, GovernmentForm, ObligationLevel, PowerBlocs,
+    SettlementStage, Ship, ShipKind, SiteKind, SocialRole, SuccessionLaw, TechId, Title,
+    TitleTier, Town, TownLedger, TownTask, WarDirective, WayOfLife, WorldPreset, MIN_TOWN_SPACING,
 };
 use crate::world::SimWorld;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1972,6 +1972,17 @@ pub fn found_settlement_from_expedition(
         explored_sea_sectors: BTreeSet::new(),
         cultural_isolation_years: 0,
         foreign_rule_years: 0,
+        first_field_sown: false,
+        first_hut_built: false,
+        fleet_roster: FleetRoster::default(),
+        last_news_year: BTreeMap::new(),
+        rumor_leads: Vec::new(),
+        war_scar_seasons: 0,
+        war_exhaustion: 0,
+        transit_tolls_this_year: 0,
+        transit_tolls_last_year: 0,
+        seasonal_ledger: TownLedger::default(),
+        colonial_charter_vassal: false,
     });
 
     // Claim immediate surrounding territory tiles for the new settlement.

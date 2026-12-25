@@ -141,6 +141,7 @@ pub fn generate_world_with_rules(
         road_wear: vec![0u8; (width as usize) * (height as usize)],
         active_scenes: Vec::new(),
         ambient_life: AmbientWorldLife::default(),
+        wanderer_bands: Vec::new(),
         titles: Vec::new(),
         towns: Vec::new(),
         people: Vec::new(),
@@ -1060,17 +1061,21 @@ fn spawn_starting_civilizations(world: &mut SimWorld) {
 
     for (idx, &(tx, ty)) in sites.iter().enumerate() {
         let culture_id = CultureId((idx % num_cultures) as u32);
-        let town_id = create_starting_town(world, (tx, ty), culture_id, idx);
+        if world.rules.wanderer_start {
+            create_wanderer_band(world, (tx, ty), culture_id, idx);
+        } else {
+            let town_id = create_starting_town(world, (tx, ty), culture_id, idx);
 
-        // Borrow-split cleanly before mutating `world.regions`
-        let rid = world.tile(tx, ty).region_id;
-        let discoverer = world
-            .town(town_id)
-            .and_then(|t| t.residents.first().copied());
-        if let Some(reg) = world.regions.get_mut(rid.index()) {
-            if reg.discovered_year.is_none() {
-                reg.discovered_year = Some(1);
-                reg.discovered_by = discoverer;
+            // Borrow-split cleanly before mutating `world.regions`
+            let rid = world.tile(tx, ty).region_id;
+            let discoverer = world
+                .town(town_id)
+                .and_then(|t| t.residents.first().copied());
+            if let Some(reg) = world.regions.get_mut(rid.index()) {
+                if reg.discovered_year.is_none() {
+                    reg.discovered_year = Some(1);
+                    reg.discovered_by = discoverer;
+                }
             }
         }
     }
@@ -1463,6 +1468,17 @@ fn create_starting_town(
         explored_sea_sectors: BTreeSet::new(),
         cultural_isolation_years: 0,
         foreign_rule_years: 0,
+        first_field_sown: false,
+        first_hut_built: false,
+        fleet_roster: FleetRoster::default(),
+        last_news_year: BTreeMap::new(),
+        rumor_leads: Vec::new(),
+        war_scar_seasons: 0,
+        war_exhaustion: 0,
+        transit_tolls_this_year: 0,
+        transit_tolls_last_year: 0,
+        seasonal_ledger: TownLedger::default(),
+        colonial_charter_vassal: false,
         food_price_bp: 100,
         senate_last_vote: None,
     };
@@ -1683,6 +1699,434 @@ fn create_starting_town(
         Some(center),
         chief_actors,
         Some(arrival_id),
+    );
+
+    town_id
+}
+
+/// Spawns a nomadic Year-1 band of 8 wanderers starting 4-6 walkable tiles away from `target_site`
+/// (true `Towns 0` wilderness arrival!). Found later by `found_town_from_band`.
+fn create_wanderer_band(
+    world: &mut SimWorld,
+    target_site: (u16, u16),
+    culture_id: CultureId,
+    idx: usize,
+) {
+    let town_name = pick_town_name(&world.towns, &mut world.rng);
+    // Avoid duplicate names among queued wanderer bands
+    let unique_name = if world.wanderer_bands.iter().any(|b| b.town_name == town_name) {
+        format!("{}vale", town_name)
+    } else {
+        town_name
+    };
+
+    // Pick a walkable start tile 4-6 tiles from `target_site`
+    let mut start_tile = target_site;
+    let offsets: [(i32, i32); 8] = [
+        (-5, -2), (5, -2), (-4, 4), (4, 4),
+        (-5, 0), (5, 0), (0, -5), (0, 5),
+    ];
+    for i in 0..offsets.len() {
+        let (ox, oy) = offsets[(idx + i) % offsets.len()];
+        let nx = (target_site.0 as i32 + ox).clamp(2, world.width as i32 - 3) as u16;
+        let ny = (target_site.1 as i32 + oy).clamp(2, world.height as i32 - 3) as u16;
+        if crate::topology::is_passable_on_foot(world, nx, ny)
+            && world.tile(nx, ny).building.is_none()
+        {
+            start_tile = (nx, ny);
+            break;
+        }
+    }
+
+    let placeholder_town = TownId(idx as u32);
+    let placeholder_title = TitleId(idx as u32);
+    let mut members: Vec<PersonId> = Vec::with_capacity(8);
+    let mut leader_id = PersonId(0);
+
+    for h_i in 0..3 {
+        let house_id = HouseId(world.houses.len() as u32);
+        let house_name = pick_house_name(&mut world.rng);
+        let first_pid = PersonId(world.people.len() as u32);
+        world.houses.push(House {
+            id: house_id,
+            name: house_name,
+            color_idx: ((idx * 4 + h_i * 5) % 24) as u8,
+            founder_id: first_pid,
+            head_id: Some(first_pid),
+            parent_house: None,
+            founded_year: 1,
+            prestige: if h_i == 0 { 35 } else { 12 },
+            bloodline: None,
+            legacy_renown: BTreeMap::new(),
+            unlocked_legacies: BTreeSet::new(),
+            house_memories: Vec::new(),
+            blood_feuds: BTreeSet::new(),
+        });
+
+        let head_role = if h_i == 0 {
+            SocialRole::Ruler {
+                primary_title: placeholder_title,
+            }
+        } else if h_i == 1 {
+            SocialRole::Burgher {
+                craft: CraftKind::MasonBuilder,
+                rank: BurgherRank::Journeyman,
+            }
+        } else {
+            SocialRole::Commoner {
+                work: CommonerWork::FreeholderFarmer,
+            }
+        };
+        let spouse_role = if h_i == 0 {
+            SocialRole::LandedNoble { house: house_id }
+        } else if h_i == 1 {
+            SocialRole::Commoner {
+                work: CommonerWork::FreeholderFarmer,
+            }
+        } else {
+            SocialRole::Commoner {
+                work: CommonerWork::Woodcutter,
+            }
+        };
+        let head_age = world.rng.gen_range_u32(23, 35) as u16;
+        let spouse_age = world.rng.gen_range_u32(21, 33) as u16;
+        let head_id = spawn_founding_person(
+            world,
+            placeholder_town,
+            house_id,
+            culture_id,
+            Gender::Male,
+            head_age,
+            head_role,
+            if h_i == 0 { 42 } else { 18 },
+        );
+        let spouse_id = spawn_founding_person(
+            world,
+            placeholder_town,
+            house_id,
+            culture_id,
+            Gender::Female,
+            spouse_age,
+            spouse_role,
+            if h_i == 0 { 22 } else { 12 },
+        );
+        if let Some(p) = world.person_mut(head_id) {
+            p.tile = start_tile;
+            p.prev_tile = start_tile;
+            p.walk_target = Some(target_site);
+            p.spouse = Some(spouse_id);
+        }
+        if let Some(p) = world.person_mut(spouse_id) {
+            p.tile = start_tile;
+            p.prev_tile = start_tile;
+            p.walk_target = Some(target_site);
+            p.spouse = Some(head_id);
+        }
+        if let Some(h) = world.houses.get_mut(house_id.index()) {
+            h.founder_id = head_id;
+            h.head_id = Some(head_id);
+        }
+        members.push(head_id);
+        members.push(spouse_id);
+        if h_i == 0 {
+            leader_id = head_id;
+        }
+        if h_i < 2 {
+            let gender = if h_i == 0 { Gender::Male } else { Gender::Female };
+            let kid_age = world.rng.gen_range_u32(4, 13) as u16;
+            let kid_id = spawn_founding_person(
+                world,
+                placeholder_town,
+                house_id,
+                culture_id,
+                gender,
+                kid_age,
+                SocialRole::Child,
+                0,
+            );
+            if let Some(k) = world.person_mut(kid_id) {
+                k.tile = start_tile;
+                k.prev_tile = start_tile;
+                k.walk_target = Some(target_site);
+                k.father = Some(head_id);
+                k.mother = Some(spouse_id);
+            }
+            if let Some(f) = world.person_mut(head_id) {
+                f.children.push(kid_id);
+            }
+            if let Some(m) = world.person_mut(spouse_id) {
+                m.children.push(kid_id);
+            }
+            members.push(kid_id);
+        }
+    }
+
+    let leader_name = world.full_name(leader_id);
+    world.wanderer_bands.push(WandererBand {
+        id: world.wanderer_bands.len() as u16,
+        leader: leader_id,
+        members,
+        culture_id,
+        tile: start_tile,
+        target_site,
+        town_name: unique_name,
+        campfire_lit: false,
+        camp_days: 0,
+        founded_town: None,
+    });
+
+    crate::chronicle::log_chronicle(
+        world,
+        ChronicleCategory::Founding,
+        true,
+        format!("8 wanderers led by {} arrived in an untouched land", leader_name),
+        "A small band treks across open country searching for timber, water, and shelter.".to_string(),
+        None,
+        Some(start_tile),
+        vec![leader_id],
+        None,
+    );
+}
+
+/// Converts a settled `WandererBand` into a living hamlet (`Town` + `Title` + `Campfire`
+/// + initial `Dwelling` scaffolds queued so builders visibly haul logs & raise roofs!).
+pub fn found_town_from_band(world: &mut SimWorld, band_idx: usize) -> TownId {
+    let (center, culture_id, town_name, leader, members) = {
+        let b = &world.wanderer_bands[band_idx];
+        (b.target_site, b.culture_id, b.town_name.clone(), b.leader, b.members.clone())
+    };
+    let town_id = TownId(world.towns.len() as u32);
+    let idx = town_id.index();
+    let land_id = crate::topology::landmass_at(world, center.0, center.1);
+    let port_tile = find_initial_port_tile(world, center, land_id);
+    let has_ocean = port_tile.is_some();
+    let has_fishing = has_ocean || has_nearby_fishing_water(world, center);
+    let camp_label = choose_camp_label(world, center, has_fishing);
+    let regional_goods = compute_regional_goods(world, center, has_fishing);
+
+    let mut known_techs = BTreeSet::new();
+    known_techs.insert(TechId::Agriculture);
+    known_techs.insert(TechId::Carpentry);
+    if has_ocean
+        && matches!(
+            world.preset,
+            WorldPreset::ShatteredArchipelago
+                | WorldPreset::FracturedFjordsNorth
+                | WorldPreset::InlandSeaRing
+        )
+    {
+        known_techs.insert(TechId::Sailing);
+    }
+
+    let mut stockpiles = [0u32; GoodKind::COUNT];
+    stockpiles[GoodKind::Grain as usize] = 65;
+    stockpiles[GoodKind::Bread as usize] = 35;
+    stockpiles[GoodKind::Firewood as usize] = 48;
+    stockpiles[GoodKind::Timber as usize] = 64;
+    stockpiles[GoodKind::Stone as usize] = 20;
+    if has_fishing {
+        stockpiles[GoodKind::Fish as usize] = 32;
+    }
+    if regional_goods.contains(&GoodKind::Wool) {
+        stockpiles[GoodKind::Wool as usize] = 16;
+    }
+    if regional_goods.contains(&GoodKind::IronOre) {
+        stockpiles[GoodKind::IronOre as usize] = 12;
+    }
+    if regional_goods.contains(&GoodKind::Salt) {
+        stockpiles[GoodKind::Salt as usize] = 14;
+    }
+    let mut market_prices = [0u32; GoodKind::COUNT];
+    for g in GoodKind::ALL {
+        market_prices[g as usize] = g.base_price();
+    }
+
+    let start_treasury = world.rng.gen_range_u32(85, 130);
+    world.economy_ledger.total_minted_gold += start_treasury as u64;
+
+    let barony_id = TitleId(world.titles.len() as u32);
+    let town = Town {
+        id: town_id,
+        name: town_name.clone(),
+        alive: true,
+        center,
+        landmass_id: land_id,
+        barony_title: barony_id,
+        culture_id,
+        faith_id: None,
+        founded_year: world.clock.year,
+        founding_origin: FoundingOrigin::FirstSettlement,
+        founded_by_town: None,
+        colony_stage: ColonyStage::Metropole,
+        colonial_autonomy_desire: 0,
+        stage: SettlementStage::Camp,
+        camp_label,
+        way_of_life: WayOfLife::FrontierFolk,
+        way_of_life_adopted_year: None,
+        power_blocs: PowerBlocs {
+            nobility: 15,
+            burghers: 15,
+            clergy: 10,
+            folk: 60,
+        },
+        bloc_dominance_years: 0,
+        residents: members.clone(),
+        buildings: Vec::new(),
+        properties: Vec::new(),
+        scaffolds: Vec::new(),
+        wall_tiles: Vec::new(),
+        wall_tier: 0,
+        wall_expanded_once: false,
+        dock_tier: 0,
+        port_tile,
+        has_ocean_access: has_ocean,
+        has_fishing_water: has_fishing,
+        bridges: Vec::new(),
+        canals_count: 0,
+        levees_count: 0,
+        paved_roads: false,
+        is_border_fortress: false,
+        treasury: start_treasury,
+        debt_total: 0,
+        unpaid_garrison_seasons: 0,
+        regional_goods,
+        stockpiles,
+        market_prices,
+        granary_food: 110,
+        carrying_capacity: 22,
+        development: 10,
+        unrest: 6,
+        in_riot: false,
+        in_revolt: false,
+        guild_strike_active: false,
+        estate_share_bp: 1500,
+        trade_trips_this_year: 0,
+        trade_trips_last_year: 0,
+        last_season_revenue: 0,
+        last_season_upkeep: 0,
+        iron_deficit_seasons: 0,
+        economy: EconomyBreakdown::default(),
+        weather: WeatherKind::Clear,
+        plague_id: None,
+        plague_severity: 0,
+        gates_quarantined: false,
+        livestock_head: 10,
+        active_great_work: None,
+        completed_great_works: Vec::new(),
+        mythic_site: None,
+        relics: Vec::new(),
+        era: Era::Era1,
+        known_techs,
+        tech_progress: BTreeMap::new(),
+        active_research_focus: None,
+        gear_tier: GearTier::Tier0,
+        garrison_strength: 5,
+        under_siege: None,
+        siege_stores_days: 24,
+        blockaded_by: None,
+        last_battle: None,
+        known_towns: BTreeSet::new(),
+        intel: BTreeMap::new(),
+        trade_partners: BTreeSet::new(),
+        charted_colony_sites: Vec::new(),
+        explored_sea_sectors: BTreeSet::new(),
+        cultural_isolation_years: 0,
+        foreign_rule_years: 0,
+        first_field_sown: false,
+        first_hut_built: false,
+        fleet_roster: FleetRoster::default(),
+        last_news_year: BTreeMap::new(),
+        rumor_leads: Vec::new(),
+        war_scar_seasons: 0,
+        war_exhaustion: 0,
+        transit_tolls_this_year: 0,
+        transit_tolls_last_year: 0,
+        seasonal_ledger: TownLedger::default(),
+        colonial_charter_vassal: false,
+        food_price_bp: 100,
+        senate_last_vote: None,
+    };
+    world.towns.push(town);
+
+    let leader_name = world.full_name(leader);
+    world.titles.push(Title {
+        id: barony_id,
+        tier: TitleTier::Barony,
+        name: format!("Chiefdom of {}", town_name),
+        color_idx: ((idx * 3 + 2) % 24) as u8,
+        holder: Some(leader),
+        de_facto_liege: None,
+        de_jure_liege: None,
+        town_id: Some(town_id),
+        capital_town: Some(town_id),
+        government: GovernmentForm::TribalChiefdom,
+        succession_law: SuccessionLaw::Primogeniture,
+        crown_authority: AuthorityLevel::Low,
+        tax_law: ObligationLevel::Normal,
+        levy_law: ObligationLevel::Normal,
+        religious_policy_zealous: false,
+        vassal_contract: None,
+        de_jure_drift: None,
+        tenure_years_under_liege: 0,
+        crushed_rebellion_until_year: None,
+        fealty_sworn_year: None,
+        golden_age_years: 0,
+        de_jure_cemented: false,
+        legitimacy: 72,
+        administrative_decadence: 0,
+        regent: None,
+        council: CouncilSeats::default(),
+        war_directive: WarDirective::Auto,
+        created_year: world.clock.year,
+        dissolved_year: None,
+        founder_name: leader_name.clone(),
+        peak_towns: 1,
+        peak_tier: TitleTier::Barony,
+        fall_cause: None,
+    });
+
+    for &pid in &members {
+        if let Some(p) = world.person_mut(pid) {
+            p.home_town = town_id;
+            if pid == leader {
+                p.role = SocialRole::Ruler {
+                    primary_title: barony_id,
+                };
+            }
+        }
+    }
+
+    place_starting_building(world, town_id, BuildingKind::Campfire, 1, center, None, false);
+    claim_town_territory(world, town_id, 7);
+
+    // Queue 2 starter Dwelling scaffolds so builders immediately haul logs & raise roofs!
+    let _ = crate::buildings::queue_scaffold(world, town_id, BuildingKind::Dwelling, 1, None);
+    let _ = crate::buildings::queue_scaffold(world, town_id, BuildingKind::Dwelling, 1, None);
+
+    let rid = world.tile(center.0, center.1).region_id;
+    if let Some(reg) = world.regions.get_mut(rid.index()) {
+        if reg.discovered_year.is_none() {
+            reg.discovered_year = Some(world.clock.year);
+            reg.discovered_by = Some(leader);
+        }
+    }
+    let start_terrain = world.tile(center.0, center.1).terrain;
+    world.discovered_terrains.insert(start_terrain);
+
+    crate::chronicle::log_chronicle(
+        world,
+        ChronicleCategory::Founding,
+        true,
+        format!("{} led the wanderers to found {}", leader_name, town_name),
+        format!(
+            "A band of {} built their first hearth at {} and raised timber scaffolds.",
+            members.len(),
+            town_name
+        ),
+        Some(town_id),
+        Some(center),
+        vec![leader],
+        None,
     );
 
     town_id

@@ -235,6 +235,7 @@ impl GenesisApp {
             map_size: cli.map_size.unwrap_or(WorldSize::Grand),
             mysticism: cli.mysticism.unwrap_or(MysticismMode::Grounded),
             starting_camps: None,
+            ..WorldRules::default()
         };
         let mut world = SimWorld::new_with_rules(seed, preset, rules);
         if let Some(years) = cli.advance_years {
@@ -1894,6 +1895,8 @@ pub const ALL_ART_MAP_MODES: [ArtMapMode; 6] = [
 fn initial_camera_focus(world: &SimWorld) -> (f32, f32) {
     if let Some(first) = world.towns.iter().find(|t| t.alive) {
         (first.center.0 as f32 + 0.5, first.center.1 as f32 + 0.5)
+    } else if let Some(band) = world.wanderer_bands.iter().find(|b| b.founded_town.is_none()) {
+        (band.target_site.0 as f32 + 0.5, band.target_site.1 as f32 + 0.5)
     } else {
         (world.width as f32 * 0.5, world.height as f32 * 0.5)
     }

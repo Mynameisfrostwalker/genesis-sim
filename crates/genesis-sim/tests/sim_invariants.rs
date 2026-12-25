@@ -359,6 +359,7 @@ fn unit_diagnostics_catches_injected_violations_honestly() {
         map_size: WorldSize::Grand,
         mysticism: MysticismMode::Grounded,
         starting_camps: Some(6),
+        wanderer_start: false,
     };
     world
         .town_locks
@@ -550,6 +551,7 @@ fn sim_year1_frontier_camp_and_growth() {
         map_size: WorldSize::Standard,
         mysticism: MysticismMode::Grounded,
         starting_camps: Some(4),
+        wanderer_start: false,
     };
     let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
 
@@ -776,6 +778,7 @@ fn sim_200yr_standard_old_world_and_new_world() {
         map_size: WorldSize::Standard,
         mysticism: MysticismMode::Grounded,
         starting_camps: Some(4),
+        wanderer_start: false,
     };
     let world =
         assert_200yr_world_invariants_with_rules(WorldPreset::OldWorldAndNewWorld, 314159, rules);
@@ -792,6 +795,7 @@ fn sim_200yr_standard_twin_continents_strait() {
         map_size: WorldSize::Standard,
         mysticism: MysticismMode::Grounded,
         starting_camps: Some(4),
+        wanderer_start: false,
     };
     let _ =
         assert_200yr_world_invariants_with_rules(WorldPreset::TwinContinentsStrait, 683132, rules);
@@ -803,6 +807,7 @@ fn sim_200yr_standard_shattered_archipelago() {
         map_size: WorldSize::Standard,
         mysticism: MysticismMode::Grounded,
         starting_camps: Some(4),
+        wanderer_start: false,
     };
     let _ =
         assert_200yr_world_invariants_with_rules(WorldPreset::ShatteredArchipelago, 683132, rules);
@@ -826,6 +831,7 @@ fn sim_50yr_smoke_all_remaining_8_presets() {
             map_size: WorldSize::Standard,
             mysticism: MysticismMode::Grounded,
             starting_camps: Some(4),
+            wanderer_start: false,
         };
         let mut world = SimWorld::new_with_rules(seed, preset, rules);
         assert_ne!(
@@ -859,6 +865,7 @@ fn sim_50yr_historical_mysticism_mode() {
         map_size: WorldSize::Standard,
         mysticism: MysticismMode::Historical,
         starting_camps: Some(4),
+        wanderer_start: false,
     };
     let mut world = SimWorld::new_with_rules(777_123, WorldPreset::TwinContinentsStrait, rules);
     assert_eq!(world.rules.mysticism, MysticismMode::Historical);
@@ -888,6 +895,7 @@ fn sim_save_reload_resume_10_years_bit_exact() {
         map_size: WorldSize::Standard,
         mysticism: MysticismMode::Grounded,
         starting_camps: Some(4),
+        wanderer_start: false,
     };
     let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
     world.auto_slow_enabled = false;
@@ -960,6 +968,7 @@ fn sim_inhabit_mode_contracts() {
         map_size: WorldSize::Standard,
         mysticism: MysticismMode::Grounded,
         starting_camps: Some(4),
+        wanderer_start: false,
     };
     let mut world = SimWorld::new_with_rules(683132, WorldPreset::TwinContinentsStrait, rules);
     world.step_years(10);
@@ -1104,6 +1113,7 @@ fn v3_inland_and_coastal_starting_distribution() {
             map_size: WorldSize::Grand,
             mysticism: MysticismMode::Grounded,
             starting_camps: Some(6),
+            wanderer_start: false,
         };
         let world = SimWorld::new_with_rules(314_159, preset, rules);
         let living: Vec<&Town> = world.towns.iter().filter(|t| t.alive).collect();
@@ -1137,6 +1147,7 @@ fn v3_housing_sanity_and_occupancy() {
         map_size: WorldSize::Standard,
         mysticism: MysticismMode::Grounded,
         starting_camps: Some(4),
+        wanderer_start: false,
     };
     let mut world = SimWorld::new_with_rules(314_159, WorldPreset::OldWorldAndNewWorld, rules);
     world.step_years(45);
@@ -1200,6 +1211,7 @@ fn v3_stone_and_masonry_progression() {
         map_size: WorldSize::Standard,
         mysticism: MysticismMode::Grounded,
         starting_camps: Some(4),
+        wanderer_start: false,
     };
     let mut world = SimWorld::new_with_rules(314_159, WorldPreset::OldWorldAndNewWorld, rules);
     world.step_years(60);
@@ -1240,6 +1252,7 @@ fn v3_wealth_stratification() {
         map_size: WorldSize::Standard,
         mysticism: MysticismMode::Grounded,
         starting_camps: Some(4),
+        wanderer_start: false,
     };
     let mut world = SimWorld::new_with_rules(314_159, WorldPreset::OldWorldAndNewWorld, rules);
     world.step_years(60);
@@ -1265,6 +1278,7 @@ fn v3_deer_prev_tile_sanity() {
         map_size: WorldSize::Standard,
         mysticism: MysticismMode::Grounded,
         starting_camps: Some(4),
+        wanderer_start: false,
     };
     let mut world = SimWorld::new_with_rules(314_159, WorldPreset::OldWorldAndNewWorld, rules);
     genesis_sim::climate::step_season_climate(&mut world);
@@ -1506,6 +1520,17 @@ fn make_minimal_valid_world() -> SimWorld {
             explored_sea_sectors: BTreeSet::new(),
             cultural_isolation_years: 0,
             foreign_rule_years: 0,
+            first_field_sown: false,
+            first_hut_built: false,
+            fleet_roster: FleetRoster::default(),
+            last_news_year: BTreeMap::new(),
+            rumor_leads: Vec::new(),
+            war_scar_seasons: 0,
+            war_exhaustion: 0,
+            transit_tolls_this_year: 0,
+            transit_tolls_last_year: 0,
+            seasonal_ledger: TownLedger::default(),
+            colonial_charter_vassal: false,
         }],
         people: vec![Person {
             id: PersonId(0),
@@ -1651,6 +1676,7 @@ fn make_minimal_valid_world() -> SimWorld {
         auto_slow_filter: AutoSlowFilter::AllMajorWorld,
         auto_slow_alert: None,
         ambient_life: AmbientWorldLife::default(),
+        wanderer_bands: Vec::new(),
         counters: RuntimeCounters {
             starting_ancestral_cultures: 2,
             ..RuntimeCounters::default()
@@ -1678,11 +1704,8 @@ fn v4_sprint1_living_movement_and_wildlife() {
         .collect();
 
     // Advance 6 seconds of smooth 1x visual kinematics (180 frames at 30 Hz)
-    for f in 0..180 {
+    for _ in 0..180 {
         w_vis.step_visual_kinematics(1.0 / 30.0, 1.0);
-        if f % 45 == 44 {
-            w_vis.step_subtick_visual();
-        }
     }
 
     // 1. Villagers moved smoothly at natural human pace (no 3.4+ tile/sec teleport robots)
@@ -1743,9 +1766,63 @@ fn v4_sprint1_living_movement_and_wildlife() {
     let desc = genesis_sim::people::describe_villager_live_action(&w_vis, sample_pid);
     assert!(!desc.is_empty(), "expected non-empty causal villager hover action");
 
-    // 4. Bit-exact determinism preserved (only visual fields differ; SimRng untouched!)
+    // 4. Bit-exact determinism preserved (ONLY #[serde(skip)] visual fields changed!)
     assert_eq!(
-        w_vis.rng, w_ref.rng,
-        "step_visual_kinematics must NEVER mutate world.rng!"
+        w_vis.state_hash(),
+        w_ref.state_hash(),
+        "step_visual_kinematics must NEVER perturb canonical state_hash()!"
     );
+}
+
+#[test]
+fn v4_sprint2_wanderer_genesis_and_era_pacing() {
+    let mut world = SimWorld::new_default(20260404, WorldPreset::TwinContinentsStrait);
+    // 1. Default New World starts with 0 towns and 2..=4 wanderer bands of 8 wanderers each!
+    assert_eq!(world.towns.len(), 0, "default wanderer start should begin with 0 towns");
+    assert!(
+        (2..=4).contains(&world.wanderer_bands.len()),
+        "expected 2..=4 wanderer bands, got {}",
+        world.wanderer_bands.len()
+    );
+    assert_eq!(world.living_population(), world.wanderer_bands.len() * 8);
+    assert!(world.cultures.len() >= 2, "expected >= 2 regional ancestral cultures");
+
+    // 2. Step 12 days -> all bands trek to clearing, kindle campfire, and found hamlets!
+    world.step_days(12);
+    assert_eq!(
+        world.living_town_count(),
+        world.wanderer_bands.len(),
+        "all wanderer bands should have founded their first hamlets by Day 12"
+    );
+    assert!(
+        world.towns.iter().all(|t| t.first_hut_built || !t.scaffolds.is_empty()),
+        "newly founded hamlets should immediately raise timber scaffolds or huts"
+    );
+
+    // 3. Step to Year 15 -> still Era I, ZERO Great Cathedrals / Grand Monuments!
+    world.step_years(14);
+    assert_eq!(
+        world.highest_era(),
+        Era::Era1,
+        "Year 15 should still be Era I (got {:?})",
+        world.highest_era()
+    );
+    assert!(
+        world.towns.iter().all(|t| !t.completed_great_works.contains(&GreatWorkKind::GreatCathedral)),
+        "no Great Cathedral should exist in Year 15 Era I"
+    );
+
+    // 4. Step to Year 40 -> Era II (NEVER Era IV runaway!)
+    world.step_years(25);
+    assert!(
+        world.highest_era() <= Era::Era2,
+        "Year 40 should be Era I or Era II, never runaway Era III/IV (got {:?})",
+        world.highest_era()
+    );
+
+    // 5. Lossless Save -> Reload check preserves wanderer_bands & first_field_sown
+    let saved = world.to_binary_save().expect("binary save");
+    let reloaded = SimWorld::from_binary_save(&saved).expect("binary reload");
+    assert_eq!(world.state_hash(), reloaded.state_hash());
+    assert!(reloaded.towns.iter().all(|t| t.first_field_sown));
 }

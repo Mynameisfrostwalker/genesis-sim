@@ -622,6 +622,30 @@ pub fn render_world(
         buf.fill_rect_blend(bx, by, fill_w.max(1), bar_h, [86, 224, 110, 255]);
     }
 
+    // 3d2. Active un-founded Year-1 Wanderer Band Campfires & glowing hearths!
+    for band in &world.wanderer_bands {
+        if band.founded_town.is_some() || !band.campfire_lit {
+            continue;
+        }
+        let (tx, ty) = (band.target_site.0 as i32, band.target_site.1 as i32);
+        if tx < min_tx - 1 || tx >= max_tx + 1 || ty < min_ty - 1 || ty >= max_ty + 1 {
+            continue;
+        }
+        let sx0 = tile_screen_x(tx);
+        let sy0 = tile_screen_y(ty);
+        let sw = (tile_screen_x(tx + 1) - sx0).max(1);
+        let sh = (tile_screen_y(ty + 1) - sy0).max(1);
+        let sp = sprites.get_building(BuildingKind::Campfire, 1, season, lit, anim_frame, 0);
+        buf.blit_sprite_anchored_nearest(sp, sx0, sy0, zoom);
+        lights.push(LightEmitter {
+            sx: sx0 + sw / 2,
+            sy: sy0 + sh / 2,
+            radius_px: tile_px * 2.7,
+            rgb: [255, 162, 62],
+            intensity: (if lit { 0.92 } else { 0.36 }) * flicker,
+        });
+    }
+
     // 3e. Harbor Blockade Iron Chains + Offshore Red-Pennant Blockade Galley!
     for town in &world.towns {
         if !town.alive || town.blockaded_by.is_none() {

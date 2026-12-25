@@ -590,6 +590,8 @@ fn step_organic_faith_founding(world: &mut SimWorld) {
         doctrines,
         fervor: 82,
         founded_year: world.clock.year,
+        clerical_decadence: 0,
+        syncretic_with: BTreeSet::new(),
     });
 
     crate::people::promote_to_ruler_or_noble(
@@ -881,6 +883,8 @@ fn step_reformations_and_syncretism(world: &mut SimWorld) {
             ],
             fervor: 92,
             founded_year: year,
+            clerical_decadence: 0,
+            syncretic_with: BTreeSet::new(),
         });
         crate::people::promote_to_ruler_or_noble(
             world,
@@ -984,6 +988,8 @@ fn step_reformations_and_syncretism(world: &mut SimWorld) {
                     ],
                     fervor: 78,
                     founded_year: year,
+                    clerical_decadence: 0,
+                    syncretic_with: BTreeSet::new(),
                 });
                 crate::people::promote_to_ruler_or_noble(
                     world,

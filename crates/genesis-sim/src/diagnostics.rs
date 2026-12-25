@@ -1009,6 +1009,39 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
     } else {
         0.0
     };
+    d.independent_newly_founded_colony = world.counters.independent_newly_founded_colony;
+    d.iron_producer_no_iron_bug = world.counters.iron_producer_no_iron_bug;
+    d.late_first_field_spam = world.counters.late_first_field_spam;
+    d.besieged_or_revolting_towns_booming = world.counters.besieged_or_revolting_towns_booming;
+    d.indebted_town_booming = world.counters.indebted_town_booming;
+    d.sovereign_loans_issued = world.counters.sovereign_loans_issued;
+    d.debt_defaults_or_foreclosures = world.counters.debt_defaults_or_foreclosures;
+    d.estate_buyouts = world.counters.estate_buyouts;
+    d.land_concentration_revolts = world.counters.land_concentration_revolts;
+    d.supply_starved_gear_degrades = world.counters.supply_starved_gear_degrades;
+    d.resource_or_chokepoint_wars = world.counters.resource_or_chokepoint_wars;
+    d.route_linked_bandits_and_pirates = world.counters.route_linked_bandits_and_pirates;
+    d.cobblestone_roads_upgraded = world.counters.cobblestone_roads_upgraded;
+    d.transit_tolls_collected = world.counters.transit_tolls_collected;
+    d.delayed_overseas_news_delivered = world.counters.delayed_overseas_news_delivered;
+    d.rumor_leads_generated = world.counters.rumor_leads_generated;
+    d.ships_built = world.counters.ships_built;
+    d.ships_sunk_or_captured = world.counters.ships_sunk_or_captured;
+    d.commerce_raids_at_sea = world.counters.commerce_raids_at_sea;
+    d.forward_outposts_founded = world.counters.forward_outposts_founded;
+    d.colonial_autonomy_revolts = world.counters.colonial_autonomy_revolts;
+    d.three_pillar_battles = world.counters.three_pillar_battles;
+    d.ransoms_paid = world.counters.ransoms_paid;
+    d.personality_macro_events = world.counters.personality_macro_events;
+    d.mid_game_regime_shifts = world.counters.mid_game_regime_shifts;
+    d.claimant_wars_fought = world.counters.claimant_wars_fought;
+    d.liberty_faction_demands = world.counters.liberty_faction_demands;
+    d.regency_events_or_coups = world.counters.regency_events_or_coups;
+    d.vassal_border_wars = world.counters.vassal_border_wars;
+    d.mercenary_mutinies = world.counters.mercenary_mutinies;
+    d.refugee_tech_transfers = world.counters.refugee_tech_transfers;
+    d.puritan_reformations = world.counters.puritan_reformations;
+    d.border_syncretisms = world.counters.border_syncretisms;
 
     d
 }
@@ -1016,7 +1049,7 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
 /// Formats a concise multi-line audit report listing any non-zero forbidden counters + liveness summary.
 pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
     let mut lines = Vec::new();
-    let checks: [(&str, u32); 49] = [
+    let checks: [(&str, u32); 54] = [
         ("water_walking_entities", d.water_walking_entities),
         ("ships_blocked_by_islands", d.ships_blocked_by_islands),
         ("landlocked_trade_ports", d.landlocked_trade_ports),
@@ -1099,6 +1132,17 @@ pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
         ("traitor_remains_heir", d.traitor_remains_heir),
         ("peace_driver_while_at_war", d.peace_driver_while_at_war),
         ("vassal_foreign_war_drift", d.vassal_foreign_war_drift),
+        (
+            "independent_newly_founded_colony",
+            d.independent_newly_founded_colony,
+        ),
+        ("iron_producer_no_iron_bug", d.iron_producer_no_iron_bug),
+        ("late_first_field_spam", d.late_first_field_spam),
+        (
+            "besieged_or_revolting_towns_booming",
+            d.besieged_or_revolting_towns_booming,
+        ),
+        ("indebted_town_booming", d.indebted_town_booming),
     ];
 
     lines.push(format!(

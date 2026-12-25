@@ -652,8 +652,6 @@ pub fn step_wildlife_visual(world: &mut SimWorld, dt_secs: f32, speed_mult: f32)
                 world.deer_herds[i].vis.x = nx;
                 world.deer_herds[i].vis.y = ny;
                 world.deer_herds[i].vis.bob_phase += dt * 9.0;
-                world.deer_herds[i].tile = (ntx, nty);
-                world.deer_herds[i].prev_tile = (ntx, nty);
             }
             continue;
         }
@@ -668,12 +666,14 @@ pub fn step_wildlife_visual(world: &mut SimWorld, dt_secs: f32, speed_mult: f32)
         let vy = ty - cy;
         let dist = (vx * vx + vy * vy).sqrt();
         if dist < 0.12 {
-            // Pick a nearby grazing tile (1..4 tiles away)
+            // Pick a nearby grazing tile anchored within ~5 tiles of authoritative `herd.tile`
             let s = (i as u32).wrapping_mul(1777) ^ ((t * 10.0) as u32);
             let ang = amb_rand(s) * std::f32::consts::TAU;
-            let r = 1.1 + amb_rand(s ^ 0xBEEF) * 2.8;
-            let gx = (cx + ang.cos() * r).clamp(1.0, w_max - 1.0);
-            let gy = (cy + ang.sin() * r).clamp(1.0, h_max - 1.0);
+            let r = 0.8 + amb_rand(s ^ 0xBEEF) * 3.4;
+            let ax0 = auth.0 as f32 + 0.5;
+            let ay0 = auth.1 as f32 + 0.5;
+            let gx = (ax0 + ang.cos() * r).clamp(1.0, w_max - 1.0);
+            let gy = (ay0 + ang.sin() * r).clamp(1.0, h_max - 1.0);
             let gtx = gx.floor() as u16;
             let gty = gy.floor() as u16;
             if crate::topology::is_passable_on_foot(world, gtx, gty)
@@ -697,8 +697,6 @@ pub fn step_wildlife_visual(world: &mut SimWorld, dt_secs: f32, speed_mult: f32)
                 world.deer_herds[i].vis.x = nx;
                 world.deer_herds[i].vis.y = ny;
                 world.deer_herds[i].vis.bob_phase += dt * 4.5;
-                world.deer_herds[i].tile = (ntx, nty);
-                world.deer_herds[i].prev_tile = (ntx, nty);
             } else {
                 world.deer_herds[i].vis.target_x = cx;
                 world.deer_herds[i].vis.target_y = cy;

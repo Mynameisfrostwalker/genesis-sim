@@ -79,6 +79,73 @@ pub struct RuntimeCounters {
     pub higher_power_battles: u32,
     #[serde(default)]
     pub higher_power_wins: u32,
+    // v4 Sprint 3-8 forbidden & liveness counters
+    #[serde(default)]
+    pub independent_newly_founded_colony: u32,
+    #[serde(default)]
+    pub iron_producer_no_iron_bug: u32,
+    #[serde(default)]
+    pub late_first_field_spam: u32,
+    #[serde(default)]
+    pub besieged_or_revolting_towns_booming: u32,
+    #[serde(default)]
+    pub indebted_town_booming: u32,
+    #[serde(default)]
+    pub sovereign_loans_issued: u32,
+    #[serde(default)]
+    pub debt_defaults_or_foreclosures: u32,
+    #[serde(default)]
+    pub estate_buyouts: u32,
+    #[serde(default)]
+    pub land_concentration_revolts: u32,
+    #[serde(default)]
+    pub supply_starved_gear_degrades: u32,
+    #[serde(default)]
+    pub resource_or_chokepoint_wars: u32,
+    #[serde(default)]
+    pub route_linked_bandits_and_pirates: u32,
+    #[serde(default)]
+    pub cobblestone_roads_upgraded: u32,
+    #[serde(default)]
+    pub transit_tolls_collected: u32,
+    #[serde(default)]
+    pub delayed_overseas_news_delivered: u32,
+    #[serde(default)]
+    pub rumor_leads_generated: u32,
+    #[serde(default)]
+    pub ships_built: u32,
+    #[serde(default)]
+    pub ships_sunk_or_captured: u32,
+    #[serde(default)]
+    pub commerce_raids_at_sea: u32,
+    #[serde(default)]
+    pub forward_outposts_founded: u32,
+    #[serde(default)]
+    pub colonial_autonomy_revolts: u32,
+    #[serde(default)]
+    pub three_pillar_battles: u32,
+    #[serde(default)]
+    pub ransoms_paid: u32,
+    #[serde(default)]
+    pub personality_macro_events: u32,
+    #[serde(default)]
+    pub mid_game_regime_shifts: u32,
+    #[serde(default)]
+    pub claimant_wars_fought: u32,
+    #[serde(default)]
+    pub liberty_faction_demands: u32,
+    #[serde(default)]
+    pub regency_events_or_coups: u32,
+    #[serde(default)]
+    pub vassal_border_wars: u32,
+    #[serde(default)]
+    pub mercenary_mutinies: u32,
+    #[serde(default)]
+    pub refugee_tech_transfers: u32,
+    #[serde(default)]
+    pub puritan_reformations: u32,
+    #[serde(default)]
+    pub border_syncretisms: u32,
 }
 
 /// Complete, lossless, deterministic world state for Genesis: Civilisation Simulator.
@@ -117,6 +184,9 @@ pub struct SimWorld {
     /// Ephemeral living wildlife, birds, livestock, smoke & water ripples (excluded from `state_hash()` & saves).
     #[serde(skip)]
     pub ambient_life: AmbientWorldLife,
+    /// Nomadic Year-1 wanderer bands trekking to found the world's first hamlets.
+    #[serde(default)]
+    pub wanderer_bands: Vec<WandererBand>,
 
     // Single-Source-of-Truth Feudal & Social Graphs
     pub titles: Vec<Title>,
@@ -389,6 +459,9 @@ impl SimWorld {
 
     fn step_day_internal(&mut self) {
         self.clock.total_days += 1;
+        if !self.wanderer_bands.is_empty() {
+            crate::people::step_day_wanderer_bands(self);
+        }
         crate::siege::step_day_sieges(self);
         crate::economy::step_day_economy(self);
         crate::buildings::step_day_scaffolds(self);

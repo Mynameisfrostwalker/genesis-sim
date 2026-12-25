@@ -421,15 +421,15 @@ fn advance_town_research(world: &mut SimWorld, town_id: TownId) {
         .map(|b| b.tier as u32)
         .unwrap_or(0);
 
-    // Calibrated for authentic 6-Era pacing (~Y1-50 Era I, ~Y50-130 Era II, ~Y130-230 Era III,
-    // ~Y230-360 Era IV, ~Y360-520 Era V, ~Y520-1000+ Era VI):
+    // Calibrated for authentic 6-Era pacing (~Y1-30 Era I, ~Y30-80 Era II, ~Y80-150 Era III,
+    // ~Y150-240 Era IV, ~Y240-350 Era V, ~Y350-480+ Era VI — never Era IV by Year 40!):
     let mut base_pts: u32 = match era {
-        Era::Era1 => 22 + (dev as u32 / 8).min(8) + scholars.min(2) * 5 + library_tier * 8,
-        Era::Era2 => 13 + (dev as u32 / 10).min(8) + scholars.min(3) * 4 + library_tier * 6,
-        Era::Era3 => 15 + (dev as u32 / 10).min(9) + scholars.min(3) * 4 + library_tier * 7,
-        Era::Era4 => 18 + (dev as u32 / 9).min(11) + scholars.min(4) * 5 + library_tier * 8,
-        Era::Era5 => 22 + (dev as u32 / 8).min(13) + scholars.min(4) * 6 + library_tier * 9,
-        Era::Era6 => 26 + (dev as u32 / 8).min(14) + scholars.min(4) * 6 + library_tier * 10,
+        Era::Era1 => 7 + (dev as u32 / 14).min(4) + scholars.min(2) * 2 + library_tier * 3,
+        Era::Era2 => 6 + (dev as u32 / 14).min(5) + scholars.min(3) * 2 + library_tier * 3,
+        Era::Era3 => 7 + (dev as u32 / 13).min(6) + scholars.min(3) * 3 + library_tier * 4,
+        Era::Era4 => 9 + (dev as u32 / 12).min(7) + scholars.min(4) * 3 + library_tier * 5,
+        Era::Era5 => 12 + (dev as u32 / 11).min(9) + scholars.min(4) * 4 + library_tier * 6,
+        Era::Era6 => 15 + (dev as u32 / 10).min(10) + scholars.min(4) * 4 + library_tier * 6,
     };
     if known_techs.contains(&TechId::Writing) {
         base_pts = (base_pts * 108) / 100;
@@ -462,12 +462,12 @@ fn advance_town_research(world: &mut SimWorld, town_id: TownId) {
     }
 
     let era_cap: u32 = match era {
-        Era::Era1 => 46,
-        Era::Era2 => 32,
-        Era::Era3 => 36,
-        Era::Era4 => 44,
-        Era::Era5 => 54,
-        Era::Era6 => 64,
+        Era::Era1 => 16,
+        Era::Era2 => 16,
+        Era::Era3 => 20,
+        Era::Era4 => 26,
+        Era::Era5 => 34,
+        Era::Era6 => 42,
     };
     if let Some(f) = focus {
         grant_experiential_tech_progress(world, town_id, f, base_pts.min(era_cap) as u16);
