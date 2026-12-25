@@ -1527,6 +1527,7 @@ fn make_minimal_valid_world() -> SimWorld {
             walk_target: None,
             walk_path: Vec::new(),
             carrying: CarryKind::None,
+            vis: PersonVisState::default(),
             culture_id: CultureId(0),
             faith_id: None,
             role: SocialRole::Ruler {
@@ -1649,9 +1650,102 @@ fn make_minimal_valid_world() -> SimWorld {
         auto_slow_enabled: true,
         auto_slow_filter: AutoSlowFilter::AllMajorWorld,
         auto_slow_alert: None,
+        ambient_life: AmbientWorldLife::default(),
         counters: RuntimeCounters {
             starting_ancestral_cultures: 2,
             ..RuntimeCounters::default()
         },
     }
+}
+
+#[test]
+fn v4_sprint1_living_movement_and_wildlife() {
+    let mut w_vis = SimWorld::new(20261225, WorldPreset::TwinContinentsStrait, 4);
+    let w_ref = SimWorld::new(20261225, WorldPreset::TwinContinentsStrait, 4);
+
+    // Ensure baseline determinism check stays bit-exact before & after visual kinematics
+    let initial_hash = w_vis.state_hash();
+    assert_eq!(initial_hash, w_ref.state_hash());
+
+    // Capture initial deer positions (use vis after frame 1)
+    w_vis.step_visual_kinematics(1.0 / 30.0, 1.0);
+    let start_deer: Vec<(f32, f32)> = w_vis.deer_herds.iter().map(|d| (d.vis.x, d.vis.y)).collect();
+    let start_people: Vec<(f32, f32)> = w_vis
+        .people
+        .iter()
+        .filter(|p| p.alive)
+        .map(|p| (p.vis.x, p.vis.y))
+        .collect();
+
+    // Advance 6 seconds of smooth 1x visual kinematics (180 frames at 30 Hz)
+    for f in 0..180 {
+        w_vis.step_visual_kinematics(1.0 / 30.0, 1.0);
+        if f % 45 == 44 {
+            w_vis.step_subtick_visual();
+        }
+    }
+
+    // 1. Villagers moved smoothly at natural human pace (no 3.4+ tile/sec teleport robots)
+    let mut people_moved = 0usize;
+    let mut diagonal_moved = 0usize;
+    let mut max_total_dist = 0.0f32;
+    for (idx, p) in w_vis.people.iter().filter(|p| p.alive).enumerate() {
+        let (sx, sy) = start_people[idx];
+        let dx = (p.vis.x - sx).abs();
+        let dy = (p.vis.y - sy).abs();
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist > 0.15 {
+            people_moved += 1;
+        }
+        if dx > 0.12 && dy > 0.12 {
+            diagonal_moved += 1;
+        }
+        if dist > max_total_dist {
+            max_total_dist = dist;
+        }
+        assert!(
+            genesis_sim::topology::is_passable_on_foot(&w_vis, p.tile.0, p.tile.1),
+            "villager {} stepped onto impassable tile {:?}",
+            p.id.0,
+            p.tile
+        );
+    }
+    assert!(people_moved >= 4, "expected villagers moving smoothly at 1x, got {}", people_moved);
+    assert!(
+        diagonal_moved >= 1,
+        "expected organic diagonal villager motion, got {}",
+        diagonal_moved
+    );
+    assert!(
+        max_total_dist <= 11.5,
+        "villagers moved too fast over 6s (max_dist={:.2} tiles)",
+        max_total_dist
+    );
+
+    // 2. Wildlife (deer herds, birds, predators) actually moves continuously!
+    let deer_moved = w_vis
+        .deer_herds
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| {
+            let (sx, sy) = start_deer[*i];
+            ((d.vis.x - sx).powi(2) + (d.vis.y - sy).powi(2)).sqrt() > 0.08
+        })
+        .count();
+    assert!(
+        deer_moved >= 1,
+        "expected deer herds to roam continuously over 6s at 1x"
+    );
+    assert!(!w_vis.ambient_life.birds.is_empty(), "expected soaring birds");
+
+    // 3. Rich causal hover description exists for every living villager
+    let sample_pid = w_vis.people.iter().find(|p| p.alive).unwrap().id;
+    let desc = genesis_sim::people::describe_villager_live_action(&w_vis, sample_pid);
+    assert!(!desc.is_empty(), "expected non-empty causal villager hover action");
+
+    // 4. Bit-exact determinism preserved (only visual fields differ; SimRng untouched!)
+    assert_eq!(
+        w_vis.rng, w_ref.rng,
+        "step_visual_kinematics must NEVER mutate world.rng!"
+    );
 }

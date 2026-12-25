@@ -501,3 +501,354 @@ fn has_nearby_terrain(world: &SimWorld, center: (u16, u16), kind: TerrainKind, r
     }
     false
 }
+
+/// Deterministic lightweight hash for continuous ambient wildlife & atmospheric particles
+/// (NEVER reads or mutates `world.rng`, preserving bit-exact `1x` vs `100x` determinism).
+#[inline]
+fn amb_rand(seed: u32) -> f32 {
+    ((crate::people::vis_hash_u32(seed) & 0x00FF_FFFF) as f32) / (0x0100_0000 as f32)
+}
+
+/// Continuously animates roaming Deer herds (bolting from armies!), grazing pasture livestock
+/// (sheep/cattle), forest wolves, soaring birds, chimney/campfire smoke puffs, and water ripples
+/// at `1x–5x`. Purely visual (`#[serde(skip)]`) — zero `SimRng` perturbation!
+pub fn step_wildlife_visual(world: &mut SimWorld, dt_secs: f32, speed_mult: f32) {
+    let dt = (dt_secs * speed_mult.clamp(0.5, 4.0)).clamp(0.0, 0.25);
+    world.ambient_life.time_secs += dt;
+    let t = world.ambient_life.time_secs;
+    let w_max = world.width.saturating_sub(1) as f32;
+    let h_max = world.height.saturating_sub(1) as f32;
+
+    // 1. Lazy one-time initialization of ambient predators & soaring birds
+    if !world.ambient_life.initialized && world.width > 12 && world.height > 12 {
+        world.ambient_life.initialized = true;
+        // Spawn soaring birds across plains, coasts, and waters
+        let bird_count = ((world.width as usize * world.height as usize) / 1400).clamp(12, 28);
+        for i in 0..bird_count {
+            let s = (i as u32).wrapping_mul(7919) ^ (world.seed as u32);
+            let bx = 6.0 + amb_rand(s) * (w_max - 12.0).max(4.0);
+            let by = 6.0 + amb_rand(s ^ 0x55AA) * (h_max - 12.0).max(4.0);
+            let ang = amb_rand(s ^ 0x9911) * std::f32::consts::TAU;
+            let spd = 1.15 + amb_rand(s ^ 0x3377) * 0.9;
+            world.ambient_life.birds.push(SoaringBird {
+                x: bx,
+                y: by,
+                vx: ang.cos() * spd,
+                vy: ang.sin() * spd,
+                flap_phase: amb_rand(s ^ 0x1234) * std::f32::consts::TAU,
+            });
+        }
+        // Spawn prowling wolf packs in Deepwoods / Forest / Tundra
+        let target_wolves = ((world.width as usize) / 16).clamp(8, 16);
+        let mut tries = 0u32;
+        while world.ambient_life.predators.len() < target_wolves && tries < 240 {
+            tries += 1;
+            let s = tries.wrapping_mul(4099) ^ (world.seed as u32);
+            let x = (4.0 + amb_rand(s) * (w_max - 8.0).max(1.0)) as u16;
+            let y = (4.0 + amb_rand(s ^ 0x7711) * (h_max - 8.0).max(1.0)) as u16;
+            let tk = world.tile(x, y).terrain;
+            if matches!(tk, TerrainKind::DenseDeepwoods | TerrainKind::Forest | TerrainKind::Tundra)
+                && world.tile(x, y).building.is_none()
+            {
+                let fx = x as f32 + 0.5;
+                let fy = y as f32 + 0.5;
+                world.ambient_life.predators.push(WildPredator {
+                    x: fx,
+                    y: fy,
+                    target_x: fx,
+                    target_y: fy,
+                    pause_secs: amb_rand(s ^ 0x2299) * 2.5,
+                    home_x: x,
+                    home_y: y,
+                    facing_left: false,
+                });
+            }
+        }
+    }
+
+    // 2. Keep pasture livestock synced with actual built Pasture tiles (2-3 sheep/cattle each)
+    let pasture_count = world
+        .buildings
+        .iter()
+        .filter(|b| b.kind == BuildingKind::Pasture && b.abandoned_years == 0)
+        .count();
+    if pasture_count != world.ambient_life.last_pasture_count {
+        world.ambient_life.last_pasture_count = pasture_count;
+        world.ambient_life.livestock.clear();
+        for b in &world.buildings {
+            if b.kind != BuildingKind::Pasture || b.abandoned_years > 0 {
+                continue;
+            }
+            let animals = 2 + ((b.id.0 as usize) % 2);
+            for k in 0..animals {
+                let s = b.id.0.wrapping_mul(977) ^ (k as u32 * 313);
+                let ox = (amb_rand(s) - 0.5) * 0.58;
+                let oy = (amb_rand(s ^ 0xABCD) - 0.5) * 0.58;
+                let hx = b.tile.0 as f32 + 0.5;
+                let hy = b.tile.1 as f32 + 0.5;
+                world.ambient_life.livestock.push(PastureAnimal {
+                    building_id: b.id,
+                    x: hx + ox,
+                    y: hy + oy,
+                    home_x: hx,
+                    home_y: hy,
+                    target_x: hx + ox,
+                    target_y: hy + oy,
+                    pause_secs: amb_rand(s ^ 0x5151) * 2.2,
+                    is_cow: (b.id.0 + k as u32) % 3 == 0,
+                    facing_left: k % 2 == 1,
+                });
+            }
+        }
+    }
+
+    // 3. Continuously steer Deer Herds across meadows/woods (fleeing approaching armies!)
+    let active_armies: Vec<(f32, f32)> = world
+        .armies
+        .iter()
+        .filter(|a| a.active && a.embarked_ship.is_none())
+        .map(|a| (a.tile.0 as f32 + 0.5, a.tile.1 as f32 + 0.5))
+        .collect();
+    let herd_len = world.deer_herds.len();
+    for i in 0..herd_len {
+        let auth = world.deer_herds[i].tile;
+        if !world.deer_herds[i].vis.initialized {
+            let fx = auth.0 as f32 + 0.5;
+            let fy = auth.1 as f32 + 0.5;
+            world.deer_herds[i].vis.x = fx;
+            world.deer_herds[i].vis.y = fy;
+            world.deer_herds[i].vis.target_x = fx;
+            world.deer_herds[i].vis.target_y = fy;
+            world.deer_herds[i].vis.pause_secs = amb_rand(i as u32 * 613) * 1.8;
+            world.deer_herds[i].vis.initialized = true;
+        }
+        // Check if an army is within 5 tiles — bolt away!
+        let cx = world.deer_herds[i].vis.x;
+        let cy = world.deer_herds[i].vis.y;
+        let mut flee_vec = (0.0f32, 0.0f32);
+        let mut fleeing = false;
+        for &(ax, ay) in &active_armies {
+            let dx = cx - ax;
+            let dy = cy - ay;
+            let d2 = dx * dx + dy * dy;
+            if d2 > 0.01 && d2 < 25.0 {
+                let d = d2.sqrt();
+                flee_vec.0 += dx / d;
+                flee_vec.1 += dy / d;
+                fleeing = true;
+            }
+        }
+        world.deer_herds[i].vis.fleeing = fleeing;
+        if fleeing {
+            let spd = 1.65 * dt;
+            let flen = (flee_vec.0 * flee_vec.0 + flee_vec.1 * flee_vec.1).sqrt().max(0.01);
+            let nx = (cx + (flee_vec.0 / flen) * spd).clamp(1.0, w_max - 1.0);
+            let ny = (cy + (flee_vec.1 / flen) * spd).clamp(1.0, h_max - 1.0);
+            let ntx = nx.floor() as u16;
+            let nty = ny.floor() as u16;
+            if crate::topology::is_passable_on_foot(world, ntx, nty)
+                && world.tile(ntx, nty).building.is_none()
+            {
+                world.deer_herds[i].vis.x = nx;
+                world.deer_herds[i].vis.y = ny;
+                world.deer_herds[i].vis.bob_phase += dt * 9.0;
+                world.deer_herds[i].tile = (ntx, nty);
+                world.deer_herds[i].prev_tile = (ntx, nty);
+            }
+            continue;
+        }
+
+        if world.deer_herds[i].vis.pause_secs > 0.0 {
+            world.deer_herds[i].vis.pause_secs = (world.deer_herds[i].vis.pause_secs - dt).max(0.0);
+            continue;
+        }
+        let tx = world.deer_herds[i].vis.target_x;
+        let ty = world.deer_herds[i].vis.target_y;
+        let vx = tx - cx;
+        let vy = ty - cy;
+        let dist = (vx * vx + vy * vy).sqrt();
+        if dist < 0.12 {
+            // Pick a nearby grazing tile (1..4 tiles away)
+            let s = (i as u32).wrapping_mul(1777) ^ ((t * 10.0) as u32);
+            let ang = amb_rand(s) * std::f32::consts::TAU;
+            let r = 1.1 + amb_rand(s ^ 0xBEEF) * 2.8;
+            let gx = (cx + ang.cos() * r).clamp(1.0, w_max - 1.0);
+            let gy = (cy + ang.sin() * r).clamp(1.0, h_max - 1.0);
+            let gtx = gx.floor() as u16;
+            let gty = gy.floor() as u16;
+            if crate::topology::is_passable_on_foot(world, gtx, gty)
+                && world.tile(gtx, gty).building.is_none()
+                && world.tile(gtx, gty).wall == WallKind::None
+            {
+                world.deer_herds[i].vis.target_x = gx;
+                world.deer_herds[i].vis.target_y = gy;
+            } else {
+                world.deer_herds[i].vis.pause_secs = 1.4;
+            }
+        } else {
+            let step = (0.48 * dt).min(dist);
+            let nx = cx + (vx / dist) * step;
+            let ny = cy + (vy / dist) * step;
+            let ntx = nx.floor().clamp(0.0, w_max) as u16;
+            let nty = ny.floor().clamp(0.0, h_max) as u16;
+            if crate::topology::is_passable_on_foot(world, ntx, nty)
+                && world.tile(ntx, nty).building.is_none()
+            {
+                world.deer_herds[i].vis.x = nx;
+                world.deer_herds[i].vis.y = ny;
+                world.deer_herds[i].vis.bob_phase += dt * 4.5;
+                world.deer_herds[i].tile = (ntx, nty);
+                world.deer_herds[i].prev_tile = (ntx, nty);
+            } else {
+                world.deer_herds[i].vis.target_x = cx;
+                world.deer_herds[i].vis.target_y = cy;
+                world.deer_herds[i].vis.pause_secs = 1.5;
+            }
+        }
+    }
+
+    // 4. Pasture livestock wandering gently inside each pasture fence
+    for (idx, animal) in world.ambient_life.livestock.iter_mut().enumerate() {
+        if animal.pause_secs > 0.0 {
+            animal.pause_secs = (animal.pause_secs - dt).max(0.0);
+            continue;
+        }
+        let vx = animal.target_x - animal.x;
+        let vy = animal.target_y - animal.y;
+        let d = (vx * vx + vy * vy).sqrt();
+        if d < 0.04 {
+            let s = (idx as u32).wrapping_mul(2053) ^ ((t * 7.0) as u32);
+            animal.target_x = animal.home_x + (amb_rand(s) - 0.5) * 0.62;
+            animal.target_y = animal.home_y + (amb_rand(s ^ 0x3F3F) - 0.5) * 0.62;
+            animal.pause_secs = 1.2 + amb_rand(s ^ 0x9922) * 2.8;
+        } else {
+            let step = (0.16 * dt).min(d);
+            animal.x += (vx / d) * step;
+            animal.y += (vy / d) * step;
+            animal.facing_left = vx < -0.005;
+        }
+    }
+
+    // 5. Forest wolves prowling near their woodland home
+    let pred_len = world.ambient_life.predators.len();
+    for i in 0..pred_len {
+        if world.ambient_life.predators[i].pause_secs > 0.0 {
+            world.ambient_life.predators[i].pause_secs =
+                (world.ambient_life.predators[i].pause_secs - dt).max(0.0);
+            continue;
+        }
+        let px = world.ambient_life.predators[i].x;
+        let py = world.ambient_life.predators[i].y;
+        let tx = world.ambient_life.predators[i].target_x;
+        let ty = world.ambient_life.predators[i].target_y;
+        let vx = tx - px;
+        let vy = ty - py;
+        let d = (vx * vx + vy * vy).sqrt();
+        if d < 0.12 {
+            let hx = world.ambient_life.predators[i].home_x as f32 + 0.5;
+            let hy = world.ambient_life.predators[i].home_y as f32 + 0.5;
+            let s = (i as u32).wrapping_mul(3571) ^ ((t * 5.0) as u32);
+            let gx = (hx + (amb_rand(s) - 0.5) * 8.0).clamp(1.0, w_max - 1.0);
+            let gy = (hy + (amb_rand(s ^ 0xFACE) - 0.5) * 8.0).clamp(1.0, h_max - 1.0);
+            let gtx = gx.floor() as u16;
+            let gty = gy.floor() as u16;
+            if crate::topology::is_passable_on_foot(world, gtx, gty)
+                && world.tile(gtx, gty).building.is_none()
+            {
+                world.ambient_life.predators[i].target_x = gx;
+                world.ambient_life.predators[i].target_y = gy;
+            }
+            world.ambient_life.predators[i].pause_secs = 1.0 + amb_rand(s ^ 0x4444) * 2.4;
+        } else {
+            let step = (0.58 * dt).min(d);
+            let nx = px + (vx / d) * step;
+            let ny = py + (vy / d) * step;
+            let ntx = nx.floor().clamp(0.0, w_max) as u16;
+            let nty = ny.floor().clamp(0.0, h_max) as u16;
+            if crate::topology::is_passable_on_foot(world, ntx, nty) {
+                world.ambient_life.predators[i].x = nx;
+                world.ambient_life.predators[i].y = ny;
+                world.ambient_life.predators[i].facing_left = vx < -0.01;
+            } else {
+                world.ambient_life.predators[i].pause_secs = 1.2;
+            }
+        }
+    }
+
+    // 6. Soaring birds drifting peacefully over the map
+    for b in &mut world.ambient_life.birds {
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        b.flap_phase += dt * 4.8;
+        if b.x < 1.0 {
+            b.x = w_max - 1.5;
+        } else if b.x > w_max - 1.0 {
+            b.x = 1.5;
+        }
+        if b.y < 1.0 {
+            b.y = h_max - 1.5;
+        } else if b.y > h_max - 1.0 {
+            b.y = 1.5;
+        }
+    }
+
+    // 7. Rising smoke wisps from Campfires, Kilns, Smithies & warm Dwellings at Dusk/Night
+    world.ambient_life.smoke_spawn_accum += dt;
+    if world.ambient_life.smoke_spawn_accum >= 0.42 && world.ambient_life.smoke_puffs.len() < 90 {
+        world.ambient_life.smoke_spawn_accum = 0.0;
+        let nightish = matches!(world.clock.phase, DayPhase::Dusk | DayPhase::Night);
+        let tick_seed = (t * 100.0) as u32;
+        for (bi, b) in world.buildings.iter().enumerate() {
+            if b.abandoned_years > 0 {
+                continue;
+            }
+            let emit = matches!(b.kind, BuildingKind::Campfire | BuildingKind::Kiln | BuildingKind::Smithy)
+                || (nightish && b.kind == BuildingKind::Dwelling && (bi as u32 + tick_seed) % 5 == 0);
+            if emit && amb_rand(tick_seed.wrapping_add(bi as u32 * 97)) > 0.58 {
+                world.ambient_life.smoke_puffs.push(SmokePuff {
+                    x: b.tile.0 as f32 + 0.5 + (amb_rand(tick_seed ^ bi as u32) - 0.5) * 0.25,
+                    y: b.tile.1 as f32 + 0.22,
+                    age: 0.0,
+                    max_age: 2.2 + amb_rand(tick_seed ^ (bi as u32 * 13)) * 1.4,
+                    drift_x: 0.12 + amb_rand(bi as u32 * 71) * 0.18,
+                    warm: b.kind == BuildingKind::Campfire,
+                });
+                if world.ambient_life.smoke_puffs.len() >= 90 {
+                    break;
+                }
+            }
+        }
+    }
+    for sp in &mut world.ambient_life.smoke_puffs {
+        sp.age += dt;
+        sp.x += sp.drift_x * dt;
+        sp.y -= 0.42 * dt;
+    }
+    world.ambient_life.smoke_puffs.retain(|sp| sp.age < sp.max_age);
+
+    // 8. Shimmering river / lake / shallow water ripples
+    world.ambient_life.ripple_spawn_accum += dt;
+    if world.ambient_life.ripple_spawn_accum >= 0.35 && world.ambient_life.water_ripples.len() < 42 {
+        world.ambient_life.ripple_spawn_accum = 0.0;
+        let s0 = (t * 60.0) as u32;
+        for attempt in 0..8u32 {
+            let s = s0.wrapping_mul(1664525).wrapping_add(attempt * 1013904223);
+            let rx = (1.0 + amb_rand(s) * (w_max - 2.0).max(1.0)) as u16;
+            let ry = (1.0 + amb_rand(s ^ 0x5A5A) * (h_max - 2.0).max(1.0)) as u16;
+            let tk = world.tile(rx, ry).terrain;
+            if matches!(tk, TerrainKind::River | TerrainKind::Lake | TerrainKind::ShallowWater) {
+                world.ambient_life.water_ripples.push(WaterRipple {
+                    x: rx as f32 + 0.25 + amb_rand(s ^ 0x1111) * 0.5,
+                    y: ry as f32 + 0.25 + amb_rand(s ^ 0x2222) * 0.5,
+                    age: 0.0,
+                    max_age: 1.6 + amb_rand(s ^ 0x3333) * 0.8,
+                });
+                break;
+            }
+        }
+    }
+    for rp in &mut world.ambient_life.water_ripples {
+        rp.age += dt;
+    }
+    world.ambient_life.water_ripples.retain(|rp| rp.age < rp.max_age);
+}

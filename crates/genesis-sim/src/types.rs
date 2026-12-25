@@ -2299,6 +2299,102 @@ pub enum CarryKind {
     Torch,
 }
 
+/// Ephemeral 1x–5x visual-only kinematics for a living villager (`#[serde(skip)]` — never saved or hashed).
+#[derive(Clone, Debug, Default)]
+pub struct PersonVisState {
+    pub x: f32,
+    pub y: f32,
+    pub initialized: bool,
+    pub pause_secs: f32,
+    pub facing_left: bool,
+    pub bob_phase: f32,
+    pub lane_ox: f32,
+    pub lane_oy: f32,
+    pub waypoints: Vec<(f32, f32)>,
+    pub chat_timer: f32,
+    pub step_cooldown: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DeerVisState {
+    pub x: f32,
+    pub y: f32,
+    pub target_x: f32,
+    pub target_y: f32,
+    pub pause_secs: f32,
+    pub initialized: bool,
+    pub fleeing: bool,
+    pub bob_phase: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PastureAnimal {
+    pub building_id: BuildingId,
+    pub x: f32,
+    pub y: f32,
+    pub home_x: f32,
+    pub home_y: f32,
+    pub target_x: f32,
+    pub target_y: f32,
+    pub pause_secs: f32,
+    pub is_cow: bool,
+    pub facing_left: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct WildPredator {
+    pub x: f32,
+    pub y: f32,
+    pub target_x: f32,
+    pub target_y: f32,
+    pub pause_secs: f32,
+    pub home_x: u16,
+    pub home_y: u16,
+    pub facing_left: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SoaringBird {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub flap_phase: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SmokePuff {
+    pub x: f32,
+    pub y: f32,
+    pub age: f32,
+    pub max_age: f32,
+    pub drift_x: f32,
+    pub warm: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct WaterRipple {
+    pub x: f32,
+    pub y: f32,
+    pub age: f32,
+    pub max_age: f32,
+}
+
+/// Ephemeral ambient wildlife & atmospheric FX (`#[serde(skip)]`, zero `SimRng` mutation).
+#[derive(Clone, Debug, Default)]
+pub struct AmbientWorldLife {
+    pub initialized: bool,
+    pub time_secs: f32,
+    pub livestock: Vec<PastureAnimal>,
+    pub predators: Vec<WildPredator>,
+    pub birds: Vec<SoaringBird>,
+    pub smoke_puffs: Vec<SmokePuff>,
+    pub water_ripples: Vec<WaterRipple>,
+    pub smoke_spawn_accum: f32,
+    pub ripple_spawn_accum: f32,
+    pub last_pasture_count: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Person {
     pub id: PersonId,
@@ -2320,6 +2416,8 @@ pub struct Person {
     pub walk_path: Vec<(u16, u16)>,
     #[serde(default)]
     pub carrying: CarryKind,
+    #[serde(skip)]
+    pub vis: PersonVisState,
     pub culture_id: CultureId,
     pub faith_id: Option<FaithId>,
 
@@ -3894,6 +3992,8 @@ pub struct DeerHerd {
     #[serde(default)]
     pub prev_tile: (u16, u16),
     pub count: u8,
+    #[serde(skip)]
+    pub vis: DeerVisState,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

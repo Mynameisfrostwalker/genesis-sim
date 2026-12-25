@@ -114,6 +114,9 @@ pub struct SimWorld {
     /// Ephemeral visual-only event scenes rendered at 1x–5x (excluded from `state_hash()` & saves).
     #[serde(skip)]
     pub active_scenes: Vec<VisualScene>,
+    /// Ephemeral living wildlife, birds, livestock, smoke & water ripples (excluded from `state_hash()` & saves).
+    #[serde(skip)]
+    pub ambient_life: AmbientWorldLife,
 
     // Single-Source-of-Truth Feudal & Social Graphs
     pub titles: Vec<Title>,
@@ -311,9 +314,6 @@ impl SimWorld {
     /// Never called at `10x–100x` and NEVER perturbs `SimRng`, guaranteeing bit-exact `1x` vs `100x` determinism.
     pub fn step_subtick_visual(&mut self) {
         // Sync prev_tile -> tile for discrete movers so subtick_alpha cycling never rubber-bands.
-        for d in &mut self.deer_herds {
-            d.prev_tile = d.tile;
-        }
         for a in &mut self.armies {
             if a.active {
                 a.prev_tile = a.tile;
@@ -330,6 +330,36 @@ impl SimWorld {
             scene.ttl_subticks = scene.ttl_subticks.saturating_sub(1);
         }
         self.active_scenes.retain(|s| s.ttl_subticks > 0);
+    }
+
+    /// Advances continuous 60-FPS organic villager steering, roaming wildlife (deer, pasture livestock,
+    /// forest wolves), soaring birds, rising smoke puffs, and water ripples at `1x–5x`.
+    /// Purely visual — NEVER mutates `world.rng`, `state_hash()`, or save files!
+    pub fn step_visual_kinematics(&mut self, dt_secs: f32, speed_mult: f32) {
+        let dt = dt_secs.clamp(0.0, 0.1);
+        if dt <= 0.0 {
+            return;
+        }
+        crate::people::step_visual_kinematics(self, dt, speed_mult);
+        crate::climate::step_wildlife_visual(self, dt, speed_mult);
+    }
+
+    /// Snaps all ephemeral visual coordinates to authoritative tile centers (used at `10x–100x`).
+    pub fn snap_visual_kinematics(&mut self) {
+        for p in &mut self.people {
+            p.vis.x = p.tile.0 as f32 + 0.5 + p.vis.lane_ox;
+            p.vis.y = p.tile.1 as f32 + 0.5 + p.vis.lane_oy;
+            p.vis.initialized = true;
+            p.vis.waypoints.clear();
+            p.vis.pause_secs = 0.0;
+        }
+        for d in &mut self.deer_herds {
+            d.vis.x = d.tile.0 as f32 + 0.5;
+            d.vis.y = d.tile.1 as f32 + 0.5;
+            d.vis.target_x = d.vis.x;
+            d.vis.target_y = d.vis.y;
+            d.vis.initialized = true;
+        }
     }
 
     /// Pushes an ephemeral visual-only scene (capped at 64 concurrent scenes for frame-time safety).

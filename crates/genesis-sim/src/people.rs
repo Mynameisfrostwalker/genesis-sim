@@ -60,8 +60,44 @@ pub fn is_walkable_villager_tile(world: &SimWorld, x: u16, y: u16) -> bool {
     !matches!(wall, WallKind::TimberPalisade | WallKind::StoneWall)
 }
 
-/// Bounded deterministic 4-neighbor BFS pathfinder for local street/town walking
-/// (respects solid walls, routes through `Gatehouse` tiles, never touches `SimRng`).
+/// Deterministic lightweight integer hash for visual-only movement/wildlife steering
+/// (NEVER reads or mutates `world.rng`, preserving bit-exact `1x` vs `100x` determinism).
+#[inline]
+pub fn vis_hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    x
+}
+
+#[inline]
+fn vis_rand_01(seed: u32) -> f32 {
+    ((vis_hash_u32(seed) & 0x00FF_FFFF) as f32) / (0x0100_0000 as f32)
+}
+
+/// Checks whether a straight line in continuous tile space stays strictly on walkable land tiles
+/// (prevents string-pulling from cutting through water, mountains, or solid walls).
+fn has_walkable_los(world: &SimWorld, a: (u16, u16), b: (u16, u16)) -> bool {
+    let dx = b.0 as f32 - a.0 as f32;
+    let dy = b.1 as f32 - a.1 as f32;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let steps = (dist * 2.5).ceil().max(1.0) as i32;
+    for i in 1..steps {
+        let t = i as f32 / steps as f32;
+        let sx = (a.0 as f32 + 0.5 + dx * t).floor() as i32;
+        let sy = (a.1 as f32 + 0.5 + dy * t).floor() as i32;
+        if !world.in_bounds(sx, sy) || !is_walkable_villager_tile(world, sx as u16, sy as u16) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Bounded deterministic 8-neighbor diagonal BFS pathfinder with corner-cutting protection
+/// and line-of-sight string-pulling so villagers walk naturally in diagonals/curves rather than
+/// robotic orthogonal L-shapes. Never touches `SimRng`.
 pub fn compute_local_walk_path(
     world: &SimWorld,
     start: (u16, u16),
@@ -74,6 +110,10 @@ pub fn compute_local_walk_path(
     if start.0.abs_diff(goal.0) + start.1.abs_diff(goal.1) > max_radius {
         return Vec::new();
     }
+    // Fast direct diagonal line-of-sight shortcut for open clearings & meadows!
+    if start.0.abs_diff(goal.0).max(start.1.abs_diff(goal.1)) <= 10 && has_walkable_los(world, start, goal) {
+        return vec![goal];
+    }
     let mut queue = VecDeque::new();
     let mut came_from: BTreeMap<(u16, u16), (u16, u16)> = BTreeMap::new();
     let mut visited: BTreeSet<(u16, u16)> = BTreeSet::new();
@@ -82,17 +122,20 @@ pub fn compute_local_walk_path(
 
     let mut found = false;
     let mut expanded = 0usize;
+    const DIRS: [(i32, i32); 8] = [
+        (1, 0), (-1, 0), (0, 1), (0, -1),
+        (1, 1), (-1, 1), (-1, -1), (1, -1),
+    ];
     while let Some(cur) = queue.pop_front() {
         if cur == goal {
             found = true;
             break;
         }
         expanded += 1;
-        if expanded > 220 {
+        if expanded > 280 {
             break;
         }
-        let dirs: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-        for (dx, dy) in dirs {
+        for (dx, dy) in DIRS {
             let nx = cur.0 as i32 + dx;
             let ny = cur.1 as i32 + dy;
             if !world.in_bounds(nx, ny) {
@@ -105,6 +148,18 @@ pub fn compute_local_walk_path(
             if visited.contains(&nt) || !is_walkable_villager_tile(world, nt.0, nt.1) {
                 continue;
             }
+            // Prevent diagonal corner-cutting through solid wall corners or rivers!
+            if dx != 0 && dy != 0 {
+                let ax = (cur.0 as i32 + dx) as u16;
+                let ay = cur.1;
+                let bx = cur.0;
+                let by = (cur.1 as i32 + dy) as u16;
+                if !is_walkable_villager_tile(world, ax, ay)
+                    || !is_walkable_villager_tile(world, bx, by)
+                {
+                    continue;
+                }
+            }
             visited.insert(nt);
             came_from.insert(nt, cur);
             queue.push_back(nt);
@@ -114,17 +169,438 @@ pub fn compute_local_walk_path(
     if !found {
         return Vec::new();
     }
-    let mut path = Vec::new();
+    let mut raw = Vec::new();
     let mut cur = goal;
     while cur != start {
-        path.push(cur);
+        raw.push(cur);
         match came_from.get(&cur) {
             Some(&prev) => cur = prev,
             None => break,
         }
     }
-    path.reverse();
-    path
+    raw.reverse();
+    if raw.len() <= 2 {
+        return raw;
+    }
+    // String-pulling pass: collapse intermediate jagged steps when straight LoS is clear.
+    let mut smoothed = Vec::with_capacity(raw.len());
+    let mut anchor = start;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let mut furthest = i;
+        let max_look = (i + 6).min(raw.len());
+        for j in (i + 1)..max_look {
+            if has_walkable_los(world, anchor, raw[j]) {
+                furthest = j;
+            }
+        }
+        smoothed.push(raw[furthest]);
+        anchor = raw[furthest];
+        i = furthest + 1;
+    }
+    smoothed
+}
+
+/// Computes a rich, causal Unity-Spark-style live action description for hover tooltips
+/// and the Character Sheet subtitle (e.g., `"Fetching timber for the hut, 8 households have no roof"`).
+pub fn describe_villager_live_action(world: &SimWorld, pid: PersonId) -> String {
+    let Some(p) = world.person(pid) else {
+        return String::new();
+    };
+    let town = world.town(p.home_town);
+    let town_name = town.map(|t| t.name.as_str()).unwrap_or("their home");
+    let phase = world.clock.phase;
+
+    if p.vis.chat_timer > 0.0 {
+        return format!("Chatting with a neighbour in {}, sharing local news", town_name);
+    }
+
+    match &p.activity {
+        ActivityMode::Dead { .. } => "Departed from this world".to_string(),
+        ActivityMode::WildernessExile { banished_from, .. } => {
+            let bn = world
+                .town(*banished_from)
+                .map(|t| t.name.as_str())
+                .unwrap_or("their home");
+            format!("Foraging in exile, banished from {}", bn)
+        }
+        ActivityMode::Imprisoned { .. } => "Held under lock and key".to_string(),
+        ActivityMode::AtSea { .. } => "Sailing across open waters".to_string(),
+        ActivityMode::InArmy { .. } => "Marching under the realm banner".to_string(),
+        ActivityMode::InFieldMission { mission } => {
+            if mission.camped_tonight {
+                "Resting by a field campfire for the night".to_string()
+            } else {
+                format!("{:?} far from {}", mission.kind, town_name)
+            }
+        }
+        ActivityMode::InTown { task } => {
+            let active_sc = world
+                .scaffolds
+                .iter()
+                .find(|s| s.town_id == p.home_town && s.progress < 100 && !s.is_wall);
+            let homeless = town
+                .map(|t| {
+                    let living = t.residents.iter().filter(|&&id| world.person(id).is_some_and(|rp| rp.alive)).count();
+                    let homes = t.buildings.iter().filter(|&&bid| {
+                        world.buildings.get(bid.index()).is_some_and(|b| b.kind == BuildingKind::Dwelling && b.abandoned_years == 0)
+                    }).count();
+                    (living / 3).saturating_sub(homes)
+                })
+                .unwrap_or(0);
+
+            match task {
+                TownTask::Sleeping => {
+                    if phase == DayPhase::Night {
+                        if homeless > 0 {
+                            "Sleeping by the campfire, because night has fallen".to_string()
+                        } else {
+                            "Sleeping soundly indoors, because night has fallen".to_string()
+                        }
+                    } else {
+                        "Resting to recover strength".to_string()
+                    }
+                }
+                TownTask::Playing => {
+                    if p.vis.pause_secs > 0.0 {
+                        "Playing tag in the meadow with friends".to_string()
+                    } else {
+                        "Roaming the outskirts to play and explore".to_string()
+                    }
+                }
+                TownTask::ChoppingWood => {
+                    if let Some(sc) = active_sc {
+                        format!(
+                            "Chopping wood for the {}, {} needs timber",
+                            sc.kind.label().to_lowercase(),
+                            town_name
+                        )
+                    } else if homeless > 0 {
+                        format!(
+                            "Chopping wood, {} {} no roof yet",
+                            homeless,
+                            if homeless == 1 { "household has" } else { "households have" }
+                        )
+                    } else {
+                        format!("Chopping wood, {} needs timber for new builds", town_name)
+                    }
+                }
+                TownTask::Foraging => {
+                    if town.is_some_and(|t| t.granary_food < 30) {
+                        format!("Foraging berries & roots, {}'s larder runs thin", town_name)
+                    } else {
+                        "Foraging herbs and berries along the woodline".to_string()
+                    }
+                }
+                TownTask::Fishing => "Casting nets along the shore".to_string(),
+                TownTask::Hauling => {
+                    if let Some(sc) = active_sc {
+                        let mat = match p.carrying {
+                            CarryKind::Stone => "stone",
+                            CarryKind::Grain => "grain",
+                            _ => "timber",
+                        };
+                        if homeless > 0 {
+                            format!(
+                                "Fetching {} for the {}, {} {} no roof",
+                                mat,
+                                sc.kind.label().to_lowercase(),
+                                homeless,
+                                if homeless == 1 { "household has" } else { "households have" }
+                            )
+                        } else {
+                            format!(
+                                "Hauling {} to the {} scaffold ({}%)",
+                                mat,
+                                sc.kind.label().to_lowercase(),
+                                sc.progress
+                            )
+                        }
+                    } else {
+                        format!("Hauling supplies across {}", town_name)
+                    }
+                }
+                TownTask::InspectingEstate(bid) => {
+                    let b_lbl = world
+                        .buildings
+                        .get(bid.index())
+                        .map(|b| b.kind.label().to_lowercase())
+                        .unwrap_or_else(|| "holding".to_string());
+                    format!(
+                        "Inspecting their {} (on the way), because a landlord sees to what they own",
+                        b_lbl
+                    )
+                }
+                TownTask::Inspecting => {
+                    "Inspecting local works, because a landlord sees to what they own".to_string()
+                }
+                TownTask::Exploring => "Scouting the surrounding wilderness for clearings & water".to_string(),
+                TownTask::Patrolling => "Patrolling the town perimeter to keep watch".to_string(),
+                TownTask::Trading => "Bartering goods in the market square".to_string(),
+                TownTask::Governing => format!("Governing {}, tending to realm affairs", town_name),
+                TownTask::TrainingAtArms => "Training at arms near the watchtower".to_string(),
+                TownTask::Studying => "Studying old scrolls and ledgers".to_string(),
+                TownTask::Feasting => "Feasting beside the great hall hearth".to_string(),
+                TownTask::Preaching => "Preaching to the gathered townsfolk".to_string(),
+                TownTask::Socializing => format!("Socializing with neighbours in {}", town_name),
+                TownTask::Working(bid) => {
+                    if let Some(b) = world.buildings.get(bid.index()) {
+                        match b.kind {
+                            BuildingKind::FarmPlot => {
+                                if town.is_some_and(|t| t.granary_food < 40) {
+                                    format!("Tending the wheat fields, {} needs harvest stores", town_name)
+                                } else {
+                                    "Tending the outer wheat fields".to_string()
+                                }
+                            }
+                            BuildingKind::Pasture => "Tending the flocks in the pasture".to_string(),
+                            BuildingKind::Smithy => "Forging tools and arms at the smithy".to_string(),
+                            BuildingKind::Weaver => "Spinning wool and cloth at the loom".to_string(),
+                            BuildingKind::Windmill => "Grinding grain at the mill".to_string(),
+                            BuildingKind::Kiln => "Firing clay pots and bricks at the kiln".to_string(),
+                            BuildingKind::Library => "Copying chronicles in the library".to_string(),
+                            BuildingKind::Apothecary => "Brewing remedies at the apothecary".to_string(),
+                            BuildingKind::Guardhouse => "Standing watch over the gatehouse".to_string(),
+                            BuildingKind::Market => "Weighing coin and goods at the market".to_string(),
+                            BuildingKind::Tavern => "Tending the hearth at the tavern".to_string(),
+                            BuildingKind::Dock => "Mending nets and crates on the pier".to_string(),
+                            BuildingKind::Temple => "Tending candles at the temple".to_string(),
+                            _ => format!("Working at the {} in {}", b.kind.label().to_lowercase(), town_name),
+                        }
+                    } else if let Some(sc) = active_sc {
+                        format!(
+                            "Raising the {} ({}%), because families need shelter",
+                            sc.kind.label().to_lowercase(),
+                            sc.progress
+                        )
+                    } else {
+                        task.describe().to_string()
+                    }
+                }
+                TownTask::Idle => {
+                    if phase == DayPhase::Dusk || phase == DayPhase::Night {
+                        "Warming by the campfire, because evening has fallen".to_string()
+                    } else {
+                        task.describe().to_string()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Smooth 60-FPS continuous floating-point villager steering at `1x–5x`.
+/// Speed is naturally paced (~0.95 tiles/sec at `1x`, varied by age & load), with diagonal
+/// curved waypoints, lane offsets, 1.8–4.5s work/forage pauses, neighbor chats, and dusk
+/// campfire gathering. Strictly enforces `is_walkable_villager_tile` and NEVER touches `SimRng`.
+pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f32) {
+    let people_len = world.people.len();
+    let phase = world.clock.phase;
+    let salt = (world.clock.total_phases as u32).wrapping_add(world.clock.total_days.wrapping_mul(17));
+    let dt = (dt_secs * speed_mult.clamp(0.5, 4.0)).clamp(0.0, 0.25);
+
+    // Pre-collect nearby town centers & campfire positions for O(1) dusk gathering
+    let town_centers: Vec<(u16, u16)> = world.towns.iter().map(|t| t.center).collect();
+    let town_under_siege: Vec<bool> = world.towns.iter().map(|t| t.under_siege.is_some()).collect();
+
+    for idx in 0..people_len {
+        let (alive, pid, age, role, carrying, cur_tile, home_town, activity_task, is_field) = {
+            let p = &world.people[idx];
+            let task_opt = match p.activity {
+                ActivityMode::InTown { task } => Some(task),
+                _ => None,
+            };
+            let in_field = matches!(p.activity, ActivityMode::InFieldMission { .. });
+            (
+                p.alive,
+                p.id,
+                p.age,
+                p.role,
+                p.carrying,
+                p.tile,
+                p.home_town,
+                task_opt,
+                in_field,
+            )
+        };
+        if !alive || (activity_task.is_none() && !is_field) {
+            continue;
+        }
+
+        // Initialize visual position & deterministic lane offset (`±0.22` tile) once
+        if !world.people[idx].vis.initialized {
+            let h1 = vis_rand_01(pid.0.wrapping_mul(2654435761) ^ 0xA1B2);
+            let h2 = vis_rand_01(pid.0.wrapping_mul(1597334677) ^ 0xC3D4);
+            let ox = (h1 - 0.5) * 0.44;
+            let oy = (h2 - 0.5) * 0.44;
+            world.people[idx].vis.lane_ox = ox;
+            world.people[idx].vis.lane_oy = oy;
+            world.people[idx].vis.x = cur_tile.0 as f32 + 0.5 + ox;
+            world.people[idx].vis.y = cur_tile.1 as f32 + 0.5 + oy;
+            world.people[idx].vis.initialized = true;
+            world.people[idx].vis.pause_secs = h1 * 1.4;
+        }
+
+        // Snap cleanly if authoritatively teleported > 5 tiles away (e.g., emigration / load)
+        let dx_auth = (cur_tile.0 as f32 + 0.5) - world.people[idx].vis.x;
+        let dy_auth = (cur_tile.1 as f32 + 0.5) - world.people[idx].vis.y;
+        if dx_auth * dx_auth + dy_auth * dy_auth > 25.0 {
+            let ox = world.people[idx].vis.lane_ox;
+            let oy = world.people[idx].vis.lane_oy;
+            world.people[idx].vis.x = cur_tile.0 as f32 + 0.5 + ox;
+            world.people[idx].vis.y = cur_tile.1 as f32 + 0.5 + oy;
+            world.people[idx].vis.waypoints.clear();
+        }
+
+        if world.people[idx].vis.chat_timer > 0.0 {
+            world.people[idx].vis.chat_timer = (world.people[idx].vis.chat_timer - dt).max(0.0);
+        }
+        if world.people[idx].vis.pause_secs > 0.0 {
+            world.people[idx].vis.pause_secs = (world.people[idx].vis.pause_secs - dt).max(0.0);
+            // Gentle in-place idle/work breathing motion while chopping/foraging/chatting
+            if matches!(
+                activity_task,
+                Some(TownTask::ChoppingWood | TownTask::Hauling | TownTask::Foraging | TownTask::Working(_))
+            ) {
+                world.people[idx].vis.bob_phase += dt * 4.2;
+            }
+            continue;
+        }
+
+        let town_center = town_centers.get(home_town.index()).copied().unwrap_or(cur_tile);
+        let under_siege = town_under_siege.get(home_town.index()).copied().unwrap_or(false);
+
+        // If no smooth waypoints left, pick an organic next waypoint based on schedule & task
+        if world.people[idx].vis.waypoints.is_empty() {
+            let mut next_tile: Option<(u16, u16)> = world.people[idx]
+                .walk_target
+                .filter(|&g| g != cur_tile && is_walkable_villager_tile(world, g.0, g.1));
+
+            if next_tile.is_none() && !under_siege {
+                if let Some(task) = activity_task {
+                    if phase == DayPhase::Night || phase == DayPhase::Dusk && (pid.0 % 3 == 0) {
+                        // Gather in a loose cozy ring around the town hearth/campfire at night!
+                        let angle = vis_rand_01(pid.0.wrapping_mul(7919) ^ salt) * std::f32::consts::TAU;
+                        let rad = 1.2 + vis_rand_01(pid.0.wrapping_mul(4217)) * 1.4;
+                        let gx = (town_center.0 as f32 + angle.cos() * rad).round().clamp(0.0, (world.width - 1) as f32) as u16;
+                        let gy = (town_center.1 as f32 + angle.sin() * rad).round().clamp(0.0, (world.height - 1) as f32) as u16;
+                        if is_walkable_villager_tile(world, gx, gy) && (gx, gy) != cur_tile {
+                            next_tile = Some((gx, gy));
+                        }
+                    } else {
+                        next_tile = next_subtick_errand_tile(
+                            world,
+                            pid,
+                            role,
+                            task,
+                            cur_tile,
+                            town_center,
+                            salt.wrapping_add(pid.0.wrapping_mul(13)) as usize,
+                        );
+                    }
+                }
+            }
+
+            if let Some(goal) = next_tile {
+                let path = compute_local_walk_path(world, cur_tile, goal, 24);
+                let ox = world.people[idx].vis.lane_ox;
+                let oy = world.people[idx].vis.lane_oy;
+                if !path.is_empty() {
+                    world.people[idx].vis.waypoints = path
+                        .into_iter()
+                        .map(|(px, py)| (px as f32 + 0.5 + ox, py as f32 + 0.5 + oy))
+                        .collect();
+                    world.people[idx].walk_target = Some(goal);
+                } else {
+                    world.people[idx].vis.pause_secs =
+                        1.5 + vis_rand_01(pid.0.wrapping_mul(313) ^ salt) * 2.0;
+                }
+            } else {
+                world.people[idx].vis.pause_secs =
+                    2.0 + vis_rand_01(pid.0.wrapping_mul(997) ^ salt) * 2.5;
+            }
+            continue;
+        }
+
+        // Compute natural varied human speed (tiles/sec at 1x)
+        let base_speed = if matches!(activity_task, Some(TownTask::Playing)) || age < 16 {
+            1.28 // Children dart & play
+        } else if carrying != CarryKind::None || matches!(activity_task, Some(TownTask::Hauling)) {
+            0.70 // Heavy timber/stone/grain haulers walk steadily
+        } else if age >= 60 {
+            0.66 // Elders stroll calmly
+        } else if is_field {
+            1.15 // Scouts & field travelers stride briskly
+        } else {
+            0.94 // Natural adult walking pace (NOT 3.4 tiles/sec robots!)
+        };
+        let step_dist = base_speed * dt;
+        let (tx_f, ty_f) = world.people[idx].vis.waypoints[0];
+        let cur_x = world.people[idx].vis.x;
+        let cur_y = world.people[idx].vis.y;
+        let vx = tx_f - cur_x;
+        let vy = ty_f - cur_y;
+        let dist = (vx * vx + vy * vy).sqrt();
+
+        if dist <= step_dist.max(0.05) {
+            // Arrived at waypoint
+            let gx = tx_f.floor().clamp(0.0, (world.width - 1) as f32) as u16;
+            let gy = ty_f.floor().clamp(0.0, (world.height - 1) as f32) as u16;
+            let siege_ok = !under_siege
+                || (gx.abs_diff(town_center.0) <= 4 && gy.abs_diff(town_center.1) <= 4);
+            if is_walkable_villager_tile(world, gx, gy) && siege_ok {
+                world.people[idx].vis.x = tx_f;
+                world.people[idx].vis.y = ty_f;
+                world.people[idx].tile = (gx, gy);
+                world.people[idx].prev_tile = (gx, gy);
+            }
+            world.people[idx].vis.waypoints.remove(0);
+            if world.people[idx].vis.waypoints.is_empty() {
+                world.people[idx].walk_target = None;
+                // Natural 1.8–4.5s pause at trees, scaffolds, fields, wells, or hearths!
+                let p_hash = vis_rand_01(pid.0.wrapping_mul(1999) ^ salt ^ (gx as u32 * 31 + gy as u32));
+                world.people[idx].vis.pause_secs = if phase == DayPhase::Night {
+                    3.2 + p_hash * 3.0
+                } else {
+                    1.6 + p_hash * 2.8
+                };
+                // Brief organic chat chance when pausing near another living villager
+                if phase != DayPhase::Night && p_hash > 0.72 {
+                    let near_other = world.people.iter().enumerate().any(|(oi, op)| {
+                        oi != idx
+                            && op.alive
+                            && op.home_town == home_town
+                            && (op.tile.0.abs_diff(gx) <= 1 && op.tile.1.abs_diff(gy) <= 1)
+                    });
+                    if near_other {
+                        world.people[idx].vis.chat_timer = 2.4;
+                    }
+                }
+            }
+        } else {
+            let nx = cur_x + (vx / dist) * step_dist;
+            let ny = cur_y + (vy / dist) * step_dist;
+            let ntx = nx.floor().clamp(0.0, (world.width - 1) as f32) as u16;
+            let nty = ny.floor().clamp(0.0, (world.height - 1) as f32) as u16;
+            let siege_ok = !under_siege
+                || (ntx.abs_diff(town_center.0) <= 4 && nty.abs_diff(town_center.1) <= 4);
+            if is_walkable_villager_tile(world, ntx, nty) && siege_ok {
+                world.people[idx].vis.x = nx;
+                world.people[idx].vis.y = ny;
+                world.people[idx].vis.facing_left = vx < -0.02;
+                world.people[idx].vis.bob_phase += dt * base_speed * 6.5;
+                if (ntx, nty) != cur_tile {
+                    world.people[idx].prev_tile = cur_tile;
+                    world.people[idx].tile = (ntx, nty);
+                }
+            } else {
+                // Hard barrier safety: never step on water or walls!
+                world.people[idx].vis.waypoints.clear();
+                world.people[idx].walk_target = None;
+                world.people[idx].vis.pause_secs = 0.8;
+            }
+        }
+    }
 }
 
 /// Records authentic Year-1+ first-ever terrain discoveries into `world.discovered_terrains`
@@ -273,114 +749,31 @@ fn next_subtick_errand_tile(
     }
 }
 
-/// Visual-only subtick walking step invoked from `SimWorld::step_subtick_visual()` at `1x–5x`.
-/// Strictly deterministic, NEVER touches `world.rng`, enforces `is_walkable_villager_tile`
-/// (zero water/river/wall standing!), records `prev_tile` for smooth sprite interpolation,
-/// and assigns continuous RNG-free local errands on arrival during `Dawn`/`Day`/`Dusk`.
+/// Visual-only subtick bookkeeping invoked from `SimWorld::step_subtick_visual()` at `1x–5x`.
+/// Strictly deterministic, NEVER touches `world.rng`. Smooth 60-FPS steering now runs inside
+/// `step_visual_kinematics()`, so this only gently records road wear along walked tiles and
+/// prevents discrete tile rubber-banding when `walk_target` updates.
 pub fn step_subtick_walking(world: &mut SimWorld) {
     let people_len = world.people.len();
     let total_tiles = (world.width as usize) * (world.height as usize);
-    let phase = world.clock.phase;
-    let salt = (world.clock.total_phases as usize).wrapping_add(world.clock.total_days as usize * 3);
-
+    if total_tiles != world.road_wear.len() {
+        return;
+    }
     for idx in 0..people_len {
-        let (alive, pid, role, cur_tile, has_path, target_opt, home_town, town_task_opt, is_field) = {
-            let p = &world.people[idx];
-            let task_opt = match p.activity {
-                ActivityMode::InTown { task } => Some(task),
-                _ => None,
-            };
-            let in_field = matches!(p.activity, ActivityMode::InFieldMission { .. });
-            (
-                p.alive,
-                p.id,
-                p.role,
-                p.tile,
-                !p.walk_path.is_empty(),
-                p.walk_target,
-                p.home_town,
-                task_opt,
-                in_field,
-            )
-        };
-        if !alive || (town_task_opt.is_none() && !is_field) {
-            world.people[idx].prev_tile = cur_tile;
+        let p = &world.people[idx];
+        if !p.alive || !matches!(p.activity, ActivityMode::InTown { .. }) {
             continue;
         }
-        world.people[idx].prev_tile = cur_tile;
-
-        let under_siege = world
-            .town(home_town)
-            .is_some_and(|tw| tw.under_siege.is_some());
-        let town_center = world.town(home_town).map(|tw| tw.center).unwrap_or(cur_tile);
-
-        if !has_path {
-            if let Some(goal) = target_opt {
-                if goal != cur_tile {
-                    let path = compute_local_walk_path(world, cur_tile, goal, 24);
-                    if !path.is_empty() {
-                        world.people[idx].walk_path = path;
-                    } else {
-                        world.people[idx].walk_target = None;
-                        continue;
-                    }
-                } else {
-                    world.people[idx].walk_target = None;
-                }
+        let tile = p.tile;
+        let tidx = world.tile_idx(tile.0, tile.1);
+        let is_farm = world.tiles[tidx]
+            .building
+            .and_then(|bid| world.buildings.get(bid.index()))
+            .is_some_and(|b| matches!(b.kind, BuildingKind::FarmPlot | BuildingKind::Pasture));
+        if !is_farm && world.road_wear[tidx] < 200 {
+            if (world.clock.total_phases as usize + idx) % 4 == 0 {
+                world.road_wear[tidx] = world.road_wear[tidx].saturating_add(1);
             }
-            // Assign next continuous local errand during active hours (`Dawn`/`Day`/`Dusk`)
-            if world.people[idx].walk_path.is_empty() && !under_siege && phase != DayPhase::Night {
-                if let Some(task) = town_task_opt {
-                    let stagger = (pid.0 as usize + salt) % 3 == 0;
-                    if stagger {
-                        if let Some(next_goal) = next_subtick_errand_tile(
-                            world,
-                            pid,
-                            role,
-                            task,
-                            cur_tile,
-                            town_center,
-                            salt,
-                        ) {
-                            if next_goal != cur_tile {
-                                world.people[idx].walk_target = Some(next_goal);
-                                let path = compute_local_walk_path(world, cur_tile, next_goal, 20);
-                                if !path.is_empty() {
-                                    world.people[idx].walk_path = path;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if world.people[idx].walk_path.is_empty() {
-                continue;
-            }
-        }
-
-        let next = world.people[idx].walk_path[0];
-        let siege_ok = !under_siege
-            || (next.0.abs_diff(town_center.0) <= 3 && next.1.abs_diff(town_center.1) <= 3);
-        if is_walkable_villager_tile(world, next.0, next.1) && siege_ok {
-            world.people[idx].walk_path.remove(0);
-            world.people[idx].tile = next;
-            if world.people[idx].walk_path.is_empty() {
-                world.people[idx].walk_target = None;
-            }
-            // Gently record road wear on non-farm tiles so worn dirt tracks emerge organically
-            let tidx = world.tile_idx(next.0, next.1);
-            if tidx < world.road_wear.len() && total_tiles == world.road_wear.len() {
-                let is_farm = world.tiles[tidx]
-                    .building
-                    .and_then(|bid| world.buildings.get(bid.index()))
-                    .is_some_and(|b| matches!(b.kind, BuildingKind::FarmPlot | BuildingKind::Pasture));
-                if !is_farm {
-                    world.road_wear[tidx] = world.road_wear[tidx].saturating_add(1);
-                }
-            }
-        } else {
-            world.people[idx].walk_path.clear();
-            world.people[idx].walk_target = None;
         }
     }
 }

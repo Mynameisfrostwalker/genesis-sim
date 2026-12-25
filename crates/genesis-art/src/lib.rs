@@ -469,6 +469,7 @@ mod tests {
                 walk_target: None,
                 walk_path: Vec::new(),
                 carrying: CarryKind::None,
+                vis: Default::default(),
                 culture_id: CultureId::new(0),
                 faith_id: Some(FaithId::new(0)),
                 role: SocialRole::Ruler {
@@ -540,6 +541,7 @@ mod tests {
                 walk_target: None,
                 walk_path: Vec::new(),
                 carrying: CarryKind::Scroll,
+                vis: Default::default(),
                 culture_id: CultureId::new(0),
                 faith_id: Some(FaithId::new(0)),
                 role: SocialRole::Clergy {
@@ -612,6 +614,7 @@ mod tests {
                 walk_target: None,
                 walk_path: Vec::new(),
                 carrying: CarryKind::Grain,
+                vis: Default::default(),
                 culture_id: CultureId::new(0),
                 faith_id: None,
                 role: SocialRole::Child,
@@ -681,6 +684,7 @@ mod tests {
                 walk_target: None,
                 walk_path: Vec::new(),
                 carrying: CarryKind::Timber,
+                vis: Default::default(),
                 culture_id: CultureId::new(0),
                 faith_id: Some(FaithId::new(0)),
                 role: SocialRole::Burgher {
@@ -888,7 +892,9 @@ mod tests {
                 tile: (10, 22),
                 prev_tile: (10, 22),
                 count: 3,
+                vis: Default::default(),
             }],
+            ambient_life: Default::default(),
             titles,
             towns,
             people,

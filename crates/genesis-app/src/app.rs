@@ -530,7 +530,14 @@ impl GenesisApp {
         let prev_alert_id = self.world.auto_slow_alert.as_ref().map(|a| a.chronicle_id);
 
         if matches!(self.speed, SimSpeed::X1 | SimSpeed::X2 | SimSpeed::X5) {
-            // 4 visual sub-ticks per DayPhase for fluid street-level walking & scene FX
+            let speed_mult = match self.speed {
+                SimSpeed::X1 => 1.0,
+                SimSpeed::X2 => 1.85,
+                SimSpeed::X5 => 3.4,
+                _ => 1.0,
+            };
+            self.world.step_visual_kinematics(dt_secs as f32, speed_mult);
+            // 4 visual sub-ticks per DayPhase for road wear & discrete scene FX
             self.subtick_accum = (self.subtick_accum + dt_secs * rate * 4.0).min(16.0);
             while self.subtick_accum >= 1.0 {
                 self.subtick_accum -= 1.0;
@@ -563,7 +570,8 @@ impl GenesisApp {
             }
             self.subtick_alpha = (self.subtick_accum as f32).clamp(0.0, 1.0);
         } else {
-            // 10x-100x: skip sub-ticks completely for pure high-speed LOD simulation
+            // 10x-100x: skip sub-ticks & continuous steering for pure high-speed LOD simulation
+            self.world.snap_visual_kinematics();
             self.subtick_accum = 0.0;
             self.subtick_alpha = 1.0;
             self.phase_accum = (self.phase_accum + dt_secs * rate).min(256.0);
@@ -784,7 +792,11 @@ impl GenesisApp {
             if !p.alive || matches!(p.activity, ActivityMode::Dead { .. }) {
                 continue;
             }
-            let (wx, wy) = self.interp_tile_pos(p.prev_tile, p.tile);
+            let (wx, wy) = if p.vis.initialized {
+                (p.vis.x, p.vis.y)
+            } else {
+                self.interp_tile_pos(p.prev_tile, p.tile)
+            };
             let sp = self.world_to_screen(wx, wy);
             if !self.world_canvas_rect.expand(32.0).contains(sp) {
                 continue;

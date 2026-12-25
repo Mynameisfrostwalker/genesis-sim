@@ -1978,9 +1978,10 @@ fn material_cost(kind: BuildingKind, tier: u8) -> (u16, u16) {
     }
 }
 
-/// Concentric organic sprawl placement:
-/// - Inner homes & civic workshops strictly inside urban core (`r = 2..=6`, keeping center plaza clean!)
-/// - Outer farms & pastures strictly outside inner walls (`r = 5..=12`, preferring fertile plains!)
+/// Concentric organic sprawl placement (no rigid brick/square stamps!):
+/// - Inner homes & civic workshops sit in breathing lanes around the cobble square (`r = 2..=7`),
+///   strongly preferring tiles with open grass/dirt neighbors and natural deterministic jitter.
+/// - Outer farms & pastures form irregular fertile pockets (`r = 4..=12`) hugging rivers/meadows.
 fn find_build_tile_for_kind(
     world: &SimWorld,
     town_id: TownId,
@@ -1989,11 +1990,10 @@ fn find_build_tile_for_kind(
     let town = world.town(town_id)?;
     let center = town.center;
     let land_id = town.landmass_id;
-    let (r_min, r_max) = match kind {
-        BuildingKind::FarmPlot | BuildingKind::Pasture => (5i32, 12i32),
-        _ => (2i32, 6i32),
-    };
-    // O(active): pre-collect ONLY this town's active scaffold tiles instead of scanning ALL historical scaffolds!
+    let is_rural = matches!(kind, BuildingKind::FarmPlot | BuildingKind::Pasture);
+    let (r_min, r_max) = if is_rural { (4i32, 12i32) } else { (2i32, 7i32) };
+
+    // O(active): pre-collect ONLY this town's active scaffold tiles
     let active_sc_tiles: Vec<(u16, u16)> = town
         .scaffolds
         .iter()
@@ -2007,11 +2007,30 @@ fn find_build_tile_for_kind(
             })
         })
         .collect();
-    let mut best_farm: Option<(i32, (u16, u16))> = None;
+
+    let count_open_cardinal = |ux: u16, uy: u16| -> i32 {
+        let mut open = 0i32;
+        for (ox, oy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let ax = ux as i32 + ox;
+            let ay = uy as i32 + oy;
+            if world.in_bounds(ax, ay) {
+                let at = world.tile(ax as u16, ay as u16);
+                if at.building.is_none() && crate::topology::is_passable_on_foot(world, ax as u16, ay as u16) {
+                    open += 1;
+                }
+            }
+        }
+        open
+    };
+
+    let mut best: Option<(i32, (u16, u16))> = None;
+    let seed_salt = (town_id.0.wrapping_mul(131)) ^ (world.buildings.len() as u32 * 37) ^ (kind as u32 * 97);
+
     for r in r_min..=r_max {
         for dy in -r..=r {
             for dx in -r..=r {
-                if dx.abs() != r && dy.abs() != r {
+                let cheb = dx.abs().max(dy.abs());
+                if cheb != r {
                     continue;
                 }
                 let nx = center.0 as i32 + dx;
@@ -2021,31 +2040,48 @@ fn find_build_tile_for_kind(
                 }
                 let (ux, uy) = (nx as u16, ny as u16);
                 let tile = world.tile(ux, uy);
-                if crate::topology::is_passable_on_foot(world, ux, uy)
-                    && (land_id == 0 || crate::topology::landmass_at(world, ux, uy) == land_id)
-                    && tile.building.is_none()
-                    && tile.site.is_none()
-                    && tile.wall == WallKind::None
+                if !crate::topology::is_passable_on_foot(world, ux, uy)
+                    || (land_id != 0 && crate::topology::landmass_at(world, ux, uy) != land_id)
+                    || tile.building.is_some()
+                    || tile.site.is_some()
+                    || tile.wall != WallKind::None
+                    || active_sc_tiles.contains(&(ux, uy))
                 {
-                    if !active_sc_tiles.contains(&(ux, uy)) {
-                        if matches!(kind, BuildingKind::FarmPlot | BuildingKind::Pasture) {
-                            let fert = tile.fertility as i32 - r * 2;
-                            if best_farm.is_none_or(|(bf, _)| fert > bf) {
-                                best_farm = Some((fert, (ux, uy)));
-                            }
-                        } else {
-                            return Some((ux, uy));
-                        }
-                    }
+                    continue;
+                }
+                let jitter = (crate::people::vis_hash_u32(
+                    seed_salt ^ (ux as u32 * 73856093) ^ (uy as u32 * 19349663),
+                ) % 14) as i32;
+                let score = if is_rural {
+                    let near_river = has_adjacent_water_for_farm(world, ux, uy);
+                    let dist_pen = ((dx * dx + dy * dy) as f32).sqrt() as i32 * 3;
+                    tile.fertility as i32 + if near_river { 22 } else { 0 } - dist_pen + jitter
+                } else {
+                    // Strongly prefer organic breathing lanes (2-4 open cardinal neighbors)
+                    // and gentle circular/radial sprawl over rigid square blocks!
+                    let open = count_open_cardinal(ux, uy);
+                    let lane_bonus = match open {
+                        4 => 14,
+                        3 => 22,
+                        2 => 16,
+                        1 => 4,
+                        _ => -18,
+                    };
+                    let radial_dist = ((dx * dx + dy * dy) as f32).sqrt() as i32 * 5;
+                    let road_bonus = if tile.road != RoadTier::None { 8 } else { 0 };
+                    40 + lane_bonus + road_bonus - radial_dist + jitter
+                };
+                if best.is_none_or(|(bs, _)| score > bs) {
+                    best = Some((score, (ux, uy)));
                 }
             }
         }
     }
-    if let Some((_, pos)) = best_farm {
+    if let Some((_, pos)) = best {
         return Some(pos);
     }
-    if !matches!(kind, BuildingKind::FarmPlot | BuildingKind::Pasture) {
-        for r in [1i32, 7, 8, 9] {
+    if !is_rural {
+        for r in [1i32, 8, 9, 10] {
             for dy in -r..=r {
                 for dx in -r..=r {
                     if dx.abs() != r && dy.abs() != r {
@@ -2063,16 +2099,31 @@ fn find_build_tile_for_kind(
                         && tile.building.is_none()
                         && tile.site.is_none()
                         && tile.wall == WallKind::None
+                        && !active_sc_tiles.contains(&(ux, uy))
                     {
-                        if !active_sc_tiles.contains(&(ux, uy)) {
-                            return Some((ux, uy));
-                        }
+                        return Some((ux, uy));
                     }
                 }
             }
         }
     }
     None
+}
+
+fn has_adjacent_water_for_farm(world: &SimWorld, x: u16, y: u16) -> bool {
+    for dy in -2..=2i32 {
+        for dx in -2..=2i32 {
+            let nx = x as i32 + dx;
+            let ny = y as i32 + dy;
+            if world.in_bounds(nx, ny) {
+                let t = world.tile(nx as u16, ny as u16).terrain;
+                if matches!(t, TerrainKind::River | TerrainKind::Lake) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn find_dock_land_tile(world: &SimWorld, town_id: TownId) -> Option<(u16, u16)> {

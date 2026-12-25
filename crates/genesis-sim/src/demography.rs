@@ -722,6 +722,7 @@ pub fn spawn_new_person(
         walk_target: None,
         walk_path: Vec::new(),
         carrying: CarryKind::None,
+        vis: PersonVisState::default(),
         culture_id,
         faith_id,
         role: effective_role,

@@ -1247,19 +1247,21 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
         if let Some(p) = app.world.person(pid) {
             let role = crate::inspector::format_social_role(&app.world, p);
             let act = match &p.activity {
-                genesis_sim::ActivityMode::InTown { task } => task.describe().to_string(),
+                genesis_sim::ActivityMode::InTown { .. } => {
+                    genesis_sim::people::describe_villager_live_action(&app.world, pid)
+                }
                 _ => crate::inspector::describe_activity(&app.world, p),
             };
             let carry_str = match p.carrying {
                 genesis_sim::CarryKind::None => "",
-                genesis_sim::CarryKind::Timber => " | Timber",
-                genesis_sim::CarryKind::Stone => " | Stone",
-                genesis_sim::CarryKind::Grain => " | Grain",
+                genesis_sim::CarryKind::Timber => " | Carrying timber",
+                genesis_sim::CarryKind::Stone => " | Carrying stone",
+                genesis_sim::CarryKind::Grain => " | Carrying grain",
                 genesis_sim::CarryKind::Scroll => " | Dispatch",
                 genesis_sim::CarryKind::Torch => " | Torch",
             };
-            heading = format!("{} (Age {})", app.world.full_name(pid), p.age);
-            subline = format!("{} | {} | {}g | Stress {}/100{}", role, act, p.wealth, p.stress, carry_str);
+            heading = format!("{} · {} (Age {})", app.world.full_name(pid), role, p.age);
+            subline = format!("{}{} | {}g", act, carry_str, p.wealth);
             accent = theme::GOLD_BRIGHT;
         }
     }

@@ -4,9 +4,9 @@
 
 use crate::id::{PersonId, PrayerId, RelicId, TownId};
 use crate::types::{
-    ActivityMode, BloodlineKind, ChronicleCategory, CommandResult, DeerHerd, DivineAspect,
-    FieldMissionKind, GodPower, OpinionModifier, PrayerKind, PrayerRequest, Relic, Season, TechId,
-    Trait, VisualScene, VisualSceneKind, WarOutcome, WeatherKind, MIN_TOWN_SPACING,
+    ActivityMode, BloodlineKind, ChronicleCategory, CommandResult, DeerHerd, DeerVisState,
+    DivineAspect, FieldMissionKind, GodPower, OpinionModifier, PrayerKind, PrayerRequest, Relic,
+    Season, TechId, Trait, VisualScene, VisualSceneKind, WarOutcome, WeatherKind, MIN_TOWN_SPACING,
 };
 use crate::world::SimWorld;
 
@@ -418,6 +418,7 @@ pub fn cast_god_power(
                 tile: land_tile,
                 prev_tile: land_tile,
                 count: 6,
+                vis: DeerVisState::default(),
             });
             if let Some(tid) = resolved_town {
                 if let Some(t) = world.town_mut(tid) {

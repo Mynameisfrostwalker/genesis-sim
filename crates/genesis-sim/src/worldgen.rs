@@ -140,6 +140,7 @@ pub fn generate_world_with_rules(
         discovered_terrains: BTreeSet::new(),
         road_wear: vec![0u8; (width as usize) * (height as usize)],
         active_scenes: Vec::new(),
+        ambient_life: AmbientWorldLife::default(),
         titles: Vec::new(),
         towns: Vec::new(),
         people: Vec::new(),
@@ -1891,6 +1892,7 @@ fn spawn_founding_person(
         walk_target: initial_target,
         walk_path: Vec::new(),
         carrying: CarryKind::None,
+        vis: PersonVisState::default(),
         culture_id,
         faith_id: None,
         role: effective_role,
@@ -2180,6 +2182,7 @@ fn spawn_deer_herds(world: &mut SimWorld) {
                 tile: (x, y),
                 prev_tile: (x, y),
                 count,
+                vis: DeerVisState::default(),
             });
         }
     }

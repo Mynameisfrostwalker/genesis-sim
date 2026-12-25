@@ -673,16 +673,74 @@ pub fn render_world(
         }
     };
 
-    // 4a. Wildlife (Deer herds) — smoothly interpolated
+    // 4a. Wildlife (Multi-member roaming Deer herds, Pasture Livestock, Wolves, Water Ripples)
     if !is_atlas {
-        for herd in &world.deer_herds {
-            let (wx, wy, _) = lerp_pos(herd.prev_tile, herd.tile);
-            if (wx as i32) >= min_tx - 1 && (wx as i32) < max_tx + 1 && (wy as i32) >= min_ty - 1 && (wy as i32) < max_ty + 1 {
+        // Shimmering water ripples in rivers, lakes & coastal shallows
+        for rp in &world.ambient_life.water_ripples {
+            let p = (rp.age / rp.max_age.max(0.1)).clamp(0.0, 1.0);
+            let rx = ((rp.x - cam.center_x) * tile_px + half_w).round() as i32;
+            let ry = ((rp.y - cam.center_y) * tile_px + half_h).round() as i32;
+            if rx >= -16 && rx < out_w as i32 + 16 && ry >= -16 && ry < out_h as i32 + 16 {
+                let rad = ((2.0 + p * 6.0) * zoom).round().max(2.0) as i32;
+                let a = ((1.0 - p) * 165.0) as u8;
+                buf.stroke_rect_blend(rx - rad, ry - (rad / 2).max(1), rad * 2, rad.max(2), [224, 246, 255, a]);
+            }
+        }
+
+        // Grazing livestock (sheep & cattle) wandering inside Pasture tiles
+        for an in &world.ambient_life.livestock {
+            let ax = ((an.x - cam.center_x) * tile_px + half_w).round() as i32;
+            let ay = ((an.y - cam.center_y) * tile_px + half_h).round() as i32;
+            if ax >= -16 && ax < out_w as i32 + 16 && ay >= -16 && ay < out_h as i32 + 16 {
+                let aw = ((if an.is_cow { 4.2 } else { 3.0 }) * zoom).round().max(2.0) as i32;
+                let ah = ((if an.is_cow { 2.8 } else { 2.2 }) * zoom).round().max(2.0) as i32;
+                let body = if an.is_cow { [138, 92, 62, 255] } else { [242, 238, 224, 255] };
+                let head_x = if an.facing_left { ax - aw / 2 - 1 } else { ax + aw / 2 - 1 };
+                buf.fill_rect_blend(ax - aw / 2 - 1, ay - ah / 2 - 1, aw + 2, ah + 2, OUTLINE_DARK);
+                buf.fill_rect_blend(ax - aw / 2, ay - ah / 2, aw, ah, body);
+                buf.fill_rect_blend(head_x, ay - ah / 2, 2.max(zoom.round() as i32), 2.max(zoom.round() as i32), if an.is_cow { [232, 222, 206, 255] } else { [62, 54, 48, 255] });
+            }
+        }
+
+        // Prowling forest wolves near deepwoods/tundra edges
+        for wolf in &world.ambient_life.predators {
+            let wx_s = ((wolf.x - cam.center_x) * tile_px + half_w).round() as i32;
+            let wy_s = ((wolf.y - cam.center_y) * tile_px + half_h).round() as i32;
+            if wx_s >= -16 && wx_s < out_w as i32 + 16 && wy_s >= -16 && wy_s < out_h as i32 + 16 {
+                let ww = (4.2 * zoom).round().max(3.0) as i32;
+                let wh = (2.4 * zoom).round().max(2.0) as i32;
+                buf.fill_rect_blend(wx_s - ww / 2 - 1, wy_s - wh / 2 - 1, ww + 2, wh + 2, OUTLINE_DARK);
+                buf.fill_rect_blend(wx_s - ww / 2, wy_s - wh / 2, ww, wh, [104, 108, 118, 255]);
+                let ex = if wolf.facing_left { wx_s - ww / 2 } else { wx_s + ww / 2 - 1 };
+                buf.blend_pixel_i32(ex, wy_s - wh / 2, [238, 198, 72, 255]);
+            }
+        }
+
+        // Continuously roaming multi-member Deer herds (smooth floating-point positions!)
+        for (hi, herd) in world.deer_herds.iter().enumerate() {
+            let (wx, wy) = if herd.vis.initialized {
+                (herd.vis.x - 0.5, herd.vis.y - 0.5)
+            } else {
+                let (lx, ly, _) = lerp_pos(herd.prev_tile, herd.tile);
+                (lx, ly)
+            };
+            if (wx as i32) >= min_tx - 2 && (wx as i32) < max_tx + 2 && (wy as i32) >= min_ty - 2 && (wy as i32) < max_ty + 2 {
+                let bob = (herd.vis.bob_phase.sin().abs() * zoom * 1.4).round() as i32;
                 let sx0 = ((wx - cam.center_x) * tile_px + half_w).floor() as i32;
-                let sy0 = ((wy - cam.center_y) * tile_px + half_h).floor() as i32;
+                let sy0 = ((wy - cam.center_y) * tile_px + half_h).floor() as i32 - bob;
                 let sw = tile_px.round().max(1.0) as i32;
                 let sh = tile_px.round().max(1.0) as i32;
                 buf.blit_sprite_exact(&sprites.deer_herd, sx0, sy0, sw, sh);
+                // Companion grazing fawns/does drifting subtly around herd center
+                let extra = (herd.count as usize).saturating_sub(2).min(2);
+                for k in 0..extra {
+                    let ang = opts.anim_time_secs * 0.35 + hi as f32 * 1.9 + k as f32 * 2.4;
+                    let ox = (ang.cos() * 0.45 * tile_px).round() as i32;
+                    let oy = (ang.sin() * 0.32 * tile_px).round() as i32;
+                    let fw = (sw * 3 / 5).max(4);
+                    let fh = (sh * 3 / 5).max(4);
+                    buf.blit_sprite_exact(&sprites.deer_herd, sx0 + ox + sw / 5, sy0 + oy + sh / 4, fw, fh);
+                }
             }
         }
     }
@@ -902,30 +960,49 @@ pub fn render_world(
             continue;
         }
 
-        // Smooth sub-tile walking interpolation between `prev_tile` and `tile` when dist <= 2 tiles
-        let (px_prev, py_prev) = (person.prev_tile.0 as i32, person.prev_tile.1 as i32);
-        let step_dx = (tx - px_prev).abs();
-        let step_dy = (ty - py_prev).abs();
-        let is_lerping =
-            (step_dx > 0 || step_dy > 0) && step_dx <= 2 && step_dy <= 2 && person.prev_tile != (0, 0);
-        let alpha = opts.subtick_alpha.clamp(0.0, 1.0);
-        let (wx, wy) = if is_lerping {
-            (
-                px_prev as f32 + (tx - px_prev) as f32 * alpha,
-                py_prev as f32 + (ty - py_prev) as f32 * alpha,
-            )
+        // Smooth continuous floating-point villager position (organic diagonal steering!)
+        let (wx, wy, moving, step_bob) = if person.vis.initialized {
+            let is_moving = !person.vis.waypoints.is_empty() && person.vis.pause_secs <= 0.0;
+            let bob = if is_moving || (person.vis.bob_phase > 0.0 && person.vis.pause_secs > 0.0) {
+                (person.vis.bob_phase.sin().abs() * 1.6 * zoom.clamp(0.8, 2.0)).round() as i32
+            } else {
+                0
+            };
+            (person.vis.x - 0.5, person.vis.y - 0.5, is_moving, bob)
         } else {
-            (tx as f32, ty as f32)
+            let (px_prev, py_prev) = (person.prev_tile.0 as i32, person.prev_tile.1 as i32);
+            let step_dx = (tx - px_prev).abs();
+            let step_dy = (ty - py_prev).abs();
+            let is_lerping =
+                (step_dx > 0 || step_dy > 0) && step_dx <= 2 && step_dy <= 2 && person.prev_tile != (0, 0);
+            let alpha = opts.subtick_alpha.clamp(0.0, 1.0);
+            let (lx, ly) = if is_lerping {
+                (
+                    px_prev as f32 + (tx - px_prev) as f32 * alpha,
+                    py_prev as f32 + (ty - py_prev) as f32 * alpha,
+                )
+            } else {
+                (tx as f32, ty as f32)
+            };
+            let h = tile_hash(person.id.0, 555, 777);
+            let ox = (((h & 7) as i32 - 3) as f32) * 0.04;
+            let oy = ((((h >> 3) & 7) as i32 - 3) as f32) * 0.04;
+            let mv = is_lerping
+                || matches!(
+                    person.activity,
+                    ActivityMode::InFieldMission { .. } | ActivityMode::InArmy { .. }
+                );
+            let bob = if mv {
+                (((opts.anim_time_secs * 4.5 + person.id.0 as f32) as u32) & 1) as i32
+            } else {
+                0
+            };
+            (lx + ox, ly + oy, mv, bob)
         };
+        let _ = moving;
 
-        // Subtle deterministic intra-tile offset so multiple villagers sharing a plaza stay legible!
-        let h = tile_hash(person.id.0, 555, 777);
-        let sub_x = (((h & 7) as i32 - 3) as f32 * zoom * 0.55).round() as i32;
-        let sub_y = ((((h >> 3) & 7) as i32 - 3) as f32 * zoom * 0.55).round() as i32;
-        let base_sx = ((wx - cam.center_x) * tile_px + half_w).floor() as i32;
-        let base_sy = ((wy - cam.center_y) * tile_px + half_h).floor() as i32;
-        let sx0 = base_sx + sub_x;
-        let sy0 = base_sy + sub_y;
+        let sx0 = ((wx - cam.center_x) * tile_px + half_w).floor() as i32;
+        let sy0 = ((wy - cam.center_y) * tile_px + half_h).floor() as i32;
         let sw = tile_px.round().max(1.0) as i32;
         let sh = tile_px.round().max(1.0) as i32;
 
@@ -934,19 +1011,17 @@ pub fn render_world(
             .map(|v| v.realm_rgb)
             .unwrap_or(HUD_GOLD_RGB);
 
-        let moving = is_lerping
-            || matches!(
-                person.activity,
-                ActivityMode::InFieldMission { .. } | ActivityMode::InArmy { .. }
-            );
-        let step_bob = if moving {
-            (((opts.anim_time_secs * 6.0 + person.id.0 as f32) as u32) & 1) as i32
-        } else {
-            0
-        };
-
         let atomic = render_villager_atomic(person, realm_rgb, step_bob, is_intimate);
         buf.blit_atomic16_exact(&atomic.pixels, sx0, sy0, sw, sh);
+
+        // Subtle warm chat pip above villagers pausing to talk
+        if person.vis.chat_timer > 0.0 && zoom >= 1.2 {
+            let cx = sx0 + sw / 2;
+            let cy = sy0 - (3.0 * zoom).round().max(2.0) as i32;
+            buf.fill_rect_blend(cx - 2, cy - 2, 5, 4, [252, 248, 232, 225]);
+            buf.blend_pixel_i32(cx - 1, cy, [82, 86, 104, 220]);
+            buf.blend_pixel_i32(cx + 1, cy, [82, 86, 104, 220]);
+        }
 
         // Warm torch glow for rioters or night walkers carrying CarryKind::Torch
         if person.carrying == CarryKind::Torch {
@@ -984,7 +1059,39 @@ pub fn render_world(
         }
     }
 
-    // 4h. Strategic Atlas Icons (Town shields, Faith Holy Stars, Mythic Beacons)
+    // 4h. Rising atmospheric smoke puffs & soaring bird silhouettes
+    if !is_atlas {
+        for sp in &world.ambient_life.smoke_puffs {
+            let p = (sp.age / sp.max_age.max(0.1)).clamp(0.0, 1.0);
+            let sx = ((sp.x - cam.center_x) * tile_px + half_w).round() as i32;
+            let sy = ((sp.y - cam.center_y) * tile_px + half_h).round() as i32;
+            if sx >= -16 && sx < out_w as i32 + 16 && sy >= -16 && sy < out_h as i32 + 16 {
+                let sz = ((2.5 + p * 4.5) * zoom).round().max(2.0) as i32;
+                let a = ((1.0 - p) * 110.0) as u8;
+                let rgb = if sp.warm && p < 0.28 {
+                    [246, 198, 128, a]
+                } else {
+                    [216, 222, 232, a]
+                };
+                buf.fill_rect_blend(sx - sz / 2, sy - sz / 2, sz, sz, rgb);
+            }
+        }
+        for bird in &world.ambient_life.birds {
+            let bx = ((bird.x - cam.center_x) * tile_px + half_w).round() as i32;
+            let by = ((bird.y - cam.center_y) * tile_px + half_h).round() as i32;
+            if bx >= -16 && bx < out_w as i32 + 16 && by >= -16 && by < out_h as i32 + 16 {
+                let wing = if bird.flap_phase.sin() > 0.0 { -1 } else { 1 };
+                let col = [28, 34, 46, 185];
+                buf.blend_pixel_i32(bx, by, col);
+                buf.blend_pixel_i32(bx - 2, by + wing, col);
+                buf.blend_pixel_i32(bx - 1, by, col);
+                buf.blend_pixel_i32(bx + 1, by, col);
+                buf.blend_pixel_i32(bx + 2, by + wing, col);
+            }
+        }
+    }
+
+    // 4h2. Strategic Atlas Icons (Town shields, Faith Holy Stars, Mythic Beacons)
     if is_atlas || opts.map_mode == MapMode::Faiths {
         for town in &world.towns {
             if !town.alive {
@@ -1543,6 +1650,7 @@ fn make_preview_person(
             9 => CarryKind::Torch,
             _ => CarryKind::None,
         },
+        vis: Default::default(),
         culture_id: genesis_sim::CultureId::new(0),
         faith_id: None,
         role,
