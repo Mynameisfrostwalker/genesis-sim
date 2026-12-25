@@ -1625,6 +1625,11 @@ pub fn resolve_two_phase_battle(
         }
     }
 
+    // Clear any stale FieldClash near `loc` before pushing a fresh brief combat scene!
+    world.active_scenes.retain(|s| {
+        !(s.kind == VisualSceneKind::FieldClash
+            && crate::travel::chebyshev_dist(s.tile, loc) <= 4)
+    });
     // Push ephemeral VisualSceneKind::FieldClash for live street/regional animation at 1x-5x!
     let win_color = world.title(win_realm).map(|t| t.color_idx).unwrap_or(1);
     let scene_participants: Vec<PersonId> = atk_army
@@ -1715,6 +1720,7 @@ fn apply_army_casualties(world: &mut SimWorld, army_id: ArmyId, count: usize) ->
 
 /// Disbands `army_id` cleanly, returning surviving soldiers home (`InTown { Idle }`).
 pub fn disband_army(world: &mut SimWorld, army_id: ArmyId) {
+    let army_tile = world.armies.get(army_id.index()).map(|a| a.tile);
     let soldiers = match world.armies.get_mut(army_id.index()) {
         Some(a) => {
             a.active = false;
@@ -1724,6 +1730,12 @@ pub fn disband_army(world: &mut SimWorld, army_id: ArmyId) {
         }
         None => return,
     };
+    if let Some(at) = army_tile {
+        world.active_scenes.retain(|s| {
+            !(matches!(s.kind, VisualSceneKind::FieldClash | VisualSceneKind::SiegeAssault)
+                && crate::travel::chebyshev_dist(s.tile, at) <= 5)
+        });
+    }
     for ship in &mut world.ships {
         if ship.carrying_army == Some(army_id) {
             ship.carrying_army = None;
@@ -1832,6 +1844,11 @@ pub fn end_war(world: &mut SimWorld, war_id: WarId, outcome: WarOutcome) {
 
     // 1. Immediately lift all sieges & naval blockades belonging to this war!
     crate::siege::lift_sieges_for_war(world, war_id);
+    if world.active_wars.is_empty() && world.sieges.is_empty() {
+        world.active_scenes.retain(|s| {
+            !matches!(s.kind, VisualSceneKind::FieldClash | VisualSceneKind::SiegeAssault)
+        });
+    }
 
     // 2. Disband all armies belonging to this war!
     let war_armies: Vec<ArmyId> = world
@@ -2320,7 +2337,51 @@ pub fn step_season_wars(world: &mut SimWorld) {
         }
     }
 
-    // 4b. Closed-Loop Ransom Economy Tick (captors ransom non-traitor prisoners after >= 1 season).
+    // 4b. Unpaid Holy Order mutiny / frontier-seizure check (mirrors Mercenary Company mutinies!).
+    let mut mutinied_orders: Vec<(usize, TownId, String)> = Vec::new();
+    for (oi, order) in world.orders.iter().enumerate() {
+        if order.troops < 10 {
+            continue;
+        }
+        let host_insolvent = world.town(order.commandery_town).is_some_and(|t| {
+            t.alive
+                && t.treasury < 15
+                && (t.unpaid_garrison_seasons >= 2 || t.debt_total > 0)
+        });
+        if host_insolvent && order.treasury < 15 {
+            mutinied_orders.push((oi, order.commandery_town, order.name.clone()));
+        }
+    }
+    for (oi, cmd_town, order_name) in mutinied_orders {
+        if world.rng.chance_pct(35) {
+            if let Some(t) = world.town_mut(cmd_town) {
+                t.unrest = t.unrest.saturating_add(16).min(100);
+                t.garrison_strength = t.garrison_strength.saturating_sub(4).max(1);
+            }
+            if let Some(ord) = world.orders.get_mut(oi) {
+                ord.treasury = ord.treasury.saturating_add(20);
+            }
+            world.counters.mercenary_mutinies =
+                world.counters.mercenary_mutinies.saturating_add(1);
+            let tname = world
+                .town(cmd_town)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| "a commandery".to_string());
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::War,
+                true,
+                format!("Unpaid knights of {} mutinied in {}", order_name, tname),
+                "Why: The insolvent commandery failed to pay the Holy Order's upkeep, sparking armed seizures.".to_string(),
+                Some(cmd_town),
+                world.town(cmd_town).map(|t| t.center),
+                Vec::new(),
+                None,
+            );
+        }
+    }
+
+    // 4c. Closed-Loop Ransom Economy Tick (captors ransom non-traitor prisoners after >= 1 season).
     process_seasonal_ransoms(world);
 
     // 5. Armed Riot Crackdowns (`Dispersing the mob`) on non-besieged rioting towns with garrisons.

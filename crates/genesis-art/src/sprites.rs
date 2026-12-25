@@ -9,8 +9,8 @@ use crate::palette::{
 };
 use crate::tiles::{season_index, Sprite};
 use genesis_sim::{
-    ActivityMode, BuildingKind, CampKind, CarryKind, CommonerWork, CraftKind, FieldMissionKind,
-    GreatWorkKind, Person, Season, ShipKind, SiteKind, SocialRole, TownTask,
+    ActivityMode, BuildingKind, CampKind, CarryKind, CommonerWork, CraftKind, CropKind,
+    FieldMissionKind, GreatWorkKind, Person, Season, ShipKind, SiteKind, SocialRole, TownTask,
 };
 
 const WINDOW_DARK: [u8; 3] = [44, 52, 72];
@@ -434,6 +434,8 @@ pub struct SpriteAtlas {
     pub farms: [Sprite; 4],
     /// 4 distinct crop growth stages (`0..25` tilled, `25..55` sprouts, `55..85` lush, `85..=100` golden ripe)
     pub farm_stages: [Sprite; 4],
+    /// 5 distinct crop kinds x 4 seasonal/growth stages `[crop_idx][0=winter fallow, 1=spring, 2=summer, 3=autumn]`
+    pub crop_plots: [[Sprite; 4]; 5],
     /// Physical multi-tile pixel-snapped Great Work landmarks `[GreatWorkKind 0..6]`
     pub great_works: [Sprite; 6],
     /// Pastures `[variant 0..2]`
@@ -498,6 +500,22 @@ impl SpriteAtlas {
             bake_farm_stage(2),
             bake_farm_stage(3),
         ];
+        let crop_kinds = [
+            CropKind::Wheat,
+            CropKind::Flax,
+            CropKind::Barley,
+            CropKind::Rice,
+            CropKind::Rye,
+        ];
+        let crop_plots = std::array::from_fn(|ci| {
+            let ck = crop_kinds[ci];
+            [
+                bake_crop_plot(ck, 0),
+                bake_crop_plot(ck, 1),
+                bake_crop_plot(ck, 2),
+                bake_crop_plot(ck, 3),
+            ]
+        });
         let great_works = [
             bake_great_work(GreatWorkKind::DrainMarsh),
             bake_great_work(GreatWorkKind::ClearAncientRuins),
@@ -534,6 +552,7 @@ impl SpriteAtlas {
             dock_piers_dir,
             farms,
             farm_stages,
+            crop_plots,
             great_works,
             pastures,
             campfires,
@@ -623,6 +642,38 @@ impl SpriteAtlas {
             _ => 3,
         };
         &self.farm_stages[stage]
+    }
+
+    #[inline]
+    pub fn get_farm_by_crop_and_growth(
+        &self,
+        crop: CropKind,
+        crop_growth: u8,
+        season: Season,
+    ) -> &Sprite {
+        let ci = match crop {
+            CropKind::Wheat => 0,
+            CropKind::Flax => 1,
+            CropKind::Barley => 2,
+            CropKind::Rice => 3,
+            CropKind::Rye => 4,
+        };
+        let stage = if season == Season::Winter {
+            0 // Winter snow-dusted fallow brown furrows
+        } else {
+            match crop_growth {
+                0..=24 => match season {
+                    Season::Spring => 1,
+                    Season::Summer => 2,
+                    Season::Autumn => 3,
+                    Season::Winter => 0,
+                },
+                25..=54 => 1,
+                55..=84 => 2,
+                _ => 3,
+            }
+        };
+        &self.crop_plots[ci][stage]
     }
 
     #[inline]
@@ -1914,6 +1965,107 @@ fn bake_farm_stage(stage: u8) -> Sprite {
                 s.hline(2, 13, y + 1, rgb_to_rgba(darken(c, 0.84), 255));
                 for x in (2..14).step_by(2) {
                     s.set_rgb(x, y, [252, 232, 124]);
+                }
+            }
+        }
+    }
+    s
+}
+
+/// Renders one of the 5 crop varieties across 4 seasonal stages:
+/// `0` = Winter snow-dusted fallow furrows, `1` = Spring sprouts,
+/// `2` = Summer lush growing rows, `3` = Autumn ripe harvest rows.
+fn bake_crop_plot(crop: CropKind, stage: u8) -> Sprite {
+    let soil = match crop {
+        CropKind::Rice => [82, 92, 84], // Damp terraced paddy mud
+        _ => [110, 78, 48],
+    };
+    let mut s = Sprite::filled(16, 16, soil);
+    s.stroke_rect(0, 0, 16, 16, rgb_to_rgba(darken(soil, 0.72), 255));
+
+    // Subtle flooded water shimmer bands in Rice paddies (Spring-Autumn)
+    if crop == CropKind::Rice && stage > 0 {
+        for row in 0..4 {
+            let y = 3 + row * 3;
+            s.hline(1, 14, y, [78, 138, 162, 185]);
+        }
+    }
+
+    let (grow_a, grow_b, ripe_a, ripe_b, accent) = match crop {
+        CropKind::Wheat => (
+            [92, 166, 66],
+            [114, 186, 76],
+            [222, 178, 56],
+            [246, 208, 78],
+            [254, 236, 132],
+        ),
+        CropKind::Flax => (
+            [68, 148, 128],
+            [84, 168, 146],
+            [74, 152, 158],
+            [94, 176, 186],
+            [148, 212, 250], // Delicate flax blue blossoms
+        ),
+        CropKind::Barley => (
+            [118, 168, 64],
+            [142, 188, 74],
+            [208, 138, 48],
+            [232, 168, 64],
+            [248, 210, 108],
+        ),
+        CropKind::Rice => (
+            [56, 166, 92],
+            [78, 192, 108],
+            [72, 188, 98],
+            [132, 212, 112],
+            [228, 236, 148],
+        ),
+        CropKind::Rye => (
+            [96, 148, 68],
+            [118, 168, 78],
+            [168, 158, 64],
+            [196, 182, 76],
+            [232, 218, 122],
+        ),
+    };
+
+    for row in 0..4 {
+        let y = 2 + row * 3;
+        match stage {
+            0 => {
+                // Winter snow-dusted fallow brown furrows
+                s.hline(2, 13, y, rgb_to_rgba(darken(soil, 0.78), 255));
+                s.hline(2, 13, y + 1, [202, 214, 224, 215]);
+                for x in (3..13).step_by(4) {
+                    s.set_rgb(x + (row % 2), y + 1, [238, 244, 250]);
+                }
+            }
+            1 => {
+                // Spring fresh sprouts
+                s.hline(2, 13, y + 1, rgb_to_rgba(darken(soil, 0.82), 255));
+                for x in (2..14).step_by(2) {
+                    s.set_rgb(x, y, grow_a);
+                    if (x + row) % 3 == 0 {
+                        s.set_rgb(x, y - 1, grow_b);
+                    }
+                }
+            }
+            2 => {
+                // Summer lush growing rows
+                let c = if row % 2 == 0 { grow_a } else { grow_b };
+                s.hline(2, 13, y, rgb_to_rgba(c, 255));
+                s.hline(2, 13, y + 1, rgb_to_rgba(darken(c, 0.84), 255));
+                for x in (3..13).step_by(3) {
+                    s.set_rgb(x + (row % 2), y, lighten(c, 0.20));
+                }
+            }
+            _ => {
+                // Autumn ripe harvest rows with distinct crop color & blossom/head glint
+                let c = if row % 2 == 0 { ripe_a } else { ripe_b };
+                s.hline(2, 13, y, rgb_to_rgba(c, 255));
+                s.hline(2, 13, y + 1, rgb_to_rgba(darken(c, 0.84), 255));
+                for x in (2..14).step_by(3) {
+                    s.set_rgb(x + (row % 2), y, accent);
                 }
             }
         }

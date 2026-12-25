@@ -470,6 +470,22 @@ pub fn render_world(
                     WallKind::TimberPalisade => {
                         let mask = wall_cardinal_mask(world, tx as u16, ty as u16);
                         buf.blit_sprite_exact(&tiles.palisades[mask as usize], sx0, sy0, sw, sh);
+                        // Wooden corner watchtower cap + realm-colored pennant on palisade corners!
+                        let is_corner = (mask & (MASK_N | MASK_S)) != 0 && (mask & (MASK_E | MASK_W)) != 0;
+                        if is_corner && !is_atlas {
+                            let pad = (sw / 6).max(1);
+                            let tw = (sw - pad * 2).max(4);
+                            let th = (sh - pad * 2).max(4);
+                            buf.fill_rect_blend(sx0 + pad, sy0 + pad, tw, th, [122, 82, 46, 255]);
+                            buf.stroke_rect_blend(sx0 + pad, sy0 + pad, tw, th, OUTLINE_DARK);
+                            buf.fill_rect_blend(sx0 + pad + 1, sy0 + pad + 1, (tw - 2).max(2), (th / 3).max(1), [168, 118, 68, 255]);
+                            // Small waving realm pennant
+                            let px = sx0 + sw / 2;
+                            let py = sy0 + (2.0 * zoom).round() as i32;
+                            let wave = if (anim_frame == 0) ^ ((tx + ty) & 1 == 0) { 0 } else { 1 };
+                            buf.fill_rect_blend(px, py - 2, 1, (6.0 * zoom).round().max(3.0) as i32, OUTLINE_DARK);
+                            buf.fill_rect_blend(px + 1, py - 2 + wave, (4.0 * zoom).round().max(2.0) as i32, (2.5 * zoom).round().max(1.0) as i32, rgb_to_rgba(flag_rgb, 255));
+                        }
                     }
                     WallKind::StoneWall => {
                         let mask = wall_cardinal_mask(world, tx as u16, ty as u16);
@@ -567,7 +583,7 @@ pub fn render_world(
                         let sp = if let Some(gw) = bldg.great_work {
                             sprites.get_great_work(gw)
                         } else if bldg.kind == BuildingKind::FarmPlot {
-                            sprites.get_farm_by_growth(bldg.crop_growth, season)
+                            sprites.get_farm_by_crop_and_growth(bldg.crop_kind, bldg.crop_growth, season)
                         } else if is_abandoned {
                             sprites.get_abandoned_dwelling(bldg.tier)
                         } else {
@@ -810,24 +826,29 @@ pub fn render_world(
         }
     }
 
-    // 4b. Land Caravans — smoothly interpolated + visible tiny Trader driver figure!
+    // 4b. Land Caravans — glitch-free floating-point `vis_x`/`vis_y` + visible Merchant driver!
     for caravan in &world.caravans {
         if !caravan.active {
             continue;
         }
-        let (wx, wy, _) = lerp_pos(caravan.prev_tile, caravan.tile);
-        if (wx as i32) >= min_tx - 1 && (wx as i32) < max_tx + 1 && (wy as i32) >= min_ty - 1 && (wy as i32) < max_ty + 1 {
+        let (wx, wy) = if caravan.vis_initialized {
+            (caravan.vis_x - 0.5, caravan.vis_y - 0.5)
+        } else {
+            (caravan.tile.0 as f32, caravan.tile.1 as f32)
+        };
+        if (wx as i32) >= min_tx - 2 && (wx as i32) < max_tx + 2 && (wy as i32) >= min_ty - 2 && (wy as i32) < max_ty + 2 {
             let sx0 = ((wx - cam.center_x) * tile_px + half_w).floor() as i32;
             let sy0 = ((wy - cam.center_y) * tile_px + half_h).floor() as i32;
             let sw = tile_px.round().max(1.0) as i32;
             let sh = tile_px.round().max(1.0) as i32;
             buf.blit_sprite_exact(&sprites.caravan_wagon, sx0, sy0, sw, sh);
 
-            // Visible tiny Trader figure walking beside/leading the wagon
+            // Visible tiny Merchant driver walking smoothly beside/leading the wagon
             let tr_w = (sw / 2).max(4);
             let tr_h = (sh * 2 / 3).max(5);
             let tx_d = sx0 - (tr_w / 3);
-            let ty_d = sy0 + sh - tr_h - (sh / 8);
+            let bob = ((opts.anim_time_secs * 5.0 + caravan.id.0 as f32).sin().abs() * zoom * 0.9).round() as i32;
+            let ty_d = sy0 + sh - tr_h - (sh / 8) - bob;
             let trader_tunic = caravan
                 .merchant_id
                 .and_then(|pid| world.person(pid))
@@ -1120,19 +1141,44 @@ pub fn render_world(
             draw_highlight_ring(&mut buf, sx0, sy0, sw, sh, [242, 246, 255, 220], OUTLINE_DARK);
         }
 
-        // Field camper night campfire glow
-        if lit {
-            if let ActivityMode::InFieldMission { mission } = &person.activity {
-                if mission.camped_tonight {
+        // Field camper wilderness tent + warm night campfire glow, plus travel cloak/pack pip
+        if let ActivityMode::InFieldMission { mission } = &person.activity {
+            if !is_atlas {
+                // Distinct tiny travel pack / scroll accent on shoulder
+                let pack_x = sx0 + sw - (4.0 * zoom).round().max(2.0) as i32;
+                let pack_y = sy0 + (sh / 2);
+                let pack_col = match mission.kind {
+                    genesis_sim::FieldMissionKind::DiplomaticEnvoy => [244, 232, 192, 255],
+                    genesis_sim::FieldMissionKind::Pilgrimage(_) => [246, 208, 86, 255],
+                    _ => [138, 92, 52, 255],
+                };
+                buf.fill_rect_blend(pack_x, pack_y, (3.0 * zoom).round().max(2.0) as i32, (4.0 * zoom).round().max(2.0) as i32, pack_col);
+            }
+            if mission.camped_tonight {
+                if !is_atlas {
+                    let tent_x = sx0 + sw / 2;
+                    let tent_y = sy0 - (sh / 6);
+                    buf.blit_sprite_exact(&sprites.tent_adventurer, tent_x, tent_y, (sw * 3 / 4).max(6), (sh * 3 / 4).max(6));
+                }
+                if lit {
                     lights.push(LightEmitter {
                         sx: sx0 + sw / 2,
                         sy: sy0 + sh / 2,
-                        radius_px: tile_px * 1.8,
+                        radius_px: tile_px * 2.0,
                         rgb: [255, 166, 62],
-                        intensity: 0.62 * flicker,
+                        intensity: 0.68 * flicker,
                     });
                 }
             }
+        }
+
+        // Soft golden Blessed Halo aura on divinely blessed characters
+        if person.blessed_until_year.is_some() && zoom >= 0.8 {
+            let hx = sx0 + sw / 2;
+            let hy = sy0 - (1.5 * zoom).round().max(1.0) as i32;
+            let hw = (5.0 * zoom).round().max(4.0) as i32;
+            buf.fill_rect_blend(hx - hw / 2, hy, hw, (2.0 * zoom).round().max(1.0) as i32, [255, 228, 102, 225]);
+            buf.stroke_rect_blend(hx - hw / 2 - 1, hy - 1, hw + 2, (2.0 * zoom).round().max(1.0) as i32 + 2, [255, 238, 148, 120]);
         }
     }
 
@@ -1371,6 +1417,20 @@ pub fn render_minimap_base(
             let tx = ((px as u64 * world.width as u64) / out_w as u64).min(world.width as u64 - 1) as u16;
             let tile = world.tile(tx, ty);
             let mut rgb = minimap_terrain_rgb(tile.terrain, &pal);
+
+            // Seasonal snow cover across non-desert land on the terrain minimap in Winter!
+            if world.clock.season == Season::Winter
+                && !tile.terrain.is_water()
+                && tile.terrain != TerrainKind::Desert
+                && tile.terrain != TerrainKind::SaltFlat
+            {
+                let snow_t = match tile.terrain {
+                    TerrainKind::Mountain | TerrainKind::Tundra => 0.72,
+                    TerrainKind::DenseDeepwoods | TerrainKind::Forest => 0.36,
+                    _ => 0.48,
+                };
+                rgb = lerp_rgb(rgb, [228, 238, 248], snow_t);
+            }
 
             if let Some(owner_tid) =
                 resolve_tile_owner(world, tx, ty, has_territory_grid, &fallback_towns)
@@ -1798,6 +1858,7 @@ fn make_preview_person(
         hunger: 100,
         thirst: 100,
         energy: 100,
+        company: 75,
         stress: 10,
         mind: Default::default(),
         traits: Vec::new(),

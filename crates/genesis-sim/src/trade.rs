@@ -195,11 +195,20 @@ fn dispatch_caravan_internal(
                 rations_days: 45,
                 camped_tonight: false,
                 sponsor_id: None,
+                returning_home: false,
+                path: Vec::new(),
             },
         };
     }
 
-    let cid = CaravanId(world.caravans.len() as u32);
+    let cid = CaravanId(
+        world
+            .caravans
+            .iter()
+            .map(|c| c.id.0)
+            .max()
+            .map_or(0, |m| m + 1),
+    );
     world.caravans.push(Caravan {
         id: cid,
         origin_town: origin,
@@ -213,6 +222,9 @@ fn dispatch_caravan_internal(
         gold_carried: purse,
         returning: false,
         active: true,
+        vis_x: start_tile.0 as f32 + 0.5,
+        vis_y: start_tile.1 as f32 + 0.5,
+        vis_initialized: false,
     });
 
     if is_relief {
@@ -387,6 +399,53 @@ fn pick_best_surplus_good(origin: &Town, target: &Town) -> Option<(GoodKind, u16
 /// untouched so `1x` vs `100x` `state_hash()` remains 100% bit-exact (`advance_caravans` moves
 /// caravans on the authoritative daily tick and updates `prev_tile -> tile` for smooth rendering).
 pub fn step_subtick_caravans(_world: &mut SimWorld) {}
+
+/// Continuous 60-FPS purely visual caravan steering (`#[serde(skip)] vis_x/vis_y` ONLY!).
+/// Steers each active caravan smoothly toward `(tile + 0.5)` at `2.4 tiles/s * speed_mult`
+/// (snapping only if dist > 8) and keeps its merchant driver smoothly beside `(vis_x - 0.3, vis_y)`.
+/// NEVER mutates authoritative `tile`/`prev_tile` or `world.rng`!
+pub fn step_subtick_caravans_visual(world: &mut SimWorld, dt_secs: f32, speed_mult: f32) {
+    let dt = dt_secs.clamp(0.0, 0.1);
+    if dt <= 0.0 || world.caravans.is_empty() {
+        return;
+    }
+    let step_max = 2.4 * speed_mult.clamp(0.25, 6.0) * dt;
+    let clen = world.caravans.len();
+    for i in 0..clen {
+        if !world.caravans[i].active {
+            continue;
+        }
+        let tx = world.caravans[i].tile.0 as f32 + 0.5;
+        let ty = world.caravans[i].tile.1 as f32 + 0.5;
+        if !world.caravans[i].vis_initialized {
+            world.caravans[i].vis_x = tx;
+            world.caravans[i].vis_y = ty;
+            world.caravans[i].vis_initialized = true;
+        } else {
+            let dx = tx - world.caravans[i].vis_x;
+            let dy = ty - world.caravans[i].vis_y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > 8.0 || dist <= step_max {
+                world.caravans[i].vis_x = tx;
+                world.caravans[i].vis_y = ty;
+            } else if dist > 0.001 {
+                world.caravans[i].vis_x += (dx / dist) * step_max;
+                world.caravans[i].vis_y += (dy / dist) * step_max;
+            }
+        }
+        let vx = world.caravans[i].vis_x;
+        let vy = world.caravans[i].vis_y;
+        if let Some(mid) = world.caravans[i].merchant_id {
+            if let Some(p) = world.people.get_mut(mid.index()) {
+                if p.alive {
+                    p.vis.x = vx - 0.3;
+                    p.vis.y = vy;
+                    p.vis.initialized = true;
+                }
+            }
+        }
+    }
+}
 
 fn step_caravan_one_tile(world: &mut SimWorld, i: usize) -> bool {
     if !world.caravans[i].active {
@@ -705,6 +764,7 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
             }
         }
         world.caravans[cidx].returning = true;
+        world.caravans[cidx].vis_initialized = false;
         if let Some(ret_path) = crate::topology::find_town_land_route(world, target, origin) {
             world.caravans[cidx].path = ret_path;
         } else {

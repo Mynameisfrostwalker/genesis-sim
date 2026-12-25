@@ -137,15 +137,23 @@ pub fn expose_town_to_plague(
         wm.active_towns.insert(target_town);
     }
 
+    let why_line = if carrier_label.contains("caravan") {
+        "Why: It came up the road with a caravan.".to_string()
+    } else if carrier_label.contains("ship") || carrier_label.contains("cog") {
+        "Why: It arrived by merchant ship.".to_string()
+    } else if carrier_label.contains("arm") || carrier_label.contains("soldier") {
+        "Why: It arrived with returning soldiers.".to_string()
+    } else if carrier_label.contains("refugee") {
+        "Why: It arrived with fleeing refugees.".to_string()
+    } else {
+        format!("Why: Physical {} carried contagion into {}.", carrier_label, town_name)
+    };
     crate::chronicle::log_chronicle(
         world,
         ChronicleCategory::Climate,
         false,
         format!("{} spread to {} via {}", wave_name, town_name, carrier_label),
-        format!(
-            "Physical {} carried contagion along open routes into {}.",
-            carrier_label, town_name
-        ),
+        why_line,
         Some(target_town),
         Some(tile),
         Vec::new(),

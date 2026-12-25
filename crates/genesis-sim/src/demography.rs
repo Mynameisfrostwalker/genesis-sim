@@ -19,47 +19,57 @@ pub fn compute_carrying_capacity(world: &SimWorld, town_id: TownId) -> u16 {
         return 0;
     }
 
-    let mut housing_slots: u32 = 16; // Base frontier shelter & commons (lets Camp of 8 grow steadily!)
-    let mut food_slots: u32 = 16; // Base foraging, hunting & hearth gardens
+    let mut dwellings: u32 = 0;
+    let mut farms: u32 = 0;
+    let mut housing_slots: u32 = 0;
+    let mut food_slots: u32 = 0;
 
     for bid in &town.buildings {
         if let Some(b) = world.buildings.get(bid.index()) {
             match b.kind {
                 BuildingKind::Dwelling => {
+                    dwellings += 1;
                     housing_slots += match b.tier {
-                        1 => 6,
-                        2 => 9,
-                        3 => 13,
-                        _ => 16,
+                        1 => 3,
+                        2 => 4,
+                        3 => 5,
+                        _ => 6,
                     };
                 }
-                BuildingKind::FarmPlot => food_slots += 9 * (b.tier as u32),
-                BuildingKind::Pasture => food_slots += 6 * (b.tier as u32),
-                BuildingKind::Granary => food_slots += 9 * (b.tier as u32),
-                BuildingKind::Windmill => food_slots += 12,
-                BuildingKind::TownHall => housing_slots += 3 * (b.tier as u32),
-                BuildingKind::Dock => food_slots += 6 * (b.tier as u32),
+                BuildingKind::FarmPlot => {
+                    farms += 1;
+                    food_slots += 3 * (b.tier as u32);
+                }
+                BuildingKind::Pasture => food_slots += 3 * (b.tier as u32),
+                BuildingKind::Granary => food_slots += 4 * (b.tier as u32),
+                BuildingKind::Windmill => food_slots += 5,
+                BuildingKind::TownHall => housing_slots += 2 * (b.tier as u32),
+                BuildingKind::Dock => food_slots += 3 * (b.tier as u32),
                 _ => {}
             }
         }
     }
+    if dwellings == 0 {
+        housing_slots += 6;
+    }
+    food_slots += if farms == 0 { 10 } else { 4 };
 
     if town.has_fishing_water {
-        food_slots += 8;
+        food_slots += 3;
     }
     if town.known_techs.contains(&TechId::CropRotation) {
-        food_slots += 10;
+        food_slots += 6;
     }
-    food_slots += (town.canals_count as u32) * 8;
+    food_slots += (town.canals_count as u32) * 4;
     if town.completed_great_works.contains(&GreatWorkKind::DeepCistern) {
-        food_slots += 10;
+        food_slots += 6;
     }
     if town.granary_food >= 120 {
-        food_slots += 8;
+        food_slots += 4;
     }
 
     // Tighter of housing and food capacity governs local carrying capacity smoothly
-    let cap = housing_slots.min(food_slots + 8).clamp(14, 240);
+    let cap = housing_slots.min(food_slots + 6).clamp(8, 128);
     cap as u16
 }
 
@@ -82,50 +92,60 @@ pub fn step_day_demography(world: &mut SimWorld) {
         }
 
         // Single-pass scan over buildings for carrying capacity + Apothecary + Well!
-        let mut housing_slots: u32 = 16;
-        let mut food_slots: u32 = 16;
+        let mut dwellings: u32 = 0;
+        let mut farms: u32 = 0;
+        let mut housing_slots: u32 = 0;
+        let mut food_slots: u32 = 0;
         let mut has_apothecary = false;
         let mut has_well = false;
         for bid in &world.towns[t_idx].buildings {
             if let Some(b) = world.buildings.get(bid.index()) {
                 match b.kind {
                     BuildingKind::Dwelling => {
+                        dwellings += 1;
                         housing_slots += match b.tier {
-                            1 => 6,
-                            2 => 9,
-                            3 => 13,
-                            _ => 16,
+                            1 => 3,
+                            2 => 4,
+                            3 => 5,
+                            _ => 6,
                         };
                     }
-                    BuildingKind::FarmPlot => food_slots += 9 * (b.tier as u32),
-                    BuildingKind::Pasture => food_slots += 6 * (b.tier as u32),
-                    BuildingKind::Granary => food_slots += 9 * (b.tier as u32),
-                    BuildingKind::Windmill => food_slots += 12,
-                    BuildingKind::TownHall => housing_slots += 3 * (b.tier as u32),
-                    BuildingKind::Dock => food_slots += 6 * (b.tier as u32),
+                    BuildingKind::FarmPlot => {
+                        farms += 1;
+                        food_slots += 3 * (b.tier as u32);
+                    }
+                    BuildingKind::Pasture => food_slots += 3 * (b.tier as u32),
+                    BuildingKind::Granary => food_slots += 4 * (b.tier as u32),
+                    BuildingKind::Windmill => food_slots += 5,
+                    BuildingKind::TownHall => housing_slots += 2 * (b.tier as u32),
+                    BuildingKind::Dock => food_slots += 3 * (b.tier as u32),
                     BuildingKind::Apothecary => has_apothecary = true,
                     BuildingKind::Well => has_well = true,
                     _ => {}
                 }
             }
         }
+        if dwellings == 0 {
+            housing_slots += 6;
+        }
+        food_slots += if farms == 0 { 10 } else { 4 };
         {
             let t = &world.towns[t_idx];
             if t.has_fishing_water {
-                food_slots += 8;
+                food_slots += 3;
             }
             if t.known_techs.contains(&TechId::CropRotation) {
-                food_slots += 10;
+                food_slots += 6;
             }
-            food_slots += (t.canals_count as u32) * 8;
+            food_slots += (t.canals_count as u32) * 4;
             if t.completed_great_works.contains(&GreatWorkKind::DeepCistern) {
-                food_slots += 10;
+                food_slots += 6;
             }
             if t.granary_food >= 120 {
-                food_slots += 8;
+                food_slots += 4;
             }
         }
-        let cap = housing_slots.min(food_slots + 8).clamp(14, 240) as u16;
+        let cap = housing_slots.min(food_slots + 6).clamp(8, 128) as u16;
         world.towns[t_idx].carrying_capacity = cap;
 
         let hearth_shield = season == Season::Winter
@@ -520,25 +540,33 @@ fn process_local_births(world: &mut SimWorld, town_id: TownId, year: u32) {
     }
 
     let fill_pct = (pop * 100) / cap.max(1);
-    if fill_pct >= 115 {
+    if fill_pct >= 108 {
         return;
     }
 
     // Pure local carrying-capacity birth probability (NO global magic population cutoff!)
-    let base_bp: u32 = if fill_pct < 55 {
-        4_200 // Spacious frontier / recovering town: 42%/yr per married couple
-    } else if fill_pct < 80 {
-        2_800
-    } else if fill_pct < 98 {
-        1_500
+    // Gently tapers as towns mature so Standard worlds settle around 450-900 pop & Grand around 900-1600!
+    let base_bp: u32 = if fill_pct < 50 {
+        3_600
+    } else if fill_pct < 75 {
+        2_100
+    } else if fill_pct < 92 {
+        1_050
     } else {
-        500
+        350
     };
-    let food_bonus = if granary >= pop * 2 { 550 } else { 0 };
-    let birth_bp = (base_bp + food_bonus).min(5_200);
+    let size_dampen = if pop >= 95 {
+        50
+    } else if pop >= 65 {
+        70
+    } else {
+        100
+    };
+    let food_bonus = if granary >= pop * 2 { 350 } else { 0 };
+    let birth_bp = (((base_bp + food_bonus) * size_dampen) / 100).min(4_200);
 
     let mut births_this_year = 0u32;
-    let max_births_per_town = ((cap / 10) + 3).min(9);
+    let max_births_per_town = ((cap / 14) + 2).min(6);
 
     for &pid in &residents {
         if births_this_year >= max_births_per_town {
@@ -735,6 +763,7 @@ pub fn spawn_new_person(
         hunger: 92,
         thirst: 95,
         energy: 92,
+        company: 75,
         stress: 0,
         mind,
         traits,
@@ -1116,6 +1145,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
         tile: new_center,
         condition: 100,
         property_id: None,
+        crop_kind: CropKind::Wheat,
         crop_growth: 0,
         soil_health: 100,
         abandoned_years: 0,

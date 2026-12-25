@@ -33,6 +33,13 @@ pub struct CliConfig {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum WildlifeHit {
+    Deer(usize),
+    Livestock(usize),
+    Predator(usize),
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum SimSpeed {
     Paused,
     X1,
@@ -819,10 +826,48 @@ impl GenesisApp {
             if !c.active {
                 continue;
             }
-            let (wx, wy) = self.interp_tile_pos(c.prev_tile, c.tile);
+            let (wx, wy) = if c.vis_initialized {
+                (c.vis_x, c.vis_y)
+            } else {
+                self.interp_tile_pos(c.prev_tile, c.tile)
+            };
             let sp = self.world_to_screen(wx, wy);
             if sp.distance(screen_pos) <= max_r {
                 return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn pick_wildlife_at(&self, screen_pos: Pos2) -> Option<WildlifeHit> {
+        if self.cam.zoom < 0.65 {
+            return None;
+        }
+        let max_r = (13.0 * self.cam.zoom).clamp(13.0, 24.0);
+        for (idx, herd) in self.world.deer_herds.iter().enumerate() {
+            if herd.count == 0 {
+                continue;
+            }
+            let (wx, wy) = if herd.vis.initialized {
+                (herd.vis.x, herd.vis.y)
+            } else {
+                (herd.tile.0 as f32 + 0.5, herd.tile.1 as f32 + 0.5)
+            };
+            let sp = self.world_to_screen(wx, wy);
+            if sp.distance(screen_pos) <= max_r {
+                return Some(WildlifeHit::Deer(idx));
+            }
+        }
+        for (idx, animal) in self.world.ambient_life.livestock.iter().enumerate() {
+            let sp = self.world_to_screen(animal.x, animal.y);
+            if sp.distance(screen_pos) <= max_r {
+                return Some(WildlifeHit::Livestock(idx));
+            }
+        }
+        for (idx, pred) in self.world.ambient_life.predators.iter().enumerate() {
+            let sp = self.world_to_screen(pred.x, pred.y);
+            if sp.distance(screen_pos) <= max_r {
+                return Some(WildlifeHit::Predator(idx));
             }
         }
         None
@@ -953,7 +998,7 @@ impl GenesisApp {
         }
 
         // Hover tracking (tile, region name, villager hover ring, cursor screen pos)
-        self.map_hovered = response.hovered() && !ctx.is_pointer_over_area();
+        self.map_hovered = response.hovered();
         if let Some(pos) = response.hover_pos() {
             if self.map_hovered {
                 self.hovered_screen_pos = Some(pos);

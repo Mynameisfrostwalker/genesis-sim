@@ -240,8 +240,9 @@ fn validate_and_finalize_loaded_world(world: &mut SimWorld) -> Result<(), SaveEr
                 .to_string(),
         });
     }
-    // Ensure ephemeral scenes start clean on load and legacy saves have valid spatial buffers.
-    world.active_scenes.clear();
+    // Preserve live non-expired scenes across Save -> Reload for bit-exact `state_hash()` parity;
+    // prune only expired scenes (`ttl_subticks == 0`).
+    world.active_scenes.retain(|s| s.ttl_subticks > 0);
     if world.territory_owner.len() != expected_tiles {
         world.territory_owner = world.tiles.iter().map(|t| t.owner_town).collect();
     }

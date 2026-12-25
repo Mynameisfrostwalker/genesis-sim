@@ -229,9 +229,48 @@ pub fn describe_villager_live_action(world: &SimWorld, pid: PersonId) -> String 
         ActivityMode::InArmy { .. } => "Marching under the realm banner".to_string(),
         ActivityMode::InFieldMission { mission } => {
             if mission.camped_tonight {
-                "Resting by a field campfire for the night".to_string()
+                "Resting by a field campfire, because night fell on the road".to_string()
+            } else if mission.returning_home {
+                format!("Returning home to {}, because their errand is done", town_name)
             } else {
-                format!("{:?} far from {}", mission.kind, town_name)
+                match mission.kind {
+                    crate::types::FieldMissionKind::LandExplore => {
+                        format!("Exploring unknown country, because {} seeks new lands", town_name)
+                    }
+                    crate::types::FieldMissionKind::SeaExplore => {
+                        format!("Charting distant waters, because {} seeks new shores", town_name)
+                    }
+                    crate::types::FieldMissionKind::SettlerExpedition => {
+                        format!("Marching with settlers from {}, because pioneers seek a new home", town_name)
+                    }
+                    crate::types::FieldMissionKind::TradeCaravan => {
+                        format!("Leading a trade caravan from {}, because distant markets pay well", town_name)
+                    }
+                    crate::types::FieldMissionKind::DiplomaticEnvoy => {
+                        format!("Carrying an envoy's seal from {}, because realms must parley", town_name)
+                    }
+                    crate::types::FieldMissionKind::MythicDelve(_) => {
+                        format!("Delving into a mythic site, because ancient power beckons from {}", town_name)
+                    }
+                    crate::types::FieldMissionKind::RuinDelve(_) => {
+                        format!("Searching old ruins, because lost heirlooms lie buried there")
+                    }
+                    crate::types::FieldMissionKind::Pilgrimage(_) => {
+                        "Walking a holy pilgrimage, because faith calls them onward".to_string()
+                    }
+                    crate::types::FieldMissionKind::Tournament(_) => {
+                        "Riding to a grand tournament, because glory awaits the bold".to_string()
+                    }
+                    crate::types::FieldMissionKind::RefugeeFlight(_) => {
+                        format!("Fleeing upheaval from {}, because danger drove them out", town_name)
+                    }
+                    crate::types::FieldMissionKind::ExileRefuge(_) => {
+                        format!("Seeking refuge abroad, because they were banished from {}", town_name)
+                    }
+                    crate::types::FieldMissionKind::CampMarch(_) => {
+                        "Marching with a roving band, because the road is their home".to_string()
+                    }
+                }
             }
         }
         ActivityMode::InTown { task } => {
@@ -442,7 +481,32 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
             world.people[idx].vis.last_auth_tile = cur_tile;
         }
 
-        // Snap cleanly if authoritatively moved > 5 tiles away (e.g., emigration / load)
+        // Smoothly steer InFieldMission travelers directly toward authoritative tile (NO freeze/teleport!)
+        if is_field {
+            let ox = world.people[idx].vis.lane_ox;
+            let oy = world.people[idx].vis.lane_oy;
+            let goal_x = cur_tile.0 as f32 + 0.5 + ox;
+            let goal_y = cur_tile.1 as f32 + 0.5 + oy;
+            let dx = goal_x - world.people[idx].vis.x;
+            let dy = goal_y - world.people[idx].vis.y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let step_max = 2.8 * speed_mult.clamp(0.25, 6.0) * dt;
+            if dist > 10.0 || dist <= step_max {
+                world.people[idx].vis.x = goal_x;
+                world.people[idx].vis.y = goal_y;
+            } else if dist > 0.001 {
+                world.people[idx].vis.x += (dx / dist) * step_max;
+                world.people[idx].vis.y += (dy / dist) * step_max;
+                world.people[idx].vis.facing_left = dx < -0.02;
+                world.people[idx].vis.bob_phase += dt * 7.5;
+            }
+            world.people[idx].vis.last_auth_tile = cur_tile;
+            world.people[idx].vis.waypoints.clear();
+            world.people[idx].vis.pause_secs = 0.0;
+            continue;
+        }
+
+        // Snap cleanly if authoritatively moved > 6 tiles away (e.g., emigration / load)
         let dx_auth = (cur_tile.0 as f32 + 0.5) - world.people[idx].vis.x;
         let dy_auth = (cur_tile.1 as f32 + 0.5) - world.people[idx].vis.y;
         if dx_auth * dx_auth + dy_auth * dy_auth > 36.0 {
@@ -1140,6 +1204,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
         let mut temple_b = None;
         let mut tavern_b = None;
         let mut well_b = None;
+        let mut granary_b = None;
         let mut market_b = None;
         let mut library_b = None;
         let mut guardhouse_b = None;
@@ -1154,6 +1219,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                     BuildingKind::Temple => temple_b = Some((bid, b.tile)),
                     BuildingKind::Tavern => tavern_b = Some((bid, b.tile)),
                     BuildingKind::Well => well_b = Some((bid, b.tile)),
+                    BuildingKind::Granary => granary_b = Some((bid, b.tile)),
                     BuildingKind::Market => market_b = Some((bid, b.tile)),
                     BuildingKind::Library => library_b = Some((bid, b.tile)),
                     BuildingKind::Guardhouse => guardhouse_b = Some((bid, b.tile)),
@@ -1225,9 +1291,20 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                 energy,
                 hunger,
                 thirst,
+                company,
                 home_prop,
                 cur_tile,
+                owned_work_b,
             )) = world.people.get(pid.index()).map(|p| {
+                let work_b = p.owned_properties.iter().find_map(|&prid| {
+                    world.properties.get(prid.index()).and_then(|pr| {
+                        if pr.kind != BuildingKind::Dwelling {
+                            world.buildings.get(pr.building_id.index()).map(|b| (b.id, b.tile, b.kind))
+                        } else {
+                            None
+                        }
+                    })
+                });
                 (
                     p.alive,
                     p.role,
@@ -1238,8 +1315,10 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                     p.energy,
                     p.hunger,
                     p.thirst,
+                    p.company,
                     p.home_property,
                     p.tile,
+                    work_b,
                 )
             }) else {
                 continue;
@@ -1275,16 +1354,37 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                 })
                 .unwrap_or(center);
 
-            let farm_b = if farms.is_empty() {
-                None
-            } else {
-                Some(farms[(pid.0 as usize) % farms.len()])
-            };
-            let smithy_b = if workshops.is_empty() {
-                None
-            } else {
-                Some(workshops[(pid.0 as usize) % workshops.len()])
-            };
+            // Real property-bound work anchor (owned FarmPlot/Workshop first, fallback to town pool!)
+            let farm_b = owned_work_b
+                .and_then(|(bid, tile, k)| {
+                    if matches!(k, BuildingKind::FarmPlot | BuildingKind::Pasture) {
+                        Some((bid, tile))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if farms.is_empty() {
+                        None
+                    } else {
+                        Some(farms[(pid.0 as usize) % farms.len()])
+                    }
+                });
+            let smithy_b = owned_work_b
+                .and_then(|(bid, tile, k)| {
+                    if !matches!(k, BuildingKind::FarmPlot | BuildingKind::Pasture | BuildingKind::Dwelling) {
+                        Some((bid, tile))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if workshops.is_empty() {
+                        None
+                    } else {
+                        Some(workshops[(pid.0 as usize) % workshops.len()])
+                    }
+                });
             let social_tile = match (pid.0 % 3, tavern_b, well_b) {
                 (0, Some((_, t)), _) => t,
                 (1, _, Some((_, w))) => w,
@@ -1303,7 +1403,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
             let day_salt = world.clock.total_days as usize + pid.0 as usize;
 
             let mut carry = CarryKind::None;
-            let (new_task, mut dest_tile) = match phase {
+            let (new_task, dest_tile) = match phase {
                 DayPhase::Night => {
                     if matches!(
                         role,
@@ -1478,7 +1578,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                                 dt = if !forest_edges.is_empty() {
                                     forest_edges[day_salt % forest_edges.len()]
                                 } else {
-                                    pick_walkable_ring_tile(world, center, 5 + (day_salt % 5) as i32, day_salt)
+                                    pick_walkable_ring_tile(world, center, 5 + (day_salt % 9) as i32, day_salt)
                                         .unwrap_or(dt)
                                 };
                                 carry = CarryKind::Timber;
@@ -1555,6 +1655,27 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                         (TownTask::Socializing, social_tile)
                     }
                 }
+            };
+
+            // Real Needs overrides (thirst < 45 -> Well; hunger < 45 -> Granary/Market/Campfire;
+            // energy < 35 -> Home Dwelling; company < 45 -> Tavern/Hall/Social!)
+            let (new_task, mut dest_tile) = if !under_siege && phase != DayPhase::Night {
+                if thirst < 45 {
+                    (TownTask::Foraging, well_b.map(|x| x.1).unwrap_or(center))
+                } else if hunger < 45 {
+                    (
+                        TownTask::Foraging,
+                        granary_b.or(market_b).map(|x| x.1).unwrap_or(center),
+                    )
+                } else if energy < 35 {
+                    (TownTask::Sleeping, home_tile)
+                } else if company < 45 {
+                    (TownTask::Socializing, tavern_b.or(town_hall_b).map(|x| x.1).unwrap_or(social_tile))
+                } else {
+                    (new_task, dest_tile)
+                }
+            } else {
+                (new_task, dest_tile)
             };
 
             if under_siege
@@ -1635,9 +1756,11 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                         p.energy = energy.saturating_add(24).min(100);
                         p.hunger = hunger.saturating_sub(2).max(20);
                         p.thirst = thirst.saturating_sub(2).max(20);
+                        p.company = company.saturating_add(6).min(100);
                     }
                     DayPhase::Dawn | DayPhase::Day => {
                         p.energy = energy.saturating_sub(8).max(20);
+                        p.company = company.saturating_sub(4).max(25);
                         if !under_siege {
                             p.hunger = hunger.saturating_add(4).min(100);
                             p.thirst = thirst.saturating_add(5).min(100);
@@ -1645,6 +1768,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                     }
                     DayPhase::Dusk => {
                         p.energy = energy.saturating_sub(4).max(25);
+                        p.company = company.saturating_add(14).min(100);
                         if !under_siege {
                             p.hunger = hunger.saturating_add(6).min(100);
                             p.thirst = thirst.saturating_add(6).min(100);
@@ -3386,6 +3510,8 @@ pub fn walk_person_to_tile(
                 rations_days: 18,
                 camped_tonight: false,
                 sponsor_id: None,
+                returning_home: false,
+                path: Vec::new(),
             },
         };
     }
@@ -3514,6 +3640,8 @@ pub fn sponsor_delve(
                 rations_days: 22,
                 camped_tonight: false,
                 sponsor_id: Some(patron),
+                returning_home: false,
+                path: Vec::new(),
             },
         };
     }

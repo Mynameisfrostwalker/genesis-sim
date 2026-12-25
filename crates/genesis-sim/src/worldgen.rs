@@ -1188,7 +1188,7 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
         }
     } else if world.preset == WorldPreset::TwinContinentsStrait && desired >= 2 {
         // Balance west & east continents AND guarantee a healthy inland + coastal mix!
-        let target_coastal = (desired * 2 / 5).max(2).min(desired.saturating_sub(1));
+        let target_coastal = (desired / 3).max(1).min(desired.saturating_sub(1));
         let mut need_west = desired.div_ceil(2);
         let mut need_east = desired - need_west;
         let west_cap = mid_w.saturating_sub(4);
@@ -1254,7 +1254,7 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
     } else if !is_maritime_preset && desired >= 2 {
         // Continental presets (Old World, Pangaea, Riverlands, Steppe, Classic, Three Crowns):
         // Guarantee >= 2 coastal ports (~40%) AND fill remaining ~60% strictly inland first!
-        let target_coastal = (desired * 2 / 5).max(2).min(desired.saturating_sub(1));
+        let target_coastal = (desired / 3).max(1).min(desired.saturating_sub(1));
         let mut coastal_picked = 0usize;
         for &(_, pos) in &coastal_candidates {
             if coastal_picked >= target_coastal || chosen.len() >= desired {
@@ -1861,6 +1861,38 @@ fn create_wanderer_band(
         }
     }
 
+    // Spread the 8 founding band members across 8 distinct walkable tiles within r=1..=3 of start_tile
+    const BAND_OFFSETS: [(i32, i32); 12] = [
+        (0, 0), (1, 0), (-1, 0), (0, 1), (0, -1),
+        (2, -1), (-2, 1), (1, 2), (-1, -2), (2, 1), (-2, -1), (3, 0),
+    ];
+    let mut used_tiles: Vec<(u16, u16)> = Vec::new();
+    for (idx, &pid) in members.iter().enumerate() {
+        let mut chosen_tile = start_tile;
+        for attempt in 0..BAND_OFFSETS.len() {
+            let (dx, dy) = BAND_OFFSETS[(idx + attempt) % BAND_OFFSETS.len()];
+            let nx = start_tile.0 as i32 + dx;
+            let ny = start_tile.1 as i32 + dy;
+            if world.in_bounds(nx, ny) {
+                let cand = (nx as u16, ny as u16);
+                if crate::topology::is_passable_on_foot(world, cand.0, cand.1)
+                    && !used_tiles.contains(&cand)
+                {
+                    chosen_tile = cand;
+                    break;
+                }
+            }
+        }
+        used_tiles.push(chosen_tile);
+        if let Some(p) = world.person_mut(pid) {
+            p.tile = chosen_tile;
+            p.prev_tile = chosen_tile;
+            p.vis.x = chosen_tile.0 as f32 + 0.5;
+            p.vis.y = chosen_tile.1 as f32 + 0.5;
+            p.vis.initialized = true;
+        }
+    }
+
     let leader_name = world.full_name(leader_id);
     world.wanderer_bands.push(WandererBand {
         id: world.wanderer_bands.len() as u16,
@@ -2217,6 +2249,7 @@ fn place_starting_building(
         tile: tile_pos,
         condition: 100,
         property_id: prop_out,
+        crop_kind: CropKind::Wheat,
         crop_growth: 0,
         soil_health: 100,
         abandoned_years: 0,
@@ -2347,6 +2380,7 @@ fn spawn_founding_person(
         hunger: 90,
         thirst: 95,
         energy: 90,
+        company: 75,
         stress: world.rng.gen_range_u32(0, 14) as u8,
         mind,
         traits,

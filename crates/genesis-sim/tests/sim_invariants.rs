@@ -262,6 +262,7 @@ fn unit_diagnostics_catches_injected_violations_honestly() {
         property_id: None,
         crop_growth: 0,
         soil_health: 100,
+        crop_kind: genesis_sim::CropKind::Wheat,
         abandoned_years: 0,
         great_work: None,
     });
@@ -1567,6 +1568,7 @@ fn make_minimal_valid_world() -> SimWorld {
             hunger: 90,
             thirst: 90,
             energy: 90,
+            company: 80,
             stress: 5,
             mind: MindAxes::default(),
             traits: vec![Trait::Brave, Trait::Just],
@@ -1954,5 +1956,295 @@ fn v4_sprints_3_to_8_liveness_and_invariants() {
     assert!(
         d.delayed_overseas_news_delivered > 0,
         "Expected delayed_overseas_news_delivered > 0 on OldWorldAndNewWorld by Year 120"
+    );
+}
+
+// ============================================================================
+// 7. v5.0 Physical Explorers, Food Sprawl, Smooth Caravans & Sprint 31-32
+// ============================================================================
+
+#[test]
+fn v5_physical_explorers_and_no_fake_contact() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+        wanderer_start: false,
+    };
+    let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
+
+    let mut saw_returning_home = false;
+    let mut saw_outbound_walk = false;
+    for _ in 0..30 {
+        world.step_years(1);
+        for p in world.people.iter().filter(|p| p.alive) {
+            if let ActivityMode::InFieldMission { mission: ref fm } = p.activity {
+                if fm.returning_home {
+                    saw_returning_home = true;
+                } else {
+                    saw_outbound_walk = true;
+                }
+            }
+        }
+    }
+
+    let d = world.run_diagnostics();
+    eprintln!(
+        "[v5 Explorers Std 30y] physical_first_contacts={} fake_teleported_contacts={} saw_outbound={} saw_returning={}",
+        d.physical_first_contacts, d.fake_teleported_contacts, saw_outbound_walk, saw_returning_home
+    );
+    assert_eq!(
+        d.fake_teleported_contacts, 0,
+        "Zero fake teleported first contacts allowed"
+    );
+    assert!(
+        d.physical_first_contacts > 0,
+        "Expected physical_first_contacts > 0 by Year 30 on OldWorldAndNewWorld"
+    );
+    assert!(
+        d.total_forbidden_violations() == 0,
+        "Violations at Y30:\n{}",
+        format_diagnostics_report(&d)
+    );
+}
+
+#[test]
+fn v5_real_food_sprawl_and_healthy_economy() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+        wanderer_start: false,
+    };
+    let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
+
+    for target_year in [25u32, 60u32] {
+        while world.clock.year < target_year {
+            world.step_years(1);
+        }
+        let d = world.run_diagnostics();
+        assert_eq!(
+            d.noble_land_without_fields, 0,
+            "Year {}: noble_land_without_fields must be 0",
+            target_year
+        );
+        assert_eq!(
+            d.total_forbidden_violations(),
+            0,
+            "Year {} violations:\n{}",
+            target_year,
+            format_diagnostics_report(&d)
+        );
+
+        for tw in world.towns.iter().filter(|t| t.alive) {
+            let pop = tw
+                .residents
+                .iter()
+                .filter(|&&pid| world.person(pid).is_some_and(|p| p.alive))
+                .count();
+            let farms = world
+                .buildings
+                .iter()
+                .filter(|b| b.town_id == tw.id && b.kind == BuildingKind::FarmPlot)
+                .count();
+            let dwellings = world
+                .buildings
+                .iter()
+                .filter(|b| b.town_id == tw.id && b.kind == BuildingKind::Dwelling)
+                .count();
+            let poor_cnt = tw
+                .residents
+                .iter()
+                .filter(|&&pid| world.person(pid).is_some_and(|p| p.alive && p.wealth < 20))
+                .count();
+            let poor_pct = if pop > 0 { poor_cnt * 100 / pop } else { 0 };
+            eprintln!(
+                "[v5 Econ Y{}] {} pop={} farms={} dwellings={} granary={} treasury={}g net={:+}g debt={}g poor={}%",
+                target_year,
+                tw.name,
+                pop,
+                farms,
+                dwellings,
+                tw.granary_food,
+                tw.treasury,
+                tw.seasonal_ledger.net_gold_flow,
+                tw.debt_total,
+                poor_pct
+            );
+            if pop >= 20 {
+                assert!(
+                    farms >= 8,
+                    "Y{} {}: pop={} expected farms >= 8, got {}",
+                    target_year,
+                    tw.name,
+                    pop,
+                    farms
+                );
+                assert!(
+                    dwellings >= 6,
+                    "Y{} {}: pop={} expected dwellings >= 6, got {}",
+                    target_year,
+                    tw.name,
+                    pop,
+                    dwellings
+                );
+            }
+            assert!(
+                tw.granary_food <= 100_000,
+                "Y{} {}: granary_food runaway {}",
+                target_year,
+                tw.name,
+                tw.granary_food
+            );
+            let peaceful = tw.under_siege.is_none() && tw.blockaded_by.is_none();
+            if peaceful && pop >= 20 && target_year == 60 {
+                assert!(
+                    tw.seasonal_ledger.net_gold_flow > -70,
+                    "Y60 peaceful {} trapped in severe deficit ({:+}g/season)",
+                    tw.name,
+                    tw.seasonal_ledger.net_gold_flow
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn v5_smooth_caravans_and_field_kinematics() {
+    // 1. Default Y0 wanderers occupy distinct tiles (never stacked on 1 tile)
+    let w0 = SimWorld::new_default(314159, WorldPreset::OldWorldAndNewWorld);
+    let mut seen_tiles: BTreeSet<(u16, u16)> = BTreeSet::new();
+    let mut living_y0 = 0usize;
+    for p in w0.people.iter().filter(|p| p.alive) {
+        living_y0 += 1;
+        seen_tiles.insert(p.tile);
+    }
+    assert!(
+        seen_tiles.len() == living_y0,
+        "Y0 wanderers stacked! unique_tiles={} living={}",
+        seen_tiles.len(),
+        living_y0
+    );
+
+    // 2. Active caravans have living merchant_id & smooth monotonic vis_x/vis_y
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+        wanderer_start: false,
+    };
+    let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
+    world.step_years(25);
+    let mut prev_pos: BTreeMap<u32, (f32, f32)> = BTreeMap::new();
+    let mut checked_caravans = 0usize;
+    let mut checked_explorers = 0usize;
+
+    for step in 0..40 {
+        world.step_visual_kinematics(1.0 / 30.0, 1.0);
+        for c in world.caravans.iter().filter(|c| c.active) {
+            if let Some(mid) = c.merchant_id {
+                assert!(
+                    world.person(mid).is_some_and(|p| p.alive),
+                    "Active caravan {:?} has dead/missing merchant {:?}",
+                    c.id,
+                    mid
+                );
+            }
+            if c.vis_initialized {
+                checked_caravans += 1;
+                if let Some(&(px, py)) = prev_pos.get(&c.id.0) {
+                    let jump = ((c.vis_x - px).powi(2) + (c.vis_y - py).powi(2)).sqrt();
+                    assert!(
+                        jump < 1.5,
+                        "Caravan {:?} jumped {:.2} tiles in 1 visual subtick (step {})",
+                        c.id,
+                        jump,
+                        step
+                    );
+                }
+                prev_pos.insert(c.id.0, (c.vis_x, c.vis_y));
+            }
+        }
+        for p in world.people.iter().filter(|p| p.alive) {
+            if matches!(p.activity, ActivityMode::InFieldMission { .. }) {
+                checked_explorers += 1;
+                assert!(
+                    genesis_sim::topology::is_passable_on_foot(&world, p.tile.0, p.tile.1),
+                    "Field traveler {:?} on impassable tile {:?}",
+                    p.id,
+                    p.tile
+                );
+            }
+        }
+        if step % 10 == 9 {
+            world.step_phase();
+        }
+    }
+    eprintln!(
+        "[v5 Smooth Kinematics] active_caravan_samples={} field_traveler_samples={}",
+        checked_caravans, checked_explorers
+    );
+}
+
+#[test]
+fn v5_sprint31_32_invariants_and_liveness() {
+    // 1. Year-1 wanderer inhabit_button_gate returns Err("Locked: ...")
+    let w1 = SimWorld::new_default(314159, WorldPreset::OldWorldAndNewWorld);
+    let adult = w1
+        .people
+        .iter()
+        .find(|p| p.alive && p.age >= 16)
+        .expect("living adult at Y1")
+        .id;
+    for action in [
+        genesis_sim::InhabitGateAction::Migrate,
+        genesis_sim::InhabitGateAction::TradeTrip,
+        genesis_sim::InhabitGateAction::SendEnvoy,
+        genesis_sim::InhabitGateAction::WarAndPeace,
+        genesis_sim::InhabitGateAction::VassalCharter,
+        genesis_sim::InhabitGateAction::Delve,
+    ] {
+        let res = genesis_sim::inhabit::inhabit_button_gate(&w1, adult, action);
+        assert!(
+            matches!(res, Err(msg) if msg.starts_with("Locked:")),
+            "Y1 gate for {:?} must return Err(\"Locked: ...\"), got {:?}",
+            action,
+            res
+        );
+    }
+
+    // 2. Run to Y150 and verify all Sprint 31-32 invariants + liveness
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+        wanderer_start: false,
+    };
+    let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
+    world.step_years(150);
+    let d = world.run_diagnostics();
+    eprintln!(
+        "[v5 Sprint 31-32 Y150]\n{}",
+        format_diagnostics_report(&d)
+    );
+    eprintln!(
+        "v5 liveness Y150: naval_battles_fought={} mid_game_regime_shifts={} puritan_reformations={} physical_first_contacts={} fake_teleported_contacts={}",
+        d.naval_battles_fought,
+        d.mid_game_regime_shifts,
+        d.puritan_reformations,
+        d.physical_first_contacts,
+        d.fake_teleported_contacts
+    );
+    assert_eq!(d.noble_land_without_fields, 0);
+    assert_eq!(d.lingering_battle_anims, 0);
+    assert_eq!(d.duplicate_or_malformed_realm_names, 0);
+    assert_eq!(d.contradictory_bloc_nature, 0);
+    assert_eq!(d.insult_card_spam, 0);
+    assert_eq!(d.fake_teleported_contacts, 0);
+    assert_eq!(
+        d.total_forbidden_violations(),
+        0,
+        "Y150 forbidden violations:\n{}",
+        format_diagnostics_report(&d)
     );
 }

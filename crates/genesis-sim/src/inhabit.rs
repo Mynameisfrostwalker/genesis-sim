@@ -10,13 +10,13 @@ use crate::id::{
 };
 use crate::types::{
     ActivityMode, AuthorityLevel, Betrothal, Building, BuildingKind, BurgherRank, CommandResult,
-    CopingTrait, CouncilSeat, CulturalTradition, Culture, DeathCause, DebtLoan, DilemmaCard,
-    DilemmaChoice, DiplomaticPact, FeudalContract, FieldMissionKind, GovernmentForm, HeirCandidate,
-    HookStrength, InteractionKind, InteractionOption, LifePathKind, LifePathProgress,
-    ObligationLevel, OpinionModifier, OutcastKind, PlayerCommand, Property, RelationshipKind,
-    RoleBarKind, SchemeKind, Secret, SecretKind, SocialRole, SuccessionHandoff,
-    SuccessionLaw, Title, TitleTier, TownTask, Trait, WarDirective, WarOutcome, WayOfLife,
-    CULTURE_HYBRID_MIN_ACCEPTANCE, LIFE_PATH_TOTAL_STEPS, MIN_TOWN_SPACING,
+    CopingTrait, CouncilSeat, CropKind, CulturalTradition, Culture, DeathCause, DebtLoan,
+    DilemmaCard, DilemmaChoice, DiplomaticPact, FeudalContract, FieldMissionKind, GovernmentForm,
+    HeirCandidate, HookStrength, InhabitGateAction, InteractionKind, InteractionOption,
+    LifePathKind, LifePathProgress, ObligationLevel, OpinionModifier, OutcastKind, PlayerCommand,
+    Property, RelationshipKind, RoleBarKind, SchemeKind, Secret, SecretKind, SocialRole,
+    SuccessionHandoff, SuccessionLaw, Title, TitleTier, TownTask, Trait, WarDirective, WarOutcome,
+    WayOfLife, CULTURE_HYBRID_MIN_ACCEPTANCE, LIFE_PATH_TOTAL_STEPS, MIN_TOWN_SPACING,
 };
 use crate::world::SimWorld;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,8 +46,214 @@ pub fn step_day_inhabit(world: &mut SimWorld) {
     check_life_path_progress(world, pid);
 
     // 4. Mental Break Dilemma Card when Stress hits 100!
-    if world.pending_dilemma.is_none() && world.person(pid).is_some_and(|p| p.stress >= 100) {
+    if world.pending_dilemma.is_none()
+        && world.person(pid).is_some_and(|p| p.stress >= 100)
+        && can_fire_ambient_card(world, "mental_break")
+    {
         fire_mental_break_dilemma(world, pid);
+        record_ambient_card_fired(world, "mental_break");
+    }
+}
+
+/// Ambient card spam prevention: enforces 8-year (`256`-day) per-card-kind cooldown,
+/// 2-year (`64`-day) global cooldown, and never fires the same `kind_key` twice in a row.
+pub fn can_fire_ambient_card(world: &SimWorld, kind_key: &str) -> bool {
+    let today = world.clock.total_days;
+    if world.counters.last_ambient_card_day > 0
+        && today < world.counters.last_ambient_card_day.saturating_add(64)
+    {
+        return false;
+    }
+    if world.counters.last_ambient_card_kind == kind_key {
+        return false;
+    }
+    if let Some(&last_day) = world.counters.ambient_card_cooldowns.get(kind_key) {
+        if today < last_day.saturating_add(256) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Records an ambient dilemma card firing into the cooldown ledger.
+pub fn record_ambient_card_fired(world: &mut SimWorld, kind_key: &str) {
+    let today = world.clock.total_days;
+    if world.counters.last_ambient_card_kind == kind_key
+        && world.counters.last_ambient_card_day > 0
+        && today < world.counters.last_ambient_card_day.saturating_add(256)
+    {
+        world.counters.insult_card_spam_events =
+            world.counters.insult_card_spam_events.saturating_add(1);
+    }
+    world.counters.last_ambient_card_day = today;
+    world.counters.last_ambient_card_kind = kind_key.to_string();
+    world
+        .counters
+        .ambient_card_cooldowns
+        .insert(kind_key.to_string(), today);
+}
+
+/// Canonical Inhabit Mode button gate checking live world state for all 13 action categories
+/// and returning crisp 1-line `"Locked: ..."` reasons when prerequisites are unmet.
+pub fn inhabit_button_gate(
+    world: &SimWorld,
+    person_id: PersonId,
+    action: InhabitGateAction,
+) -> Result<(), &'static str> {
+    let Some(p) = world.person(person_id) else {
+        return Err("Locked: Unknown character.");
+    };
+    if !p.alive {
+        return Err("Locked: Character is deceased.");
+    }
+    if p.age < 16 {
+        return Err("Locked: Must be at least 16 years old.");
+    }
+    if matches!(p.activity, ActivityMode::Imprisoned { .. }) {
+        return Err("Locked: Cannot act while imprisoned.");
+    }
+    let home = p.home_town;
+    let known_other_towns: Vec<TownId> = world
+        .town(home)
+        .map(|t| {
+            t.known_towns
+                .iter()
+                .copied()
+                .filter(|&kt| kt != home && world.town(kt).is_some_and(|ot| ot.alive))
+                .collect()
+        })
+        .unwrap_or_default();
+    let my_title = crate::titles::primary_title(world, person_id);
+    let my_top = my_title.map(|t| crate::titles::top_liege(world, t));
+    let has_known_foreign_realm = known_other_towns.iter().any(|&kt| {
+        crate::titles::town_top_realm(world, kt).is_some_and(|r| Some(r) != my_top)
+    });
+
+    match action {
+        InhabitGateAction::Migrate => {
+            if crate::titles::is_sitting_ruler(world, person_id) {
+                return Err("Locked: Sitting rulers cannot abandon their realm.");
+            }
+            if known_other_towns.is_empty() {
+                return Err("Locked: Discover another living town first.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::LeadSettlers => {
+            let pop = world.town(home).map(|t| t.residents.len()).unwrap_or(0);
+            if pop < 10 {
+                return Err("Locked: Home town needs at least 10 residents to spare settlers.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::TradeTrip => {
+            if known_other_towns.is_empty() {
+                return Err("Locked: Discover a trading destination first.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::SendEnvoy => {
+            if my_title.is_none() {
+                return Err("Locked: Only sitting rulers can dispatch envoys.");
+            }
+            if !has_known_foreign_realm {
+                return Err("Locked: Discover a foreign realm first.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::WarAndPeace => {
+            if my_title.is_none() {
+                return Err("Locked: Only sitting rulers can wage war or negotiate peace.");
+            }
+            let at_war = !active_wars_for_ruler(world, person_id).is_empty();
+            if !at_war && !has_known_foreign_realm {
+                return Err("Locked: No active wars and no known foreign realms.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::VassalCharter => {
+            let Some(top) = my_top else {
+                return Err("Locked: Must hold a sovereign title.");
+            };
+            if crate::titles::realm_vassal_titles(world, top).is_empty() {
+                return Err("Locked: No landed vassals under your crown.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::JoinFaction => {
+            let Some(pt) = my_title else {
+                return Err("Locked: Only landed vassals can join realm factions.");
+            };
+            if world.title(pt).is_some_and(|t| t.de_facto_liege.is_none()) {
+                return Err("Locked: Independent sovereigns have no liege to oppose.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::RivalAction => {
+            let has_target = world.town(home).is_some_and(|tw| {
+                tw.residents.iter().any(|&rid| {
+                    rid != person_id
+                        && world.person(rid).is_some_and(|rp| rp.alive && rp.age >= 16)
+                })
+            });
+            if !has_target {
+                return Err("Locked: No eligible adult rivals or nobles in town.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::Enlist => {
+            let has_force = world.camps.iter().any(|c| c.active)
+                || world.town(home).is_some_and(|t| t.garrison_strength > 0);
+            if !has_force {
+                return Err("Locked: No garrison or active mercenary camp available.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::Delve => {
+            let has_ruin = world.ruins.iter().any(|r| {
+                !r.resettled
+                    && (r.buried_gold > 0
+                        || !r.buried_artifacts.is_empty()
+                        || !r.lost_techs.is_empty())
+            });
+            let has_site = world.rules.mysticism.allows_mythic()
+                && world.mythic_sites.iter().any(|s| s.discovered);
+            if !has_ruin && !has_site {
+                return Err("Locked: No discovered mythic sites or active ruins.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::WarDirective => {
+            if my_title.is_none() {
+                return Err("Locked: Only sitting rulers can set war directives.");
+            }
+            if active_wars_for_ruler(world, person_id).is_empty() {
+                return Err("Locked: Realm is currently at peace.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::CultureHybrid => {
+            if world.clock.year < 45 {
+                return Err("Locked: Cultural hybridization requires Year 45+.");
+            }
+            let my_cul = p.culture_id;
+            let has_eligible = world.cultures.get(my_cul.index()).is_some_and(|c| {
+                c.acceptance
+                    .iter()
+                    .any(|(&other, &acc)| other != my_cul && acc >= CULTURE_HYBRID_MIN_ACCEPTANCE)
+            });
+            if !has_eligible {
+                return Err("Locked: Needs 50%+ cultural acceptance with another culture.");
+            }
+            Ok(())
+        }
+        InhabitGateAction::FoundColony => {
+            let sea_ready = world.town(home).is_some_and(|t| t.has_ocean_access && t.dock_tier >= 1);
+            if !sea_ready {
+                return Err("Locked: Requires a coastal town with a Wooden Pier or Harbour.");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -858,37 +1064,10 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
                 })
                 .unwrap_or_default();
 
+            // Always dispatch a physical SettlerExpedition walking to the frontier site (no teleporting!)
             let mut party = vec![pid];
             party.extend(volunteers.iter().copied());
-            if party.len() >= 5 {
-                // Remove departing volunteers from home town & found the new settlement with the full party!
-                for &mid in &party {
-                    if let Some(t) = world.town_mut(home) {
-                        t.residents.retain(|&id| id != mid);
-                    }
-                }
-                if let Some(new_tid) = crate::maritime::found_settlement_from_expedition(
-                    world,
-                    home,
-                    dest,
-                    party.clone(),
-                    origin,
-                    false,
-                ) {
-                    let new_name = world
-                        .town(new_tid)
-                        .map(|t| t.name.clone())
-                        .unwrap_or_else(|| "the frontier settlement".to_string());
-                    CommandResult::ok(format!(
-                        "Led {} settlers to found {} ({})!",
-                        party.len(),
-                        new_name,
-                        origin.label()
-                    ))
-                } else {
-                    CommandResult::err("Could not establish settlement on target frontier tile.")
-                }
-            } else if crate::travel::start_field_mission(
+            if crate::travel::start_field_mission(
                 world,
                 pid,
                 FieldMissionKind::SettlerExpedition,
@@ -907,7 +1086,7 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
                     );
                 }
                 CommandResult::ok(format!(
-                    "Departed with {} companions to found {} on the frontier.",
+                    "Departed on foot with {} companions to found {} on the frontier.",
                     party.len(),
                     origin.label()
                 ))
@@ -1332,6 +1511,7 @@ fn handle_execute_interaction(
                 condition: 100,
                 property_id: Some(pid_prop),
                 crop_growth: 0,
+                crop_kind: CropKind::Wheat,
                 soil_health: 100,
                 abandoned_years: 0,
                 great_work: None,

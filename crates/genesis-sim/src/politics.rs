@@ -426,30 +426,30 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
         let has_guild = world.guilds.iter().any(|g| g.chapters.contains(&tid));
         let has_order = world.orders.iter().any(|o| o.commandery_town == tid);
 
-        let mut nobility_w: i32 = 20 + (wall_tier as i32) * 8 + if at_war { 12 } else { 0 };
-        let mut burghers_w: i32 = 16
-            + (dock_tier as i32) * 10
-            + (trade_partners_len as i32).min(5) * 6
-            + if has_guild { 14 } else { 0 };
-        let mut clergy_w: i32 = 12
-            + (relics_len as i32).min(4) * 6
+        let mut nobility_w: i32 = 16 + (wall_tier as i32) * 14 + if at_war { 18 } else { 0 };
+        let mut burghers_w: i32 = 12
+            + (dock_tier as i32) * 16
+            + (trade_partners_len as i32).min(5) * 9
+            + if has_guild { 22 } else { 0 };
+        let mut clergy_w: i32 = 10
+            + (relics_len as i32).min(4) * 10
             + if has_faith { 6 } else { 0 }
-            + if is_holy_site { 18 } else { 0 }
-            + if has_order { 10 } else { 0 };
-        let mut folk_w: i32 = 18 + (unrest as i32) / 3 + if guild_strike { 14 } else { 0 };
+            + if is_holy_site { 28 } else { 0 }
+            + if has_order { 18 } else { 0 };
+        let mut folk_w: i32 = 14 + (unrest as i32) / 2 + if guild_strike { 22 } else { 0 };
 
         for bid in buildings {
             if let Some(b) = world.buildings.get(bid.index()) {
                 match b.kind {
-                    crate::types::BuildingKind::Guardhouse => nobility_w += 6,
+                    crate::types::BuildingKind::Guardhouse => nobility_w += 10,
                     crate::types::BuildingKind::Market | crate::types::BuildingKind::Dock => {
-                        burghers_w += 8
+                        burghers_w += 14
                     }
                     crate::types::BuildingKind::Temple | crate::types::BuildingKind::Library => {
-                        clergy_w += 9
+                        clergy_w += 14
                     }
                     crate::types::BuildingKind::FarmPlot | crate::types::BuildingKind::Tavern => {
-                        folk_w += 3
+                        folk_w += 4
                     }
                     _ => {}
                 }
@@ -464,7 +464,7 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
                     .is_some_and(|pr| pr.is_noble_estate)
             })
             .count() as i32;
-        nobility_w += noble_estates.min(5) * 4;
+        nobility_w += noble_estates.min(6) * 7;
 
         let total = (nobility_w + burghers_w + clergy_w + folk_w).max(1);
         let t_nob = ((nobility_w * 100) / total).clamp(5, 80) as u8;
@@ -474,9 +474,9 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
 
         let step_toward = |cur: u8, target: u8| -> u8 {
             if cur < target {
-                cur.saturating_add(((target - cur + 2) / 3).max(1)).min(target)
+                cur.saturating_add(((target - cur + 1) / 2).max(1)).min(target)
             } else if cur > target {
-                cur.saturating_sub(((cur - target + 2) / 3).max(1)).max(target)
+                cur.saturating_sub(((cur - target + 1) / 2).max(1)).max(target)
             } else {
                 cur
             }
@@ -493,11 +493,11 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
             continue;
         };
 
-        // Only evaluate regime shifts on independent realm capitals after year 25
+        // Only evaluate regime shifts on independent realm capitals after year 15
         let Some(realm_id) = top_realm else {
             continue;
         };
-        if year < 25 || crate::titles::realm_capital_town(world, realm_id) != Some(tid) {
+        if year < 15 || crate::titles::realm_capital_town(world, realm_id) != Some(tid) {
             continue;
         }
         let Some((cur_gov, holder_opt, tier, is_indep)) = world
@@ -510,18 +510,19 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
             continue;
         }
 
-        // Determine dominant bloc and target GovernmentForm
-        let target_gov = if blocs.burghers >= 42 && blocs.burghers >= blocs.nobility + 6 {
+        // Determine dominant bloc and target GovernmentForm (strictly preserving `contradictory_bloc_nature == 0`)
+        let max_bloc = blocs.nobility.max(blocs.burghers).max(blocs.clergy).max(blocs.folk);
+        let target_gov = if blocs.burghers >= 45 && blocs.burghers >= blocs.nobility {
             if dock_tier > 0 {
                 Some(GovernmentForm::MaritimeRepublic)
             } else {
                 Some(GovernmentForm::FreeCharteredCity)
             }
-        } else if blocs.clergy >= 42 && blocs.clergy >= blocs.nobility + 6 && has_faith {
+        } else if blocs.clergy >= 45 && blocs.clergy >= blocs.nobility && has_faith {
             Some(GovernmentForm::Theocracy)
-        } else if blocs.folk >= 44 && blocs.folk >= blocs.nobility + 8 {
+        } else if blocs.folk >= 48 && blocs.folk >= blocs.nobility {
             Some(GovernmentForm::FreeCharteredCity)
-        } else if blocs.nobility >= 46
+        } else if blocs.nobility >= 48
             && matches!(
                 cur_gov,
                 GovernmentForm::MaritimeRepublic
@@ -536,6 +537,7 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
         };
 
         let wants_shift = target_gov.is_some_and(|g| g != cur_gov);
+        let mut updated_dom_years = dom_years;
         if is_spring {
             if let Some(tw) = world.town_mut(tid) {
                 if wants_shift {
@@ -543,6 +545,7 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
                 } else {
                     tw.bloc_dominance_years = tw.bloc_dominance_years.saturating_sub(1);
                 }
+                updated_dom_years = tw.bloc_dominance_years;
             }
         }
 
@@ -558,12 +561,16 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
             .unwrap_or(0);
 
         if let Some(new_gov) = target_gov {
-            if new_gov != cur_gov && dom_years >= 4 && world.rng.chance_pct(if reform_score >= 10 { 35 } else { 20 }) {
-                let old_name = world
-                    .title(realm_id)
+            let forced_contradiction = max_bloc >= 65 && updated_dom_years >= 4;
+            let organic_roll = updated_dom_years >= 2
+                && world.rng.chance_pct(if reform_score >= 10 { 60 } else { 50 });
+            if new_gov != cur_gov && (forced_contradiction || organic_roll) {
+                let cap_base = world
+                    .town(tid)
                     .map(|t| t.name.clone())
-                    .unwrap_or_default();
-                let new_name = crate::titles::format_title_name(tier, new_gov, &old_name);
+                    .unwrap_or_else(|| "Aldermere".to_string());
+                let raw_name = crate::titles::format_title_name(tier, new_gov, &cap_base);
+                let new_name = crate::titles::ensure_unique_realm_name(world, &raw_name, Some(realm_id));
                 if let Some(rt) = world.title_mut(realm_id) {
                     rt.government = new_gov;
                     rt.name = new_name.clone();
@@ -1732,6 +1739,8 @@ fn step_landless_camps(world: &mut SimWorld) {
                             rations_days: 20,
                             camped_tonight: false,
                             sponsor_id: None,
+                            returning_home: false,
+                            path: Vec::new(),
                         },
                     };
                 }

@@ -821,7 +821,7 @@ fn step_missionary_conversion(world: &mut SimWorld) {
 
 fn step_reformations_and_syncretism(world: &mut SimWorld) {
     let year = world.clock.year;
-    if year < 25 || world.faiths.len() >= 18 {
+    if year < 22 || world.faiths.len() >= 18 {
         return;
     }
 
@@ -842,28 +842,28 @@ fn step_reformations_and_syncretism(world: &mut SimWorld) {
         let already_has_living_heresy = world.faiths.iter().any(|f| {
             f.parent_faith == Some(dom_faith) && f.is_heresy && town_counts.contains_key(&f.id)
         });
-        let min_towns = if living_faith_cnt <= 1 { 2 } else { 3 };
+        let min_towns = 2;
         if towns.len() < min_towns || already_has_living_heresy {
             continue;
         }
         let decadent_or_tithe = world.faith(dom_faith).is_some_and(|f| {
-            f.clerical_decadence >= 35
+            f.clerical_decadence >= 25
                 || f.doctrines.contains(&Doctrine::TitheWealth)
-                || f.fervor < 68
+                || f.fervor < 75
         });
-        if !decadent_or_tithe && living_faith_cnt >= 3 {
+        if !decadent_or_tithe && living_faith_cnt > 2 {
             continue;
         }
         let dec_level = world
             .faith(dom_faith)
             .map(|f| f.clerical_decadence)
             .unwrap_or(0);
-        let reform_pct = if living_faith_cnt <= 1 {
-            34
-        } else if dec_level >= 55 {
-            28
+        let reform_pct = if living_faith_cnt <= 2 {
+            38
+        } else if dec_level >= 40 {
+            32
         } else {
-            16
+            24
         };
         if !world.rng.chance_pct(reform_pct) {
             continue;

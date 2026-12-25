@@ -264,6 +264,7 @@ pub fn start_field_mission(
     if !crate::topology::is_passable_on_foot(world, start_tile.0, start_tile.1) {
         start_tile = safe_town_tile(world, origin_town);
     }
+    let path = crate::topology::find_land_route(world, start_tile, target_tile).unwrap_or_default();
 
     if let Some(pm) = world.person_mut(person_id) {
         pm.tile = start_tile;
@@ -278,6 +279,8 @@ pub fn start_field_mission(
                 rations_days: packed_rations,
                 camped_tonight: false,
                 sponsor_id,
+                returning_home: false,
+                path,
             },
         };
         true
@@ -290,19 +293,16 @@ pub fn start_field_mission(
 /// `ActivityMode::WildernessExile`, and moving `LandlessCamp` groups.
 pub fn step_phase_travelers(world: &mut SimWorld) {
     let phase = world.clock.phase;
-    // Run on Dawn (movement/resupply/discoveries) and Night (field camps/rations) to halve full-people scans!
-    if matches!(phase, DayPhase::Day | DayPhase::Dusk) {
-        return;
-    }
     let is_winter = world.clock.season == Season::Winter;
     let is_blizzard = world.climate.global_weather == WeatherKind::Blizzard;
 
-    // On Day 2 of each season (including Year 1 Spring Day 2!), dispatch visible land explorers.
+    // On Day 2 of each season (starting Year 1 Summer / Year 2 Spring), dispatch visible land explorers.
     if phase == DayPhase::Dawn && world.clock.day_in_season == 2 {
         step_season_land_explorers(world);
     }
 
-    // 1. Advance active LandlessCamp marches so captain + band walk together strictly on land.
+    // 1. Advance active LandlessCamp marches on Dawn so captain + band walk together strictly on land.
+    if phase == DayPhase::Dawn {
     let camp_count = world.camps.len();
     for ci in 0..camp_count {
         let (active, tile, target, leader_id, members) = {
@@ -348,6 +348,7 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                 world.camps[ci].rations_days = 10;
             }
         }
+    }
     }
 
     // 2. Advance every individual `InFieldMission` and `WildernessExile` traveler.
@@ -472,34 +473,69 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                     }
                 }
 
-                // Movement speed: 2 daily steps on Dawn + 15..45% Exploration bonus step!
+                // Smooth per-phase daytime stepping: 1 tile per daytime phase (Dawn, Day, Dusk)
+                // along `mission.path` (fallback `step_one_land_tile`) instead of multi-tile bursts!
                 let prev_dist = chebyshev_dist(cur_tile, mission.target_tile);
-                let bonus_step_pct = 15 + ((exploration as u32) * 30) / 100;
-                let steps = if world.rng.chance_pct(bonus_step_pct) { 3 } else { 2 };
-                for _ in 0..steps {
-                    if chebyshev_dist(cur_tile, mission.target_tile) <= 1 {
+                let mut stepped = false;
+                if chebyshev_dist(cur_tile, mission.target_tile) > 1 {
+                    while let Some(&next_wp) = mission.path.first() {
+                        if next_wp == cur_tile {
+                            mission.path.remove(0);
+                            continue;
+                        }
+                        if chebyshev_dist(cur_tile, next_wp) <= 1
+                            && crate::topology::is_passable_on_foot(world, next_wp.0, next_wp.1)
+                            && exiled_from.is_none_or(|bf| !is_inside_town_perimeter(world, bf, next_wp))
+                        {
+                            cur_tile = mission.path.remove(0);
+                            stepped = true;
+                        } else {
+                            mission.path.clear();
+                        }
                         break;
                     }
-                    if let Some(next) =
-                        step_one_land_tile(world, cur_tile, mission.target_tile, false, exiled_from)
-                    {
-                        cur_tile = next;
-                    } else {
-                        break;
+                    if !stepped {
+                        if let Some(next) =
+                            step_one_land_tile(world, cur_tile, mission.target_tile, false, exiled_from)
+                        {
+                            cur_tile = next;
+                            stepped = true;
+                        }
                     }
                 }
                 let new_dist = chebyshev_dist(cur_tile, mission.target_tile);
 
-                // En-route discoveries (once per day on DayPhase::Dawn!).
-                record_en_route_discoveries(world, pid, mission.origin_town, cur_tile);
+                // En-route discoveries on Dawn or whenever a LandExplore scout steps onto a new tile!
+                let mut discovered_first_contact = false;
+                if phase == DayPhase::Dawn || (stepped && mission.kind == FieldMissionKind::LandExplore) {
+                    discovered_first_contact =
+                        record_en_route_discoveries(world, pid, mission.origin_town, cur_tile);
+                }
+
+                // If an outbound LandExplore scout made first contact, flip them to walk home with word!
+                if discovered_first_contact
+                    && mission.kind == FieldMissionKind::LandExplore
+                    && !mission.returning_home
+                {
+                    let origin_center = world
+                        .town(mission.origin_town)
+                        .filter(|t| t.alive)
+                        .map(|t| find_nearest_walkable_land(world, t.center))
+                        .unwrap_or(cur_tile);
+                    mission.returning_home = true;
+                    mission.target_tile = origin_center;
+                    mission.path =
+                        crate::topology::find_land_route(world, cur_tile, origin_center)
+                            .unwrap_or_default();
+                }
 
                 // Bounded mission & delve safeguard (4-12 days on site): NEVER freeze on a river/site tile!
-                let stuck_against_barrier = new_dist >= prev_dist && prev_dist > 2;
+                let stuck_against_barrier = new_dist >= prev_dist && prev_dist > 2 && !stepped;
                 let is_delve = matches!(
                     mission.kind,
                     FieldMissionKind::MythicDelve(_) | FieldMissionKind::RuinDelve(_)
                 );
-                let timed_out_delve = is_delve && mission.rations_days <= 12;
+                let timed_out_delve = is_delve && !mission.returning_home && mission.rations_days <= 12;
 
                 if let Some(p) = world.person_mut(pid) {
                     p.prev_tile = p.tile;
@@ -509,8 +545,24 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                     };
                 }
 
-                // Arrival OR bounded delve completion / blocked-path safeguard!
-                if new_dist <= 2 || timed_out_delve || (stuck_against_barrier && mission.rations_days <= 15) {
+                // Arrival handling: returning_home only finishes upon physically reaching origin_town (<= 2 tiles)!
+                if mission.returning_home {
+                    let origin_alive = world.town(mission.origin_town).is_some_and(|t| t.alive);
+                    if new_dist <= 2 || !origin_alive || (stuck_against_barrier && mission.rations_days <= 4) {
+                        let safe = safe_town_tile(world, mission.origin_town);
+                        if let Some(p) = world.person_mut(pid) {
+                            p.prev_tile = p.tile;
+                            p.tile = if new_dist <= 2 { cur_tile } else { safe };
+                            p.carrying = CarryKind::None;
+                            p.activity = ActivityMode::InTown {
+                                task: TownTask::Idle,
+                            };
+                        }
+                    }
+                } else if new_dist <= 2
+                    || timed_out_delve
+                    || (stuck_against_barrier && mission.rations_days <= 15)
+                {
                     handle_mission_arrival(world, pid, mission);
                 }
             }
@@ -658,7 +710,7 @@ fn record_en_route_discoveries(
     person_id: PersonId,
     origin_town: TownId,
     tile: (u16, u16),
-) {
+) -> bool {
     // First-sighting terrain discovery chronicle (shared with `people.rs`).
     crate::people::record_terrain_discovery(world, person_id, tile);
 
@@ -684,7 +736,8 @@ fn record_en_route_discoveries(
         }
     }
 
-    // Nearby town discovery -> First Contact + bidirectional carrier intel!
+    // Nearby town discovery -> Physical First Contact + bidirectional carrier intel!
+    let mut made_first_contact = false;
     let nearby_towns: Vec<TownId> = world
         .towns
         .iter()
@@ -697,16 +750,47 @@ fn record_en_route_discoveries(
             .is_some_and(|t| t.known_towns.contains(&other));
         if !already_known {
             crate::diplomacy::handle_first_contact(world, origin_town, other, Some(person_id));
+            world.counters.physical_first_contacts =
+                world.counters.physical_first_contacts.saturating_add(1);
+            made_first_contact = true;
         }
         exchange_carrier_intel(world, origin_town, other);
     }
 
-    // Nearby Mythic Site discovery.
+    // Nearby Mythic Site discovery + causal Chronicle log!
+    let mut discovered_sites: Vec<(String, (u16, u16))> = Vec::new();
     for site in &mut world.mythic_sites {
         if !site.discovered && chebyshev_dist(site.tile, tile) <= 6 {
             site.discovered = true;
+            discovered_sites.push((site.kind.name().to_string(), site.tile));
         }
     }
+    if !discovered_sites.is_empty() {
+        let pname = world.full_name(person_id);
+        let tname = world
+            .town(origin_town)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "the frontier".to_string());
+        for (sname, stile) in discovered_sites {
+            let rname = world
+                .regions
+                .get(world.tile(stile.0, stile.1).region_id.index())
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| "the wilds".to_string());
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Mystic,
+                true,
+                format!("{} of {} discovered {} in {}", pname, tname, sname, rname),
+                "Physical field scouts came upon an ancient site of power.".to_string(),
+                Some(origin_town),
+                Some(stile),
+                vec![person_id],
+                None,
+            );
+        }
+    }
+    made_first_contact
 }
 
 fn handle_mission_arrival(world: &mut SimWorld, pid: PersonId, mission: FieldMission) {
@@ -933,10 +1017,14 @@ fn handle_mission_arrival(world: &mut SimWorld, pid: PersonId, mission: FieldMis
 /// Dispatches real visible land explorers (`FieldMissionKind::LandExplore`, `CarryKind::Scroll`)
 /// from every living town that has not yet discovered all living same-landmass towns.
 pub fn step_season_land_explorers(world: &mut SimWorld) {
+    // Begin proactive foot exploration from Year 1 Summer / Year 2 Spring onward.
+    if world.clock.year == 1 && world.clock.season == Season::Spring {
+        return;
+    }
     let town_ids: Vec<TownId> = world
         .towns
         .iter()
-        .filter(|t| t.alive && t.under_siege.is_none())
+        .filter(|t| t.alive && t.under_siege.is_none() && t.residents.len() >= 6)
         .map(|t| t.id)
         .collect();
 
@@ -974,7 +1062,7 @@ pub fn step_season_land_explorers(world: &mut SimWorld) {
             .min_by_key(|t| chebyshev_dist(t.center, origin_center))
             .map(|t| t.center)
             .or_else(|| {
-                if world.clock.year <= 15 {
+                if world.clock.year <= 20 {
                     world
                         .regions
                         .iter()
@@ -995,6 +1083,25 @@ pub fn step_season_land_explorers(world: &mut SimWorld) {
                 } else {
                     None
                 }
+            })
+            .or_else(|| {
+                world
+                    .mythic_sites
+                    .iter()
+                    .filter(|s| {
+                        !s.discovered
+                            && crate::topology::is_passable_on_foot(world, s.tile.0, s.tile.1)
+                            && (origin_lm == 0
+                                || world
+                                    .topology
+                                    .landmass_id
+                                    .get(world.tile_idx(s.tile.0, s.tile.1))
+                                    .copied()
+                                    .unwrap_or(0)
+                                    == origin_lm)
+                    })
+                    .min_by_key(|s| chebyshev_dist(s.tile, origin_center))
+                    .map(|s| s.tile)
             });
         let Some(dest_tile) = target_tile else {
             continue;
@@ -1038,6 +1145,22 @@ pub fn step_season_land_explorers(world: &mut SimWorld) {
                 if let Some(p) = world.person_mut(scout_id) {
                     p.carrying = CarryKind::Scroll;
                 }
+                let sname = world.full_name(scout_id);
+                let tname = world
+                    .town(tid)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| "a settlement".to_string());
+                crate::chronicle::log_chronicle(
+                    world,
+                    ChronicleCategory::Founding,
+                    false,
+                    format!("{} set out from {} on foot to explore unknown country", sname, tname),
+                    "Townfolk dispatched a scout to chart neighboring lands and find distant settlements.".to_string(),
+                    Some(tid),
+                    Some(origin_center),
+                    vec![scout_id],
+                    None,
+                );
             }
         }
     }
@@ -1078,8 +1201,54 @@ fn return_traveler_home(world: &mut SimWorld, pid: PersonId, origin_town: TownId
         home_center
     };
 
+    let (cur_tile, cur_kind, cur_sponsor) = match world.person(pid) {
+        Some(p) => match &p.activity {
+            ActivityMode::InFieldMission { mission } => (p.tile, mission.kind, mission.sponsor_id),
+            _ => (p.tile, FieldMissionKind::LandExplore, None),
+        },
+        None => return,
+    };
+    let origin_alive = world.town(origin_town).is_some_and(|t| t.alive);
+    let cur_lm = world
+        .topology
+        .landmass_id
+        .get(world.tile_idx(cur_tile.0, cur_tile.1))
+        .copied()
+        .unwrap_or(0);
+    let home_lm = world
+        .topology
+        .landmass_id
+        .get(world.tile_idx(safe_tile.0, safe_tile.1))
+        .copied()
+        .unwrap_or(0);
+    let same_landmass = cur_lm == 0 || home_lm == 0 || cur_lm == home_lm;
+
+    // Physically walk home tile-by-tile! Only settle immediately if already within <= 2 tiles
+    // or if the home town was destroyed / unreachable across open ocean.
+    if origin_alive && same_landmass && chebyshev_dist(cur_tile, safe_tile) > 2 {
+        let return_path =
+            crate::topology::find_land_route(world, cur_tile, safe_tile).unwrap_or_default();
+        if let Some(p) = world.person_mut(pid) {
+            p.activity = ActivityMode::InFieldMission {
+                mission: FieldMission {
+                    kind: cur_kind,
+                    origin_town,
+                    target_tile: safe_tile,
+                    rations_days: 22,
+                    camped_tonight: false,
+                    sponsor_id: cur_sponsor,
+                    returning_home: true,
+                    path: return_path,
+                },
+            };
+        }
+        return;
+    }
+
     if let Some(p) = world.person_mut(pid) {
+        p.prev_tile = p.tile;
         p.tile = safe_tile;
+        p.carrying = CarryKind::None;
         p.activity = ActivityMode::InTown {
             task: TownTask::Idle,
         };

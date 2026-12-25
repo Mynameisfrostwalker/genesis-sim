@@ -834,6 +834,13 @@ fn draw_history_timeline(app: &mut GenesisApp, ui: &mut egui::Ui, close: &mut bo
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
+                        let cat_col = theme::category_color(entry.category);
+                        ui.label(
+                            RichText::new(format!("[{:?}]", entry.category))
+                                .color(cat_col)
+                                .strong()
+                                .size(11.0),
+                        );
                         ui.label(
                             RichText::new(format!("Y{} {} - {}", entry.year, entry.season.label(), entry.headline))
                                 .color(theme::GOLD_BRIGHT)
@@ -841,7 +848,7 @@ fn draw_history_timeline(app: &mut GenesisApp, ui: &mut egui::Ui, close: &mut bo
                                 .size(12.5),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Clear").clicked() {
+                            if ui.small_button("< Back to History").clicked() {
                                 app.selected_chronicle = None;
                             }
                             if entry.town_id.is_some() || entry.tile.is_some() {
@@ -1319,6 +1326,15 @@ fn draw_target_picker_modal(app: &mut GenesisApp, ctx: &egui::Context, kind: Tar
                             if t.dissolved_year.is_some() || t.de_facto_liege.is_some() || Some(t.id) == top {
                                 continue;
                             }
+                            // Filter out undiscovered realms whose capital lies in an unexplored tile
+                            if let Some(cap_id) = t.capital_town {
+                                if let Some(cap) = app.world.town(cap_id) {
+                                    let rid = app.world.tile(cap.center.0, cap.center.1).region_id;
+                                    if app.world.regions.get(rid.index()).is_some_and(|r| r.discovered_year.is_none()) {
+                                        continue;
+                                    }
+                                }
+                            }
                             let has_truce = top.is_some_and(|my_r| {
                                 app.world.truces.iter().any(|tr| {
                                     tr.expires_year > app.world.clock.year
@@ -1363,6 +1379,15 @@ fn draw_target_picker_modal(app: &mut GenesisApp, ctx: &egui::Context, kind: Tar
                         for t in &app.world.titles {
                             if t.dissolved_year.is_some() || t.de_facto_liege.is_some() || Some(t.id) == my_top {
                                 continue;
+                            }
+                            // Filter out undiscovered realms
+                            if let Some(cap_id) = t.capital_town {
+                                if let Some(cap) = app.world.town(cap_id) {
+                                    let rid = app.world.tile(cap.center.0, cap.center.1).region_id;
+                                    if app.world.regions.get(rid.index()).is_some_and(|r| r.discovered_year.is_none()) {
+                                        continue;
+                                    }
+                                }
                             }
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&t.name).strong());
@@ -1674,8 +1699,10 @@ fn draw_target_picker_modal(app: &mut GenesisApp, ctx: &egui::Context, kind: Tar
                     }
 
                     TargetPickerKind::DelveSiteOrRuin => {
-                        ui.label(RichText::new("Mythic Sites of Power").color(theme::MYTHIC_CYAN).strong());
-                        for s in &app.world.mythic_sites {
+                        ui.label(RichText::new("Discovered Mythic Sites of Power").color(theme::MYTHIC_CYAN).strong());
+                        let mut any_site = false;
+                        for s in app.world.mythic_sites.iter().filter(|s| s.discovered) {
+                            any_site = true;
                             ui.horizontal(|ui| {
                                 ui.label(s.kind.name());
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1684,6 +1711,9 @@ fn draw_target_picker_modal(app: &mut GenesisApp, ctx: &egui::Context, kind: Tar
                                     }
                                 });
                             });
+                        }
+                        if !any_site {
+                            ui.label(RichText::new("No mythic sites discovered yet.").color(theme::TEXT_MUTED).size(11.0));
                         }
                         ui.separator();
                         ui.label(RichText::new("Historical Ruins").color(theme::WARN_AMBER).strong());

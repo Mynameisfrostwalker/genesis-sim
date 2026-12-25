@@ -736,6 +736,8 @@ fn draw_bottom_left_panel(app: &mut GenesisApp, ctx: &egui::Context, _canvas: Re
                                         legend_swatch(ui, theme::GOOD_GREEN, "Prosperous");
                                         legend_swatch(ui, Color32::from_rgb(120, 175, 220), "Steady");
                                         legend_swatch(ui, theme::BAD_RED, "Crisis / Blockaded");
+                                        legend_swatch(ui, theme::GOLD, "Gold line: land route (caravans)");
+                                        legend_swatch(ui, theme::MYTHIC_CYAN, "Cyan line: sea route (merchant ships)");
                                     }
                                     ArtMapMode::Unrest => {
                                         legend_swatch(ui, theme::GOOD_GREEN, "Calm (0-25)");
@@ -992,6 +994,7 @@ fn draw_bottom_action_bar(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rec
                                 }
                             }
                             RoleBarKind::Ruler => {
+                                let gate = |a| genesis_sim::inhabit::inhabit_button_gate(&app.world, pid, a);
                                 let war_lbl = if at_war_count > 0 {
                                     format!("War & Peace ({})", at_war_count)
                                 } else {
@@ -1002,42 +1005,43 @@ fn draw_bottom_action_bar(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rec
                                 } else {
                                     "Currently at peace. Choose a known rival realm to declare war (Offer Peace hidden while at peace)."
                                 };
-                                if role_btn(ui, &war_lbl, at_war_count > 0, war_tip, &mut hovered_tooltip) {
+                                if role_btn_gated(ui, &war_lbl, at_war_count > 0, war_tip, gate(genesis_sim::InhabitGateAction::WarAndPeace), &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::WarAndPeace);
                                 }
                                 if role_btn(ui, "Taxes & Laws", false, "Adjust Realm Taxation, Levies, Crown Authority, Succession Law, and Quarantine.", &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::RealmLaws);
                                 }
-                                if role_btn(ui, "Vassal Charter", false, "Grant Duchies or Vassal Kingdoms and manage feudal obligations.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Vassal Charter", false, "Grant Duchies or Vassal Kingdoms and manage feudal obligations.", gate(genesis_sim::InhabitGateAction::VassalCharter), &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::VassalCharter);
                                 }
-                                if role_btn(ui, "Send Envoy", false, "Dispatch a diplomatic envoy to forge Alliances, Non-Aggression, or Trade Charters.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Send Envoy", false, "Dispatch a diplomatic envoy to forge Alliances, Non-Aggression, or Trade Charters.", gate(genesis_sim::InhabitGateAction::SendEnvoy), &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::SendEnvoy);
                                 }
                                 if role_btn(ui, "Council & Works", false, "Set Town Research Focus, launch Communal Great Works, or sponsor Culture acceptance.", &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::CouncilAndResearch);
                                 }
-                                if role_btn(ui, "War Directive", false, "Direct realm armies: Besiege, Relieve, Blockade Port, Defend Capital, or Lead Host.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "War Directive", false, "Direct realm armies: Besiege, Relieve, Blockade Port, Defend Capital, or Lead Host.", gate(genesis_sim::InhabitGateAction::WarDirective), &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::WarDirective);
                                 }
-                                if role_btn(ui, "Culture", false, "Promote Cultural Acceptance or form a Hybrid Culture (45 yrs + 50% acceptance).", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Culture", false, "Promote Cultural Acceptance or form a Hybrid Culture (45 yrs + 50% acceptance).", gate(genesis_sim::InhabitGateAction::CultureHybrid), &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::CultureAction);
                                 }
-                                if role_btn(ui, "Sponsor Delve", false, "Sponsor an expedition to a Mythic Site of Power or Historical Ruin.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Sponsor Delve", false, "Sponsor an expedition to a Mythic Site of Power or Historical Ruin.", gate(genesis_sim::InhabitGateAction::Delve), &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::DelveSiteOrRuin);
                                 }
                             }
                             RoleBarKind::Noble => {
+                                let gate = |a| genesis_sim::inhabit::inhabit_button_gate(&app.world, pid, a);
                                 if role_btn(ui, "Sway / Bribe", false, "Build alliances and court leverage by swaying or gifting gold to nobles and rulers.", &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::SwayOrBribe);
                                 }
-                                if role_btn(ui, "Plot / Challenge", false, "Launch a hostile scheme, pry secrets, or challenge a rival to an honour duel.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Plot / Challenge", false, "Launch a hostile scheme, pry secrets, or challenge a rival to an honour duel.", gate(genesis_sim::InhabitGateAction::RivalAction), &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::PlotOrChallenge);
                                 }
-                                if role_btn(ui, "Swear Vengeance", false, "Swear a blood oath against a rival (blocked if already sworn against that target).", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Swear Vengeance", false, "Swear a blood oath against a rival (blocked if already sworn against that target).", gate(genesis_sim::InhabitGateAction::RivalAction), &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::SwearVengeance);
                                 }
-                                if role_btn(ui, "Sponsor Delve", false, "Sponsor a younger knight or adventurer to delve a Mythic Site or Historical Ruin.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Sponsor Delve", false, "Sponsor a younger knight or adventurer to delve a Mythic Site or Historical Ruin.", gate(genesis_sim::InhabitGateAction::Delve), &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::DelveSiteOrRuin);
                                 }
                                 if role_btn(ui, "Life Path", false, "Choose or view your 5-step Life Path (Craft, Sword, Shadow, or Faith).", &mut hovered_tooltip) {
@@ -1045,10 +1049,11 @@ fn draw_bottom_action_bar(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rec
                                 }
                             }
                             RoleBarKind::Clergy => {
+                                let gate = |a| genesis_sim::inhabit::inhabit_button_gate(&app.world, pid, a);
                                 if role_btn(ui, "Preach & Sway", false, "Sway local souls, demand conversion, or mediate bitter feuds.", &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::SwayOrBribe);
                                 }
-                                if role_btn(ui, "Delve Relics", false, "Seek ancient codices and relics in Mythic Sites or Historical Ruins.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Delve Relics", false, "Seek ancient codices and relics in Mythic Sites or Historical Ruins.", gate(genesis_sim::InhabitGateAction::Delve), &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::DelveSiteOrRuin);
                                 }
                                 if role_btn(ui, "Study & Tend", false, "Dedicate daily routine to scholarship, tending plagues, and temple duties.", &mut hovered_tooltip) {
@@ -1059,22 +1064,26 @@ fn draw_bottom_action_bar(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rec
                                 }
                             }
                             RoleBarKind::CommonerBurgher => {
+                                let g_trade = genesis_sim::inhabit::inhabit_button_gate(&app.world, pid, genesis_sim::InhabitGateAction::TradeTrip);
+                                let g_rival = genesis_sim::inhabit::inhabit_button_gate(&app.world, pid, genesis_sim::InhabitGateAction::RivalAction);
+                                let g_delve = genesis_sim::inhabit::inhabit_button_gate(&app.world, pid, genesis_sim::InhabitGateAction::Delve);
+                                let g_colony = genesis_sim::inhabit::inhabit_button_gate(&app.world, pid, genesis_sim::InhabitGateAction::FoundColony);
                                 if role_btn(ui, "Work & Craft", false, "Focus your locked occupation on daily craft production and mastery.", &mut hovered_tooltip) {
                                     app.execute_cmd(PlayerCommand::SetDailyOrder(DailyOrder::WorkFocus));
                                 }
                                 if role_btn(ui, "Buy Property", false, "Purchase a Cottage, Workshop, Ship, or Estate to climb the social ladder.", &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::BuyOrUpgradeProperty);
                                 }
-                                if role_btn(ui, "Trade & Guild", false, "Focus on market trading and local merchant contacts.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Trade & Guild", false, "Focus on market trading and local merchant contacts.", g_trade, &mut hovered_tooltip) {
                                     app.execute_cmd(PlayerCommand::SetDailyOrder(DailyOrder::MarketTrade));
                                 }
-                                if role_btn(ui, "Swear Vengeance", false, "Swear vengeance against an enemy (blocked if already sworn against them).", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Swear Vengeance", false, "Swear vengeance against an enemy (blocked if already sworn against them).", g_rival, &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::SwearVengeance);
                                 }
-                                if role_btn(ui, "Delve Site", false, "Venture into a Mythic Site of Power or Historical Ruin for glory and artifacts.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Delve Site", false, "Venture into a Mythic Site of Power or Historical Ruin for glory and artifacts.", g_delve, &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::DelveSiteOrRuin);
                                 }
-                                if role_btn(ui, "Found Colony", false, "Lead an overcrowded frontier settler expedition to found a new town.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Found Colony", false, "Lead an overcrowded frontier settler expedition to found a new town.", g_colony, &mut hovered_tooltip) {
                                     app.execute_cmd(PlayerCommand::FoundFrontierTown {
                                         origin: genesis_sim::FoundingOrigin::OvercrowdedColony,
                                     });
@@ -1084,19 +1093,22 @@ fn draw_bottom_action_bar(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rec
                                 }
                             }
                             RoleBarKind::LandlessCamp => {
+                                let g_conq = genesis_sim::inhabit::inhabit_button_gate(&app.world, pid, genesis_sim::InhabitGateAction::LeadSettlers);
+                                let g_delve = genesis_sim::inhabit::inhabit_button_gate(&app.world, pid, genesis_sim::InhabitGateAction::Delve);
+                                let g_rival = genesis_sim::inhabit::inhabit_button_gate(&app.world, pid, genesis_sim::InhabitGateAction::RivalAction);
                                 if role_btn(ui, "Move Camp", app.pending_move_camp_click, "Click a land tile on the map; your captain and entire band march there together.", &mut hovered_tooltip) {
                                     app.pending_move_camp_click = !app.pending_move_camp_click;
                                     if app.pending_move_camp_click {
                                         app.push_toast(true, "Click any walkable land tile on the map to relocate your camp.");
                                     }
                                 }
-                                if role_btn(ui, "Conquest Adventure", false, "Launch a fought Conquest Adventure against a frontier town.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Conquest Adventure", false, "Launch a fought Conquest Adventure against a frontier town.", g_conq, &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::ConquestAdventure);
                                 }
-                                if role_btn(ui, "Delve Site", false, "Lead your band to delve a Mythic Site of Power or Historical Ruin.", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Delve Site", false, "Lead your band to delve a Mythic Site of Power or Historical Ruin.", g_delve, &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::DelveSiteOrRuin);
                                 }
-                                if role_btn(ui, "Swear Vengeance", false, "Mark an enemy for vengeance (blocked if already sworn).", &mut hovered_tooltip) {
+                                if role_btn_gated(ui, "Swear Vengeance", false, "Mark an enemy for vengeance (blocked if already sworn).", g_rival, &mut hovered_tooltip) {
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::SwearVengeance);
                                 }
                                 if role_btn(ui, "Life Path", false, "Track your 5-step Sword & Adventurer or Shadow Life Path.", &mut hovered_tooltip) {
@@ -1207,6 +1219,34 @@ fn draw_bottom_action_bar(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rec
     }
 }
 
+fn role_btn_gated(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    tooltip: &str,
+    gate: Result<(), &'static str>,
+    hovered_tooltip: &mut Option<ActionTooltip>,
+) -> bool {
+    match gate {
+        Ok(()) => role_btn(ui, label, active, tooltip, hovered_tooltip),
+        Err(reason) => {
+            let btn = egui::Button::new(RichText::new(label).color(theme::TEXT_MUTED).size(11.5))
+                .fill(theme::BG_DARK)
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(54, 60, 76)));
+            let resp = ui.add_enabled(false, btn);
+            if resp.hovered() {
+                *hovered_tooltip = Some(ActionTooltip {
+                    anchor_top_center: resp.rect.center_top(),
+                    title: format!("{} (Locked)", label),
+                    body: reason.to_string(),
+                    is_warning: true,
+                });
+            }
+            false
+        }
+    }
+}
+
 fn role_btn(
     ui: &mut egui::Ui,
     label: &str,
@@ -1226,8 +1266,75 @@ fn role_btn(
     resp.clicked()
 }
 
+fn human_terrain_label(t: genesis_sim::TerrainKind) -> &'static str {
+    use genesis_sim::TerrainKind::*;
+    match t {
+        DeepOcean => "Deep Ocean",
+        ShallowWater => "Coastal Shallows",
+        River => "River",
+        Lake => "Lake",
+        BeachSand => "Sandy Shore",
+        Plains => "Plains",
+        FertileFloodplain => "Fertile Floodplain",
+        Forest => "Woodland",
+        DenseDeepwoods => "Dense Deepwoods",
+        Hills => "Rolling Hills",
+        Mountain => "Mountain",
+        MountainPass => "Mountain Pass",
+        Marsh => "Marshland",
+        Steppe => "Open Steppe",
+        Desert => "Desert",
+        Oasis => "Oasis",
+        Tundra => "Frozen Tundra",
+        SaltFlat => "Salt Flat",
+    }
+}
+
+fn human_ship_label(k: genesis_sim::ShipKind) -> &'static str {
+    use genesis_sim::ShipKind::*;
+    match k {
+        FishingBoat => "Fishing Boat",
+        TradeCog => "Trade Cog",
+        ExplorerCaravel => "Explorer Caravel",
+        WarGalley => "War Galley",
+        TroopTransport => "Troop Transport",
+        CorsairRaider => "Corsair Raider",
+    }
+}
+
+fn human_camp_label(k: genesis_sim::CampKind) -> &'static str {
+    use genesis_sim::CampKind::*;
+    match k {
+        MercenaryCompany => "Mercenary Company",
+        AdventurerBand => "Adventurer Band",
+        OutlawBand => "Outlaw Band",
+    }
+}
+
+fn human_wall_label(w: genesis_sim::WallKind) -> &'static str {
+    use genesis_sim::WallKind::*;
+    match w {
+        None => "Open",
+        TimberPalisade => "Timber Palisade",
+        StoneWall => "Stone Wall",
+        Gatehouse => "Gatehouse",
+        WaterGate => "Water Gate",
+        Watchtower => "Watchtower",
+    }
+}
+
+fn human_road_label(r: genesis_sim::RoadTier) -> &'static str {
+    use genesis_sim::RoadTier::*;
+    match r {
+        None => "Trackless",
+        Dirt => "Dirt Road",
+        Cobble => "Cobblestone Road",
+        PavedHighway => "Paved Highway",
+    }
+}
+
 fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
-    if !app.map_hovered || ctx.is_pointer_over_area() {
+    if !app.map_hovered {
         return;
     }
     let (Some((tx, ty)), Some(cursor)) = (app.opts.hovered_tile, app.hovered_screen_pos) else {
@@ -1239,30 +1346,61 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
 
     let tile = app.world.tile(tx, ty);
     let mut heading = String::new();
-    let mut subline = String::new();
+    let mut lines: Vec<(String, Color32)> = Vec::new();
     let mut accent = theme::GOLD_BRIGHT;
 
-    // 1. Hovered living villager takes crisp priority if zoomed in
+    // 1. Hovered living villager / explorer / merchant takes priority
     if let Some(pid) = app.opts.hovered_person {
         if let Some(p) = app.world.person(pid) {
-            let role = crate::inspector::format_social_role(&app.world, p);
-            let act = match &p.activity {
-                genesis_sim::ActivityMode::InTown { .. } => {
-                    genesis_sim::people::describe_villager_live_action(&app.world, pid)
-                }
-                _ => crate::inspector::describe_activity(&app.world, p),
-            };
-            let carry_str = match p.carrying {
-                genesis_sim::CarryKind::None => "",
-                genesis_sim::CarryKind::Timber => " | Carrying timber",
-                genesis_sim::CarryKind::Stone => " | Carrying stone",
-                genesis_sim::CarryKind::Grain => " | Carrying grain",
-                genesis_sim::CarryKind::Scroll => " | Dispatch",
-                genesis_sim::CarryKind::Torch => " | Torch",
-            };
-            heading = format!("{} · {} (Age {})", app.world.full_name(pid), role, p.age);
-            subline = format!("{}{} | {}g", act, carry_str, p.wealth);
-            accent = theme::GOLD_BRIGHT;
+            let active_caravan = app
+                .world
+                .caravans
+                .iter()
+                .find(|c| c.active && c.merchant_id == Some(pid));
+            if let Some(c) = active_caravan {
+                let origin = app.world.town(c.origin_town).map(|t| t.name.as_str()).unwrap_or("Origin");
+                let target = app.world.town(c.target_town).map(|t| t.name.as_str()).unwrap_or("Destination");
+                heading = format!("{} - Merchant Caravan", app.world.full_name(pid));
+                lines.push((format!("Route: {} -> {}", origin, target), theme::GOLD));
+                lines.push((
+                    format!("Cargo: {} {} | Purse: {}g", c.amount, c.good.label(), c.gold_carried),
+                    theme::TEXT_PRIMARY,
+                ));
+                lines.push((
+                    format!(
+                        "Needs: Food {}% Water {}% Rest {}% Company {}% Health {}",
+                        p.hunger, p.thirst, p.energy, p.company, p.health
+                    ),
+                    theme::TEXT_MUTED,
+                ));
+                accent = theme::GOLD;
+            } else {
+                let role = crate::inspector::format_social_role(&app.world, p);
+                let act = match &p.activity {
+                    genesis_sim::ActivityMode::InTown { .. } => {
+                        genesis_sim::people::describe_villager_live_action(&app.world, pid)
+                    }
+                    _ => crate::inspector::describe_activity(&app.world, p),
+                };
+                let carry_str = match p.carrying {
+                    genesis_sim::CarryKind::None => "",
+                    genesis_sim::CarryKind::Timber => " | Carrying timber",
+                    genesis_sim::CarryKind::Stone => " | Carrying stone",
+                    genesis_sim::CarryKind::Grain => " | Carrying grain",
+                    genesis_sim::CarryKind::Scroll => " | Carrying dispatch",
+                    genesis_sim::CarryKind::Torch => " | Torch",
+                };
+                heading = format!("{} | {} (Age {})", app.world.full_name(pid), role, p.age);
+                lines.push((format!("{}{}", act, carry_str), theme::TEXT_PRIMARY));
+                lines.push((
+                    format!(
+                        "Needs: Food {}% Water {}% Rest {}% Company {}% Health {} | {}g",
+                        p.hunger, p.thirst, p.energy, p.company, p.health, p.wealth
+                    ),
+                    theme::TEXT_MUTED,
+                ));
+                accent = theme::GOLD_BRIGHT;
+            }
         }
     }
 
@@ -1276,8 +1414,13 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                 .unwrap_or_else(|| "Merchant".to_string());
             let origin = app.world.town(c.origin_town).map(|t| t.name.as_str()).unwrap_or("Origin");
             let target = app.world.town(c.target_town).map(|t| t.name.as_str()).unwrap_or("Destination");
-            heading = format!("Trader {} - Caravan ({} -> {})", trader, origin, target);
-            subline = format!("Cargo: {} {} | Purse: {}g", c.amount, c.good.label(), c.gold_carried);
+            let leg = if c.returning { "Returning home" } else { "Outbound" };
+            heading = format!("{} - Caravan ({})", trader, leg);
+            lines.push((format!("Route: {} -> {}", origin, target), theme::GOLD));
+            lines.push((
+                format!("Cargo: {} {} | Purse: {}g", c.amount, c.good.label(), c.gold_carried),
+                theme::TEXT_PRIMARY,
+            ));
             accent = theme::GOLD;
         }
     }
@@ -1285,14 +1428,21 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
     // 1c. Active Army
     if heading.is_empty() {
         if let Some(aidx) = app.pick_army_at(cursor) {
-            let a = &self_army_ref(&app.world, aidx);
+            let a = self_army_ref(&app.world, aidx);
             let rname = app.world.title(a.realm_id).map(|t| t.name.as_str()).unwrap_or("Realm");
             let cmdr = a
                 .commander
                 .map(|cid| app.world.full_name(cid))
                 .unwrap_or_else(|| "Captain".to_string());
             heading = format!("{} Host ({} soldiers)", rname, a.soldiers.len());
-            subline = format!("Led by {} | {} | Morale {}%", cmdr, a.gear_tier.short_label(), a.morale);
+            lines.push((
+                format!("Commander: {} | Gear: {}", cmdr, a.gear_tier.short_label()),
+                theme::TEXT_PRIMARY,
+            ));
+            lines.push((
+                format!("Morale: {}% | Rations: {}d", a.morale, a.rations_days),
+                theme::TEXT_MUTED,
+            ));
             accent = theme::BAD_RED;
         }
     }
@@ -1310,11 +1460,10 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                 .captain_id
                 .map(|cid| app.world.full_name(cid))
                 .unwrap_or_else(|| "Skipper".to_string());
-            heading = format!("{:?} of {} (Hull {}%)", s.kind, owner, s.hull);
+            heading = format!("{} of {} (Hull {}%)", human_ship_label(s.kind), owner, s.hull);
+            lines.push((format!("Captain: {}", cap), theme::TEXT_PRIMARY));
             if let Some(g) = s.cargo_good {
-                subline = format!("Captain {} | Cargo: {} {}", cap, s.cargo_amount, g.label());
-            } else {
-                subline = format!("Captain {}", cap);
+                lines.push((format!("Cargo: {} {}", s.cargo_amount, g.label()), theme::GOLD));
             }
             accent = theme::MYTHIC_CYAN;
         }
@@ -1324,13 +1473,12 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
     if heading.is_empty() {
         if let Some(cidx) = app.pick_camp_at(cursor) {
             let camp = &app.world.camps[cidx];
-            heading = format!("{} ({:?})", camp.name, camp.kind);
-            subline = format!(
-                "Captain {} | {} members | Treasury {}g",
-                app.world.full_name(camp.leader_id),
-                camp.members.len(),
-                camp.treasury
-            );
+            heading = format!("{} ({})", camp.name, human_camp_label(camp.kind));
+            lines.push((
+                format!("Captain: {} | {} members", app.world.full_name(camp.leader_id), camp.members.len()),
+                theme::TEXT_PRIMARY,
+            ));
+            lines.push((format!("Camp Treasury: {}g", camp.treasury), theme::TEXT_MUTED));
             accent = theme::WARN_AMBER;
         }
     }
@@ -1345,15 +1493,51 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
         {
             let tn = app.world.town(sc.town_id).map(|t| t.name.as_str()).unwrap_or("Town");
             heading = format!("Building {} of {} ({}%)", sc.kind.label(), tn, sc.progress);
-            subline = format!(
-                "Timber {}/{} | Stone {}/{}",
-                sc.timber_delivered, sc.timber_needed, sc.stone_delivered, sc.stone_needed
-            );
+            lines.push((
+                format!(
+                    "Timber {}/{} | Stone {}/{}",
+                    sc.timber_delivered, sc.timber_needed, sc.stone_delivered, sc.stone_needed
+                ),
+                theme::TEXT_PRIMARY,
+            ));
             accent = theme::WARN_AMBER;
         }
     }
 
-    // 2. Building / FarmPlot / Great Work / Abandoned Home
+    // 1g. Wildlife (Deer Herd / Grazing Livestock / Wild Predator)
+    if heading.is_empty() {
+        if let Some(hit) = app.pick_wildlife_at(cursor) {
+            match hit {
+                crate::app::WildlifeHit::Deer(idx) => {
+                    let herd = &app.world.deer_herds[idx];
+                    heading = format!("Wild Deer Herd ({} deer)", herd.count);
+                    lines.push((
+                        if herd.vis.fleeing {
+                            "Startled and fleeing nearby movement.".to_string()
+                        } else {
+                            "Grazing peacefully in the wild.".to_string()
+                        },
+                        theme::TEXT_PRIMARY,
+                    ));
+                    accent = theme::GOOD_GREEN;
+                }
+                crate::app::WildlifeHit::Livestock(idx) => {
+                    let a = &app.world.ambient_life.livestock[idx];
+                    let kind = if a.is_cow { "Cattle" } else { "Sheep" };
+                    heading = format!("Grazing {}", kind);
+                    lines.push(("Town pasture livestock (milk, wool & meat).".to_string(), theme::TEXT_PRIMARY));
+                    accent = theme::GOLD;
+                }
+                crate::app::WildlifeHit::Predator(_) => {
+                    heading = "Forest Wolf".to_string();
+                    lines.push(("Wild predator prowling the deep woods.".to_string(), theme::TEXT_PRIMARY));
+                    accent = theme::BAD_RED;
+                }
+            }
+        }
+    }
+
+    // 2. Building / House / FarmPlot / Workshop / Civic / Great Work / Abandoned Home
     if heading.is_empty() {
         if let Some(bid) = tile.building {
             if let Some(b) = app.world.buildings.get(bid.index()) {
@@ -1368,33 +1552,79 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
 
                 if let Some(gw) = b.great_work {
                     heading = format!("{} of {}", gw.label(), town_name);
-                    subline = "Communal Great Work landmark".to_string();
+                    lines.push(("Communal Great Work landmark.".to_string(), theme::TEXT_PRIMARY));
                     accent = theme::GOLD_BRIGHT;
                 } else if b.abandoned_years > 0 {
                     heading = format!("Overgrown {} of {}", b.kind.tier_label(b.tier), town_name);
-                    subline = format!(
-                        "All that is left of an old building (abandoned {}y)",
-                        b.abandoned_years
-                    );
+                    lines.push((
+                        format!("All that is left of an old building (abandoned {}y).", b.abandoned_years),
+                        theme::TEXT_MUTED,
+                    ));
                     accent = theme::TEXT_MUTED;
                 } else if b.kind == genesis_sim::BuildingKind::FarmPlot {
-                    heading = format!("Wheat Field of {}", town_name);
+                    heading = format!("{} Field of {}", b.crop_kind.label(), town_name);
+                    let growth_txt = if app.world.clock.season == genesis_sim::Season::Winter {
+                        "Fallow in Winter".to_string()
+                    } else {
+                        format!("Growth {}% ({})", b.crop_growth, app.world.clock.season.label())
+                    };
                     let worth = prop.map(|p| p.estimated_value).unwrap_or(20);
+                    lines.push((format!("{} | Soil {}% | Worth {}g", growth_txt, b.soil_health, worth), theme::TEXT_PRIMARY));
                     let landlord = prop
                         .and_then(|p| p.owner_id)
-                        .and_then(|oid| app.world.person(oid))
-                        .and_then(|o| app.world.house(o.house_id))
-                        .map(|h| format!("House {}", h.name))
+                        .and_then(|oid| {
+                            let o = app.world.person(oid)?;
+                            let h = app.world.house(o.house_id);
+                            if let Some(hs) = h {
+                                if matches!(o.role, genesis_sim::SocialRole::LandedNoble { .. } | genesis_sim::SocialRole::Ruler { .. }) {
+                                    return Some(format!("House {}", hs.name));
+                                }
+                            }
+                            Some(format!("Freehold: {}", app.world.full_name(oid)))
+                        })
                         .unwrap_or_else(|| "Town Commons".to_string());
                     let tenant = prop
-                        .and_then(|p| p.tenants.first().copied())
-                        .map(|tid| app.world.full_name(tid))
-                        .unwrap_or_else(|| "Freeholder".to_string());
-                    subline = format!(
-                        "Growing {}%, soil {}% | worth {}g | Landlord: {} | Tenant: {}",
-                        b.crop_growth, b.soil_health, worth, landlord, tenant
-                    );
+                        .filter(|p| !p.tenants.is_empty())
+                        .map(|p| {
+                            p.tenants
+                                .iter()
+                                .take(2)
+                                .map(|&tid| app.world.full_name(tid))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_else(|| "Unworked".to_string());
+                    lines.push((format!("Landlord: {} | Tenant: {}", landlord, tenant), theme::TEXT_MUTED));
                     accent = theme::GOOD_GREEN;
+                } else if b.kind == genesis_sim::BuildingKind::Dwelling {
+                    heading = format!("{} of {}", b.kind.tier_label(b.tier), town_name);
+                    if let Some(pr) = prop {
+                        let owner = pr
+                            .owner_id
+                            .map(|oid| app.world.full_name(oid))
+                            .unwrap_or_else(|| "Town Commons".to_string());
+                        let residents: Vec<String> = app
+                            .world
+                            .people
+                            .iter()
+                            .filter(|p| p.alive && p.home_property == Some(pr.id))
+                            .take(4)
+                            .map(|p| app.world.full_name(p.id))
+                            .collect();
+                        let res_txt = if residents.is_empty() {
+                            "Empty".to_string()
+                        } else {
+                            residents.join(", ")
+                        };
+                        lines.push((format!("Residents: {}", res_txt), theme::TEXT_PRIMARY));
+                        lines.push((
+                            format!("Owner: {} | Worth {}g | Cond {}%", owner, pr.estimated_value, b.condition),
+                            theme::TEXT_MUTED,
+                        ));
+                    } else {
+                        lines.push((format!("Condition {}% | Dwelling in {}", b.condition, town_name), theme::TEXT_MUTED));
+                    }
+                    accent = theme::GOLD;
                 } else {
                     heading = format!("{} of {}", b.kind.tier_label(b.tier), town_name);
                     if let Some(pr) = prop {
@@ -1402,15 +1632,19 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                             .owner_id
                             .map(|oid| app.world.full_name(oid))
                             .unwrap_or_else(|| "Town Hall".to_string());
-                        subline = format!(
-                            "worth {}g | Owner: {} | Tenants: {} | Apprentices: {}",
-                            pr.estimated_value,
-                            owner,
-                            pr.tenants.len(),
-                            pr.apprentices.len()
-                        );
+                        lines.push((
+                            format!("Owner: {} | Worth {}g | Cond {}%", owner, pr.estimated_value, b.condition),
+                            theme::TEXT_PRIMARY,
+                        ));
+                        lines.push((
+                            format!("Workers/Tenants: {} | Apprentices: {}", pr.tenants.len(), pr.apprentices.len()),
+                            theme::TEXT_MUTED,
+                        ));
                     } else {
-                        subline = format!("Condition {}% | Public building of {}", b.condition, town_name);
+                        lines.push((
+                            format!("Civic building of {} | Condition {}%", town_name, b.condition),
+                            theme::TEXT_PRIMARY,
+                        ));
                     }
                     accent = theme::GOLD;
                 }
@@ -1418,34 +1652,82 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
         }
     }
 
-    // 3. Mythic Site of Power
+    // 3. Walls / Palisades / Gates / Watchtowers / WaterGates
+    if heading.is_empty() && tile.wall != genesis_sim::WallKind::None {
+        let tn = tile
+            .wall_owner_town
+            .and_then(|tid| app.world.town(tid))
+            .map(|t| t.name.as_str())
+            .unwrap_or("Settlement");
+        heading = format!("{} of {}", human_wall_label(tile.wall), tn);
+        lines.push((
+            match tile.wall {
+                genesis_sim::WallKind::TimberPalisade => "Wooden defensive stockade ring.".to_string(),
+                genesis_sim::WallKind::StoneWall => "Masonry curtain wall defending the town.".to_string(),
+                genesis_sim::WallKind::Gatehouse => "Fortified entrance gate; guards check travellers.".to_string(),
+                genesis_sim::WallKind::WaterGate => "Fortified river/canal chain gate.".to_string(),
+                genesis_sim::WallKind::Watchtower => "Elevated lookout tower watching the approaches.".to_string(),
+                genesis_sim::WallKind::None => String::new(),
+            },
+            theme::TEXT_PRIMARY,
+        ));
+        accent = theme::TEXT_PRIMARY;
+    }
+
+    // 4. Bridges
+    if heading.is_empty() && tile.bridge != genesis_sim::BridgeMaterial::None {
+        let mat = match tile.bridge {
+            genesis_sim::BridgeMaterial::Timber => "Timber Bridge",
+            genesis_sim::BridgeMaterial::TimberBurned => "Burned Timber Bridge",
+            genesis_sim::BridgeMaterial::StoneArch => "Stone Arch Bridge",
+            genesis_sim::BridgeMaterial::None => "Bridge",
+        };
+        heading = mat.to_string();
+        if let Some(br) = app.world.bridges.iter().find(|b| b.tiles.contains(&(tx, ty))) {
+            lines.push((
+                format!("Tolls: {}g this yr ({}g last yr)", br.tolls_this_year, br.tolls_last_year),
+                theme::GOLD,
+            ));
+        } else {
+            lines.push(("Water crossing connecting nearby roads.".to_string(), theme::TEXT_PRIMARY));
+        }
+        accent = theme::GOLD;
+    }
+
+    // 5. Mythic Site of Power (4-line format)
     if heading.is_empty() {
         if let Some(sid) = tile.site {
             if let Some(site) = app.world.mythic_sites.get(sid.index()) {
                 heading = format!("{} (Mythic Site)", site.kind.name());
-                subline = format!("{} | Delves: {}", site.kind.effect_summary(), site.delves_completed);
+                lines.push((site.kind.effect_summary().to_string(), theme::TEXT_PRIMARY));
+                let owner = site
+                    .controlling_town
+                    .and_then(|tid| app.world.town(tid))
+                    .map(|t| t.name.as_str())
+                    .unwrap_or("Unclaimed");
+                lines.push((format!("Controlled by: {} | Delves: {}", owner, site.delves_completed), theme::TEXT_MUTED));
+                lines.push(("Send an explorer or inhabit a hero to delve.".to_string(), theme::MYTHIC_CYAN));
                 accent = theme::MYTHIC_CYAN;
             }
         }
     }
 
-    // 4. Historical Ruin
+    // 6. Historical Ruin
     if heading.is_empty() {
         if let Some(rid) = tile.ruin {
             if let Some(ruin) = app.world.ruins.get(rid.index()) {
                 heading = format!("Ruins of {} (Y{}-Y{})", ruin.old_town_name, ruin.founded_year, ruin.fell_year);
-                subline = format!(
-                    "{} | Buried: {}g, {} lost techs",
-                    ruin.fall_cause,
-                    ruin.buried_gold,
-                    ruin.lost_techs.len()
-                );
+                lines.push((format!("Fell due to: {}", ruin.fall_cause), theme::TEXT_PRIMARY));
+                lines.push((
+                    format!("Buried wealth: {}g | Lost techs: {}", ruin.buried_gold, ruin.lost_techs.len()),
+                    theme::TEXT_MUTED,
+                ));
                 accent = theme::WARN_AMBER;
             }
         }
     }
 
-    // 5. Wilderness Terrain fallback
+    // 7. Infrastructure / Wilderness Terrain fallback
     if heading.is_empty() {
         let region_name = app
             .world
@@ -1454,35 +1736,65 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
             .map(|r| r.name.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("Wilderness");
-        let terrain_str = format!("{:?}", tile.terrain);
-        heading = format!("{} ({})", region_name, terrain_str);
-        if tile.terrain.is_walkable_land() {
-            subline = format!(
-                "Fertility {}% | Woods {}% | Ore {}%",
-                tile.fertility, tile.forest_density, tile.ore_richness
-            );
+        let terrain_str = human_terrain_label(tile.terrain);
+        if tile.road != genesis_sim::RoadTier::None {
+            heading = format!("{} - {}", human_road_label(tile.road), region_name);
         } else {
-            subline = "Navigable waters".to_string();
+            heading = format!("{} ({})", region_name, terrain_str);
+        }
+        let mut infra: Vec<&str> = Vec::new();
+        if tile.has_canal {
+            infra.push("Canal");
+        }
+        if tile.has_levee {
+            infra.push("Levee");
+        }
+        if !infra.is_empty() {
+            lines.push((format!("Works: {}", infra.join(", ")), theme::GOLD));
+        }
+        if let Some(oid) = tile.owner_town {
+            if let Some(t) = app.world.town(oid) {
+                let top_r = titles::top_liege(&app.world, t.barony_title);
+                let rname = app.world.title(top_r).map(|rt| rt.name.as_str()).unwrap_or(t.name.as_str());
+                lines.push((format!("Territory: {} ({})", t.name, rname), theme::GOLD_BRIGHT));
+            }
+        }
+        if tile.terrain.is_walkable_land() {
+            lines.push((
+                format!(
+                    "Weather: {} | Fertility {}% | Woods {}% | Ore {}%",
+                    app.world.climate.global_weather.label(),
+                    tile.fertility,
+                    tile.forest_density,
+                    tile.ore_richness
+                ),
+                theme::TEXT_MUTED,
+            ));
+        } else {
+            lines.push((
+                format!("Weather: {} | Navigable waters", app.world.climate.global_weather.label()),
+                theme::TEXT_MUTED,
+            ));
         }
         accent = theme::TEXT_PRIMARY;
     }
 
-    // Smart flipping placement: flip LEFT of cursor near right edge, ABOVE cursor near bottom edge,
-    // and strictly clamped ABOVE the bottom Role/God Bar (`y_max` guard) with zero hover flicker!
-    let tip_w = 295.0_f32;
-    let tip_h = 62.0_f32;
+    // Smart flipping placement: auto-sized height, flip LEFT near right edge,
+    // ABOVE near bottom edge, strictly clamped ABOVE bottom Role/God Bar!
+    let tip_w = 310.0_f32;
+    let est_tip_h = (32.0 + lines.len() as f32 * 15.5).clamp(48.0, 140.0);
     let bottom_bar_ceiling = (canvas.max.y - 62.0).max(canvas.min.y + 42.0);
     let flip_left = cursor.x + 18.0 + tip_w > canvas.max.x - 8.0;
-    let flip_above = cursor.y + 18.0 + tip_h > bottom_bar_ceiling;
+    let flip_above = cursor.y + 18.0 + est_tip_h > bottom_bar_ceiling;
     let tip_x = if flip_left {
         (cursor.x - tip_w - 14.0).max(canvas.min.x + 8.0)
     } else {
         cursor.x + 18.0
     };
     let tip_y = if flip_above {
-        (cursor.y - tip_h - 14.0).max(canvas.min.y + 42.0)
+        (cursor.y - est_tip_h - 14.0).max(canvas.min.y + 42.0)
     } else {
-        (cursor.y + 16.0).min((bottom_bar_ceiling - tip_h).max(canvas.min.y + 42.0))
+        (cursor.y + 16.0).min((bottom_bar_ceiling - est_tip_h).max(canvas.min.y + 42.0))
     };
 
     egui::Area::new(egui::Id::new("rich_tile_hover_tooltip"))
@@ -1492,15 +1804,15 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
         .fixed_pos(Pos2::new(tip_x, tip_y))
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(18, 22, 34, 242))
+                .fill(Color32::from_rgba_unmultiplied(18, 22, 34, 245))
                 .stroke(Stroke::new(1.1_f32, accent))
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     ui.set_width(tip_w);
                     ui.label(RichText::new(heading).color(accent).strong().size(11.5));
-                    if !subline.is_empty() {
-                        ui.label(RichText::new(subline).color(theme::TEXT_PRIMARY).size(10.5));
+                    for (txt, col) in lines {
+                        ui.label(RichText::new(txt).color(col).size(10.5));
                     }
                 });
         });

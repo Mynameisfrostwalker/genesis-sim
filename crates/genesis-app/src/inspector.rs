@@ -880,14 +880,36 @@ fn draw_town_overview(
             .map(|pr| pr.apprentices.len())
             .sum();
 
-        ui.label(
-            RichText::new(format!(
-                "Land Tenure: {}% noble estates | {}% freehold | Pastures: {} ({} head) | Apprentices: {}",
-                estate_pct, freehold_pct, pastures, town.livestock_head, apprentices
-            ))
-            .color(if estate_pct >= 75 { theme::WARN_AMBER } else { theme::TEXT_PRIMARY })
-            .size(11.5),
-        );
+        let farm_count = town
+            .buildings
+            .iter()
+            .filter(|bid| {
+                app.world
+                    .buildings
+                    .get(bid.index())
+                    .is_some_and(|b| b.kind == BuildingKind::FarmPlot && b.abandoned_years == 0)
+            })
+            .count();
+
+        if farm_count == 0 {
+            ui.label(
+                RichText::new(format!(
+                    "Land: no tilled fields yet | Pastures: {} ({} head) | Apprentices: {}",
+                    pastures, town.livestock_head, apprentices
+                ))
+                .color(theme::TEXT_MUTED)
+                .size(11.5),
+            );
+        } else {
+            ui.label(
+                RichText::new(format!(
+                    "Fields: {} farmed | Estates: {}% | Freehold: {}% | Pastures: {} ({} head) | Apprentices: {}",
+                    farm_count, estate_pct, freehold_pct, pastures, town.livestock_head, apprentices
+                ))
+                .color(if estate_pct >= 75 { theme::WARN_AMBER } else { theme::TEXT_PRIMARY })
+                .size(11.5),
+            );
+        }
     });
     if let Some(pid) = jump_richest {
         app.select_person(pid, false);
@@ -2472,6 +2494,27 @@ fn draw_life_path_card(ui: &mut egui::Ui, lp: &LifePathProgress) {
 
 fn draw_char_details(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
     let mut jump_person: Option<PersonId> = None;
+    let mut jump_tile: Option<(u16, u16)> = None;
+
+    // 0. Live Physical & Social Needs
+    theme::section_card(ui, |ui| {
+        ui.label(
+            RichText::new(format!(
+                "Needs: food {}%  water {}%  rest {}%  company {}%  health {}",
+                person.hunger, person.thirst, person.energy, person.company, person.health
+            ))
+            .color(
+                if person.hunger < 25 || person.thirst < 25 || person.health < 35 {
+                    theme::BAD_RED
+                } else if person.energy < 25 || person.company < 25 {
+                    theme::WARN_AMBER
+                } else {
+                    theme::TEXT_PRIMARY
+                },
+            )
+            .size(11.5),
+        );
+    });
 
     // 1. Family & Wards / Hostages
     theme::section_card(ui, |ui| {
@@ -2532,17 +2575,22 @@ fn draw_char_details(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
             for &pr_id in &person.owned_properties {
                 if let Some(pr) = app.world.properties.get(pr_id.index()) {
                     let tag = if pr.is_noble_estate { " [Estate]" } else { "" };
-                    ui.label(
-                        RichText::new(format!(
-                            "• {}{} | Val {}g | Rent {}g/season | {} tenants",
-                            pr.kind.label(),
-                            tag,
-                            pr.estimated_value,
-                            pr.rent_per_season,
-                            pr.tenants.len()
-                        ))
-                        .size(11.5),
+                    let b_tile = app.world.buildings.get(pr.building_id.index()).map(|b| b.tile);
+                    let lbl = format!(
+                        "- {}{} | Val {}g | Rent {}g/season | {} tenants",
+                        pr.kind.label(),
+                        tag,
+                        pr.estimated_value,
+                        pr.rent_per_season,
+                        pr.tenants.len()
                     );
+                    if b_tile.is_some() {
+                        if ui.link(RichText::new(lbl).size(11.5)).clicked() {
+                            jump_tile = b_tile;
+                        }
+                    } else {
+                        ui.label(RichText::new(lbl).size(11.5));
+                    }
                 }
             }
         }
@@ -2610,6 +2658,9 @@ fn draw_char_details(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
 
     if let Some(pid) = jump_person {
         app.select_person(pid, false);
+    }
+    if let Some(tile) = jump_tile {
+        app.focus_tile(tile, Some(2.0));
     }
 }
 

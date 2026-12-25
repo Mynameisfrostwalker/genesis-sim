@@ -182,11 +182,12 @@ pub fn evaluate_era_requirements(world: &SimWorld, town_id: TownId) -> EraRequir
         Era::Era1 => (
             Some(Era::Era2),
             vec![
-                (pop >= 12, "12+ residents".to_string()),
+                (world.clock.year >= 10, "Year 10+ reached".to_string()),
+                (pop >= 14, "14+ residents".to_string()),
                 (count_era_techs(Era::Era1) >= 4, "4 Era I technologies".to_string()),
                 (
-                    built_structures >= 3,
-                    "3 dwellings, farms, or civic buildings".to_string(),
+                    built_structures >= 4,
+                    "4 dwellings, farms, or civic buildings".to_string(),
                 ),
             ],
         ),
@@ -539,6 +540,19 @@ fn advance_town_research(world: &mut SimWorld, town_id: TownId) {
                 grant_experiential_tech_progress(world, town_id, pt, 7);
                 break;
             }
+        }
+    }
+
+    // Practical Era II stoneworking & masonry momentum for growing/walled/quarrying towns
+    // so thriving towns unlock Masonry & raise Stone Walls cleanly around Year 45-58.
+    if era >= Era::Era2 && !known_techs.contains(&TechId::Masonry) {
+        let masonry_practice = world.town(town_id).is_some_and(|tw| {
+            tw.residents.len() >= 16
+                || tw.wall_tier >= 1
+                || tw.stockpiles[crate::types::GoodKind::Stone as usize] >= 40
+        });
+        if masonry_practice {
+            grant_experiential_tech_progress(world, town_id, TechId::Masonry, 8);
         }
     }
 }

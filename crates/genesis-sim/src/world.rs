@@ -412,10 +412,6 @@ impl SimWorld {
         }
         crate::people::step_subtick_walking(self);
         crate::trade::step_subtick_caravans(self);
-        for scene in &mut self.active_scenes {
-            scene.ttl_subticks = scene.ttl_subticks.saturating_sub(1);
-        }
-        self.active_scenes.retain(|s| s.ttl_subticks > 0);
     }
 
     /// Advances continuous 60-FPS organic villager steering, roaming wildlife (deer, pasture livestock,
@@ -427,6 +423,7 @@ impl SimWorld {
             return;
         }
         crate::people::step_visual_kinematics(self, dt, speed_mult);
+        crate::trade::step_subtick_caravans_visual(self, dt, speed_mult);
         crate::climate::step_wildlife_visual(self, dt, speed_mult);
     }
 
@@ -438,6 +435,11 @@ impl SimWorld {
             p.vis.initialized = true;
             p.vis.waypoints.clear();
             p.vis.pause_secs = 0.0;
+        }
+        for c in &mut self.caravans {
+            c.vis_x = c.tile.0 as f32 + 0.5;
+            c.vis_y = c.tile.1 as f32 + 0.5;
+            c.vis_initialized = true;
         }
         for d in &mut self.deer_herds {
             d.vis.x = d.tile.0 as f32 + 0.5;
@@ -475,6 +477,20 @@ impl SimWorld {
 
     fn step_day_internal(&mut self) {
         self.clock.total_days += 1;
+        // Atomic daily VFX scene TTL prune & combat-scene purge when no war/siege is active
+        let any_war_or_siege = !self.active_wars.is_empty()
+            || self.towns.iter().any(|t| t.alive && t.under_siege.is_some());
+        for scene in &mut self.active_scenes {
+            scene.ttl_subticks = scene.ttl_subticks.saturating_sub(4);
+        }
+        self.active_scenes.retain(|s| {
+            s.ttl_subticks > 0
+                && (any_war_or_siege
+                    || !matches!(
+                        s.kind,
+                        VisualSceneKind::FieldClash | VisualSceneKind::SiegeAssault
+                    ))
+        });
         if !self.wanderer_bands.is_empty() {
             crate::people::step_day_wanderer_bands(self);
         }
@@ -511,6 +527,22 @@ impl SimWorld {
         self.reconcile_wars_and_regencies();
         crate::economy::recompute_all_town_economies(self);
         crate::chronicle::update_milestones(self);
+
+        // Sync discrete mover prev_tile -> tile at end of every day identically at 1x and 100x
+        // so `step_subtick_visual()` never causes 1x vs 100x `state_hash()` divergence!
+        for a in &mut self.armies {
+            if a.active {
+                a.prev_tile = a.tile;
+            }
+        }
+        for s in &mut self.ships {
+            if s.active {
+                s.prev_tile = s.tile;
+            }
+        }
+        for d in &mut self.deer_herds {
+            d.prev_tile = d.tile;
+        }
     }
 
     fn step_season_internal(&mut self) {

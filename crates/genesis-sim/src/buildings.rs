@@ -150,7 +150,7 @@ pub fn can_build(
                     .count();
             match kind {
                 BuildingKind::FarmPlot => {
-                    let cap = (2 + pop / 10).min(10);
+                    let cap = ((pop * 3) / 5).max(4).min(38);
                     if cur_count >= cap {
                         return Err("Farm plot limit reached for town population.".to_string());
                     }
@@ -222,6 +222,38 @@ pub fn queue_scaffold(
     Ok(sid)
 }
 
+/// Deterministic biome-matched crop variety selector for `FarmPlot`s.
+pub fn pick_crop_kind_for_tile(world: &SimWorld, town_id: TownId, tile: (u16, u16)) -> CropKind {
+    let terrain = if world.in_bounds(tile.0 as i32, tile.1 as i32) {
+        world.tile(tile.0, tile.1).terrain
+    } else {
+        TerrainKind::Plains
+    };
+    let h = (town_id.0.wrapping_mul(31)) ^ (tile.0 as u32 * 17) ^ (tile.1 as u32 * 23);
+    match terrain {
+        TerrainKind::FertileFloodplain => {
+            if h % 2 == 0 {
+                CropKind::Rice
+            } else {
+                CropKind::Wheat
+            }
+        }
+        TerrainKind::Plains => match h % 3 {
+            0 => CropKind::Wheat,
+            1 => CropKind::Barley,
+            _ => CropKind::Flax,
+        },
+        TerrainKind::Steppe | TerrainKind::Hills => {
+            if h % 2 == 0 {
+                CropKind::Rye
+            } else {
+                CropKind::Barley
+            }
+        }
+        _ => CropKind::Wheat,
+    }
+}
+
 /// Immediately constructs a starter `Wooden Pier` (`Dock` tier 1) for a coastal town
 /// (used by overseas colony founding so `overseas_colony_zero_tech_or_no_pier == 0`!).
 pub fn build_wooden_pier_immediate(world: &mut SimWorld, town_id: TownId) -> Option<BuildingId> {
@@ -250,6 +282,7 @@ pub fn build_wooden_pier_immediate(world: &mut SimWorld, town_id: TownId) -> Opt
         tile,
         condition: 100,
         property_id: None,
+        crop_kind: CropKind::Wheat,
         crop_growth: 0,
         soil_health: 100,
         abandoned_years: 0,
@@ -303,6 +336,23 @@ pub fn upgrade_town_walls(world: &mut SimWorld, town_id: TownId, stone: bool) ->
     }
 
     let center = town.center;
+    // Place wall scaffold on a cardinal perimeter/gate tile (r=4), NEVER directly on town.center!
+    let mut wall_sc_tile = center;
+    'find_gate: for r in [4i32, 3, 5, 2] {
+        for (dx, dy) in [(0, -r), (r, 0), (0, r), (-r, 0)] {
+            let nx = center.0 as i32 + dx;
+            let ny = center.1 as i32 + dy;
+            if world.in_bounds(nx, ny) {
+                let cand = (nx as u16, ny as u16);
+                if crate::topology::is_passable_on_foot(world, cand.0, cand.1)
+                    && world.tile(cand.0, cand.1).building.is_none()
+                {
+                    wall_sc_tile = cand;
+                    break 'find_gate;
+                }
+            }
+        }
+    }
     let sid = ScaffoldId(world.scaffolds.len() as u32);
     world.scaffolds.push(Scaffold {
         id: sid,
@@ -310,7 +360,7 @@ pub fn upgrade_town_walls(world: &mut SimWorld, town_id: TownId, stone: bool) ->
         kind: BuildingKind::Guardhouse,
         target_tier: if stone { 2 } else { 1 },
         target_building: None,
-        tile: center,
+        tile: wall_sc_tile,
         timber_needed: if stone { 16 } else { 32 },
         timber_delivered: 0,
         stone_needed: if stone { 36 } else { 0 },
@@ -390,7 +440,7 @@ pub fn step_day_scaffolds(world: &mut SimWorld) {
         if i >= world.scaffolds.len() {
             continue;
         }
-        let (tid, progress, t_need, t_del, s_need, s_del) = {
+        let (tid, progress, t_need, t_del, s_need, s_del, sc_tile) = {
             let s = &world.scaffolds[i];
             if s.progress >= 100 {
                 continue;
@@ -402,16 +452,33 @@ pub fn step_day_scaffolds(world: &mut SimWorld) {
                 s.timber_delivered,
                 s.stone_needed,
                 s.stone_delivered,
+                s.tile,
             )
         };
-        let Some((alive, under_siege, guild_strike, has_tools)) = world.town(tid).map(|t| {
-            (
-                t.alive,
-                t.under_siege.is_some(),
-                t.guild_strike_active,
-                t.stockpiles[GoodKind::Tools as usize] > 0,
-            )
-        }) else {
+        let Some((alive, under_siege, guild_strike, has_tools, pop, has_nearby_builder)) =
+            world.town(tid).map(|t| {
+                let nearby = t.residents.iter().any(|&pid| {
+                    world.person(pid).is_some_and(|p| {
+                        p.alive
+                            && matches!(
+                                p.activity,
+                                ActivityMode::InTown {
+                                    task: TownTask::Hauling | TownTask::Working(_)
+                                }
+                            )
+                            && p.tile.0.abs_diff(sc_tile.0).max(p.tile.1.abs_diff(sc_tile.1)) <= 2
+                    })
+                });
+                (
+                    t.alive,
+                    t.under_siege.is_some(),
+                    t.guild_strike_active,
+                    t.stockpiles[GoodKind::Tools as usize] > 0,
+                    t.residents.len(),
+                    nearby,
+                )
+            })
+        else {
             continue;
         };
         if !alive || under_siege || guild_strike {
@@ -445,7 +512,12 @@ pub fn step_day_scaffolds(world: &mut SimWorld) {
         let materials_ready =
             sc.timber_delivered >= sc.timber_needed && sc.stone_delivered >= sc.stone_needed;
         if materials_ready {
-            let step = if has_tools { 18 } else { 12 };
+            // Physical builders within 2 tiles drive +28..36%/day; Y1 bootstrap (pop<=6) full rate; unattended trickle +5%/day
+            let step = if has_nearby_builder || pop <= 8 {
+                if has_tools { 36 } else { 28 }
+            } else {
+                5
+            };
             sc.progress = progress.saturating_add(step).min(100);
             if sc.progress >= 100 {
                 completed_scaffolds.push(sc.id);
@@ -615,7 +687,7 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
             apprentices: Vec::new(),
             estimated_value: 25 * (sc.target_tier as u32),
             rent_per_season: 2 * (sc.target_tier as u32),
-            is_noble_estate: is_noble,
+            is_noble_estate: is_noble && sc.kind == BuildingKind::FarmPlot,
         });
         if let Some(oid) = owner {
             if let Some(p) = world.person_mut(oid) {
@@ -646,6 +718,12 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
         0
     };
 
+    let crop_kind = if sc.kind == BuildingKind::FarmPlot {
+        pick_crop_kind_for_tile(world, sc.town_id, sc.tile)
+    } else {
+        CropKind::Wheat
+    };
+
     world.buildings.push(Building {
         id: bid,
         town_id: sc.town_id,
@@ -654,6 +732,7 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
         tile: sc.tile,
         condition: 100,
         property_id: prop_id_opt,
+        crop_kind,
         crop_growth: initial_crop,
         soil_health: 100,
         abandoned_years: 0,
@@ -764,7 +843,7 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         }
     }
 
-    // Terrain-aware CLOSED contour wall perimeter around inner town buildings (excluding FarmPlot, Pasture, Dock)!
+    // Tight hugging wall perimeter around actual inner town buildings + 1 tile (min 4, max 11)!
     // Never places disconnected floating watchtowers in open ocean!
     let max_b_dist = inner_buildings
         .iter()
@@ -772,11 +851,9 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         .max()
         .unwrap_or(3);
     let radius: i32 = if stone && !already_expanded {
-        (max_b_dist + 2).clamp(5, 7)
-    } else if stone {
-        (max_b_dist + 1).clamp(4, 7)
+        (max_b_dist + 2).clamp(4, 11)
     } else {
-        (max_b_dist + 1).clamp(4, 6)
+        (max_b_dist + 1).clamp(4, 11)
     };
 
     let dock_tile = world.town(town_id).and_then(|t| {
@@ -858,9 +935,44 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         }
     }
 
-    // Only keep boundary tiles connected to a neighbor on the contour (no floating watchtowers!)
-    let boundary_set: std::collections::BTreeSet<(u16, u16)> =
+    // Prune isolated peninsula/water-edge wall stubs (2 passes: must bridge >= 2 wall neighbors
+    // OR directly protect an adjacent inner building!)
+    let mut boundary_set: std::collections::BTreeSet<(u16, u16)> =
         boundary_tiles.iter().copied().collect();
+    let inner_b_set: std::collections::BTreeSet<(u16, u16)> =
+        inner_buildings.iter().copied().collect();
+    for _ in 0..2 {
+        let to_drop: Vec<(u16, u16)> = boundary_set
+            .iter()
+            .copied()
+            .filter(|&(ux, uy)| {
+                let adj_wall = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+                    .iter()
+                    .filter(|&&(ox, oy)| {
+                        let nx = ux as i32 + ox;
+                        let ny = uy as i32 + oy;
+                        nx >= 0 && ny >= 0 && boundary_set.contains(&(nx as u16, ny as u16))
+                    })
+                    .count();
+                let adj_inner_b = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+                    .iter()
+                    .any(|&(ox, oy)| {
+                        let nx = ux as i32 + ox;
+                        let ny = uy as i32 + oy;
+                        nx >= 0 && ny >= 0 && inner_b_set.contains(&(nx as u16, ny as u16))
+                    });
+                adj_wall == 0 || (adj_wall == 1 && !adj_inner_b)
+            })
+            .collect();
+        if to_drop.is_empty() {
+            break;
+        }
+        for pos in to_drop {
+            boundary_set.remove(&pos);
+        }
+    }
+    boundary_tiles.retain(|pos| boundary_set.contains(pos));
+
     let mut new_walls = Vec::new();
     let mut gate_count = 0usize;
     for &(ux, uy) in &boundary_tiles {
@@ -1040,9 +1152,10 @@ pub fn sync_household_housing(world: &mut SimWorld, town_id: TownId) {
             if b.kind == BuildingKind::Dwelling && b.condition > 0 {
                 if let Some(prid) = b.property_id {
                     let cap = match b.tier {
-                        1 => 4,
-                        2 => 6,
-                        _ => 8,
+                        1 => 3,
+                        2 => 4,
+                        3 => 5,
+                        _ => 6,
                     };
                     dwellings.push((prid, bid, cap, 0));
                 }
@@ -1509,6 +1622,7 @@ fn place_great_work_landmark(
             tile,
             condition: 100,
             property_id: None,
+            crop_kind: CropKind::Wheat,
             crop_growth: 0,
             soil_health: 100,
             abandoned_years: 0,
@@ -1550,7 +1664,14 @@ fn plan_town_construction(world: &mut SimWorld, town_id: TownId) {
     else {
         return;
     };
-    if under_siege || scaffolds_len >= 2 || timber < 12 {
+    let max_scaffolds = if pop < 14 {
+        1
+    } else if pop < 40 {
+        2
+    } else {
+        3
+    };
+    if under_siege || scaffolds_len >= max_scaffolds || timber < 12 {
         return;
     }
 
@@ -1566,9 +1687,23 @@ fn plan_town_construction(world: &mut SimWorld, town_id: TownId) {
         stone >= (material_cost(k, tier).1 as u32)
     };
 
-    // Priority 1: First shelter / housing for growing population (0 stone for Mud Hut & Timber Cottage!)
+    // Priority 0.5: Coastal Dock T1 (Wooden Pier = 0 stone!) once town has basic 2 dwellings & 2 farms
+    // so coastal ports reliably launch ships, trade cogs & colonies instead of building farms endlessly!
     let dwellings = count_kind(BuildingKind::Dwelling);
-    if dwellings == 0 || dwellings * 5 < pop + 3 {
+    let farm_cnt = count_kind(BuildingKind::FarmPlot);
+    if has_ocean
+        && dock_tier == 0
+        && dwellings >= 2
+        && farm_cnt >= 2
+        && known_techs.contains(&TechId::Sailing)
+    {
+        if queue_scaffold(world, town_id, BuildingKind::Dock, 1, None).is_ok() {
+            return;
+        }
+    }
+
+    // Priority 1: First shelter / housing for growing population (0 stone for Mud Hut & Timber Cottage!)
+    if dwellings == 0 || dwellings * 3 < pop + 2 {
         let tier = if known_techs.contains(&TechId::Masonry) && can_afford_stone(BuildingKind::Dwelling, 3) {
             3
         } else if known_techs.contains(&TechId::Carpentry) && dwellings >= 1 {
@@ -1583,8 +1718,9 @@ fn plan_town_construction(world: &mut SimWorld, town_id: TownId) {
         }
     }
 
-    // Priority 2: First FarmPlot / Pasture food security (0 stone!)
-    if count_kind(BuildingKind::FarmPlot) < (1 + pop / 12).min(8)
+    // Priority 2: Sprawling FarmPlots & Pastures scaling organically with population (12-38 farms!)
+    let farms_target = ((pop * 3) / 5).max(4).min(38);
+    if farm_cnt < farms_target
         && known_techs.contains(&TechId::Agriculture)
         && can_afford_stone(BuildingKind::FarmPlot, 1)
     {
@@ -1768,7 +1904,8 @@ fn evolve_local_roads_and_engineering(world: &mut SimWorld, town_id: TownId) {
             if is_farm {
                 continue;
             }
-            if dx.abs() <= 2 && dy.abs() <= 2 {
+            // Only baseline traffic on town center (0,0) and 4 cardinal 1-tile street spokes (NO 5x5 slab!)
+            if (dx == 0 && dy.abs() <= 4) || (dy == 0 && dx.abs() <= 4) {
                 world.tiles[tidx].road_traffic = world.tiles[tidx].road_traffic.saturating_add(3);
                 if tidx < world.road_wear.len() {
                     world.road_wear[tidx] = world.road_wear[tidx].saturating_add(6);
@@ -2063,8 +2200,25 @@ fn find_build_tile_for_kind(
     let town = world.town(town_id)?;
     let center = town.center;
     let land_id = town.landmass_id;
+    let pop = town.residents.len();
     let is_rural = matches!(kind, BuildingKind::FarmPlot | BuildingKind::Pasture);
-    let (r_min, r_max) = if is_rural { (4i32, 12i32) } else { (2i32, 7i32) };
+    let wall_radius: i32 = if town.wall_tiles.is_empty() {
+        0
+    } else {
+        town.wall_tiles
+            .iter()
+            .map(|&(wx, wy)| wx.abs_diff(center.0).max(wy.abs_diff(center.1)) as i32)
+            .max()
+            .unwrap_or(0)
+    };
+    let (r_min, r_max) = if is_rural {
+        (
+            if wall_radius > 0 { wall_radius + 1 } else { 3 },
+            (8 + (pop / 6) as i32).clamp(8, 17),
+        )
+    } else {
+        (2i32, (5 + (pop / 12) as i32).clamp(5, 11))
+    };
 
     // O(active): pre-collect ONLY this town's active scaffold tiles
     let active_sc_tiles: Vec<(u16, u16)> = town
@@ -2123,26 +2277,53 @@ fn find_build_tile_for_kind(
                     continue;
                 }
                 let jitter = (crate::people::vis_hash_u32(
-                    seed_salt ^ (ux as u32 * 73856093) ^ (uy as u32 * 19349663),
+                    seed_salt
+                        ^ (ux as u32).wrapping_mul(73856093)
+                        ^ (uy as u32).wrapping_mul(19349663),
                 ) % 14) as i32;
                 let score = if is_rural {
                     let near_river = has_adjacent_water_for_farm(world, ux, uy);
-                    let dist_pen = ((dx * dx + dy * dy) as f32).sqrt() as i32 * 3;
-                    tile.fertility as i32 + if near_river { 22 } else { 0 } - dist_pen + jitter
+                    let mut adj_farms = 0i32;
+                    for (ox, oy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let ax = ux as i32 + ox;
+                        let ay = uy as i32 + oy;
+                        if world.in_bounds(ax, ay) {
+                            if let Some(bid) = world.tile(ax as u16, ay as u16).building {
+                                if world
+                                    .buildings
+                                    .get(bid.index())
+                                    .is_some_and(|b| matches!(b.kind, BuildingKind::FarmPlot | BuildingKind::Pasture))
+                                {
+                                    adj_farms += 1;
+                                }
+                            }
+                        }
+                    }
+                    let dist_pen = ((dx * dx + dy * dy) as f32).sqrt() as i32 * 2;
+                    tile.fertility as i32
+                        + if near_river { 22 } else { 0 }
+                        + (adj_farms * 8).min(20)
+                        - dist_pen
+                        + jitter
                 } else {
-                    // Strongly prefer organic breathing lanes (2-4 open cardinal neighbors)
-                    // and gentle circular/radial sprawl over rigid square blocks!
+                    // Strongly reward open green space & road-adjacent (NOT on road!) organic sprawl
                     let open = count_open_cardinal(ux, uy);
                     let lane_bonus = match open {
-                        4 => 14,
+                        4 => 28,
                         3 => 22,
-                        2 => 16,
-                        1 => 4,
-                        _ => -18,
+                        2 => 8,
+                        1 => -18,
+                        _ => -40,
                     };
-                    let radial_dist = ((dx * dx + dy * dy) as f32).sqrt() as i32 * 5;
-                    let road_bonus = if tile.road != RoadTier::None { 8 } else { 0 };
-                    40 + lane_bonus + road_bonus - radial_dist + jitter
+                    let radial_dist = ((dx * dx + dy * dy) as f32).sqrt() as i32 * 2;
+                    let on_road_pen = if tile.road != RoadTier::None { -14 } else { 0 };
+                    let adj_road = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(ox, oy)| {
+                        let ax = ux as i32 + ox;
+                        let ay = uy as i32 + oy;
+                        world.in_bounds(ax, ay) && world.tile(ax as u16, ay as u16).road != RoadTier::None
+                    });
+                    let road_adj_bonus = if tile.road == RoadTier::None && adj_road { 12 } else { 0 };
+                    40 + lane_bonus + road_adj_bonus + on_road_pen - radial_dist + jitter
                 };
                 if best.is_none_or(|(bs, _)| score > bs) {
                     best = Some((score, (ux, uy)));

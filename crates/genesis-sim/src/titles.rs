@@ -305,11 +305,55 @@ pub fn strip_tier_prefix(raw: &str) -> String {
             break;
         }
     }
+    // Strip any accidental parenthetical suffix like " (Bothorp)"
+    if let Some(idx) = s.find(" (") {
+        s = s[..idx].trim();
+    }
     if s.is_empty() || s.eq_ignore_ascii_case("nameless") {
         "Aldermere".to_string()
     } else {
         s.to_string()
     }
+}
+
+/// Ensures `candidate` is unique among all active (non-dissolved) titles, never appending
+/// malformed parenthetical suffixes (`" (Town)"`) -> `duplicate_or_malformed_realm_names == 0`.
+pub fn ensure_unique_realm_name(
+    world: &SimWorld,
+    candidate: &str,
+    exclude_title_id: Option<TitleId>,
+) -> String {
+    let clean = match candidate.find(" (") {
+        Some(idx) => candidate[..idx].trim().to_string(),
+        None => candidate.trim().to_string(),
+    };
+    let is_taken = |name: &str| -> bool {
+        world.titles.iter().any(|t| {
+            t.dissolved_year.is_none()
+                && Some(t.id) != exclude_title_id
+                && t.name.eq_ignore_ascii_case(name)
+        })
+    };
+    if !is_taken(&clean) {
+        return clean;
+    }
+    let qualifiers = [
+        "High", "Grand", "Outer", "Upper", "Lower", "New", "Old", "Crown", "East", "West",
+        "North", "South",
+    ];
+    for q in qualifiers {
+        let alt = format!("{} {}", q, clean);
+        if !is_taken(&alt) {
+            return alt;
+        }
+    }
+    for num in ["II", "III", "IV", "V", "VI"] {
+        let alt = format!("{} {}", clean, num);
+        if !is_taken(&alt) {
+            return alt;
+        }
+    }
+    format!("{} March", clean)
 }
 
 /// Formats a canonical title name for `(tier, gov, base_name)` without ever duplicating tier prefixes.
@@ -1171,7 +1215,8 @@ pub fn promote_realm_to_tier(
     if t.tier == TitleTier::Barony {
         // Keep Barony intact with its `town_id` and create a higher tier title above it
         let new_id = TitleId(world.titles.len() as u32);
-        let new_name = format_title_name(target_tier, t.government, &base_name);
+        let raw_name = format_title_name(target_tier, t.government, &base_name);
+        let new_name = ensure_unique_realm_name(world, &raw_name, None);
         world.titles.push(Title {
             id: new_id,
             tier: target_tier,
@@ -1232,8 +1277,9 @@ pub fn promote_realm_to_tier(
         }
         Ok(new_id)
     } else {
-        // Duchy -> Kingdom or Kingdom -> Empire upgrades in place cleanly!
-        let new_name = format_title_name(target_tier, t.government, &t.name);
+        // Duchy -> Kingdom or Kingdom -> Empire upgrades in place cleanly from capital base name!
+        let raw_name = format_title_name(target_tier, t.government, &base_name);
+        let new_name = ensure_unique_realm_name(world, &raw_name, Some(top_id));
         if let Some(mt) = world.title_mut(top_id) {
             mt.tier = target_tier;
             mt.name = new_name;
@@ -2005,14 +2051,23 @@ pub fn reconcile_all_titles(world: &mut SimWorld) {
                 continue;
             }
         }
+        let title_id = TitleId(idx as u32);
+        let is_dup = world.titles[idx].dissolved_year.is_none()
+            && world.titles.iter().take(idx).any(|prev| {
+                prev.dissolved_year.is_none() && prev.name.eq_ignore_ascii_case(&name)
+            });
         if name.trim().is_empty()
             || name.to_ascii_lowercase().contains("nameless")
+            || name.contains(" (")
             || (tier == TitleTier::Empire && name.contains("Kingdom of "))
+            || is_dup
         {
-            let fallback = tid_opt
+            let cap_base = realm_capital_town(world, title_id)
+                .or(tid_opt)
                 .and_then(|tid| world.town(tid).map(|town| town.name.clone()))
                 .unwrap_or_else(|| format!("Realm{}", idx + 1));
-            world.titles[idx].name = format_title_name(tier, gov, &fallback);
+            let raw = format_title_name(tier, gov, &cap_base);
+            world.titles[idx].name = ensure_unique_realm_name(world, &raw, Some(title_id));
         }
     }
 
@@ -2505,7 +2560,9 @@ pub fn step_year_titles(world: &mut SimWorld) {
         }
         let cur_tier = world.title(active_realm).map(|t| t.tier).unwrap_or(TitleTier::Barony);
         if cur_tier == TitleTier::Duchy
-            && (town_count >= 3 || (town_count >= 2 && cap_dev >= 35 && cap_era >= crate::types::Era::Era2))
+            && year >= 18
+            && (town_count >= 3
+                || (town_count >= 2 && cap_dev >= 45 && year >= 25 && cap_era >= crate::types::Era::Era2))
         {
             if let Ok(new_id) = promote_realm_to_tier(world, active_realm, TitleTier::Kingdom) {
                 active_realm = new_id;

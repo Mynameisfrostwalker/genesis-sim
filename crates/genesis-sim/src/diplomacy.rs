@@ -286,6 +286,8 @@ pub fn form_pact(
                             rations_days: 20,
                             camped_tonight: false,
                             sponsor_id: None,
+                            returning_home: false,
+                            path: Vec::new(),
                         },
                     };
                 }
@@ -737,6 +739,21 @@ pub fn handle_first_contact(
         return;
     }
 
+    // Track any non-physical contact beyond immediate visual-sighting range (> 7 tiles)
+    if explorer_id.is_none() {
+        if let (Some(ca), Some(cb)) = (
+            world.town(town_a).map(|t| t.center),
+            world.town(town_b).map(|t| t.center),
+        ) {
+            let dx = ca.0.abs_diff(cb.0) as u32;
+            let dy = ca.1.abs_diff(cb.1) as u32;
+            if dx * dx + dy * dy > 7 * 7 {
+                world.counters.fake_teleported_contacts =
+                    world.counters.fake_teleported_contacts.saturating_add(1);
+            }
+        }
+    }
+
     let (Some(name_a), Some(name_b), Some(tile_a)) = (
         world.town(town_a).map(|t| t.name.clone()),
         world.town(town_b).map(|t| t.name.clone()),
@@ -785,7 +802,8 @@ fn refresh_local_intel(world: &mut SimWorld, town_id: TownId) {
     else {
         return;
     };
-    // Direct overland neighbors within 36 tiles on the same landmass discover each other organically
+    // Immediate visual-sighting contact ONLY when towns are practically touching (<= 7 tiles).
+    // Any discovery beyond 7 tiles MUST come from physical explorers, caravans, armies, or ships!
     if landmass != 0 {
         let nearby: Vec<TownId> = world
             .towns
@@ -797,7 +815,7 @@ fn refresh_local_intel(world: &mut SimWorld, town_id: TownId) {
                     && {
                         let dx = ot.center.0.abs_diff(center.0) as u32;
                         let dy = ot.center.1.abs_diff(center.1) as u32;
-                        dx * dx + dy * dy <= 36 * 36
+                        dx * dx + dy * dy <= 7 * 7
                     }
             })
             .map(|ot| ot.id)
@@ -858,16 +876,46 @@ fn mature_betrothals(world: &mut SimWorld) {
                         ft.residents.retain(|&pid| pid != mover);
                     }
                     let dest_center = world.town(to_t).map(|t| t.center).unwrap_or((1, 1));
+                    let start_tile = world
+                        .person(mover)
+                        .map(|p| p.tile)
+                        .unwrap_or_else(|| world.town(from_t).map(|t| t.center).unwrap_or(dest_center));
+                    let same_landmass = world
+                        .town(from_t)
+                        .zip(world.town(to_t))
+                        .is_some_and(|(a, b)| a.landmass_id != 0 && a.landmass_id == b.landmass_id);
                     if let Some(tt) = world.town_mut(to_t) {
                         if !tt.residents.contains(&mover) {
                             tt.residents.push(mover);
                         }
                     }
+                    let walk_path = if same_landmass {
+                        crate::topology::find_land_route(world, start_tile, dest_center)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     if let Some(mp) = world.person_mut(mover) {
                         mp.home_town = to_t;
                         if matches!(mp.activity, ActivityMode::InTown { .. }) {
-                            mp.tile = dest_center;
-                            mp.prev_tile = dest_center;
+                            if same_landmass {
+                                mp.carrying = CarryKind::None;
+                                mp.activity = ActivityMode::InFieldMission {
+                                    mission: FieldMission {
+                                        kind: FieldMissionKind::DiplomaticEnvoy,
+                                        origin_town: to_t,
+                                        target_tile: dest_center,
+                                        rations_days: 30,
+                                        camped_tonight: false,
+                                        sponsor_id: None,
+                                        returning_home: true,
+                                        path: walk_path,
+                                    },
+                                };
+                            } else {
+                                mp.tile = dest_center;
+                                mp.prev_tile = dest_center;
+                            }
                         }
                     }
                 }

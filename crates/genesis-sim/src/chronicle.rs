@@ -44,11 +44,8 @@ pub fn step_year_history(world: &mut SimWorld) {
 /// - 5: First Grand Cathedral or Grand Monument
 /// - 6: First Empire or Era IV Dawn
 pub fn update_milestones(world: &mut SimWorld) {
-    let m0 = world.towns.iter().any(|t| t.alive && t.wall_tier >= 2)
-        || world
-            .tiles
-            .iter()
-            .any(|tile| tile.wall == crate::types::WallKind::StoneWall);
+    // O(towns) check — avoids scanning all map tiles every day!
+    let m0 = world.towns.iter().any(|t| t.alive && t.wall_tier >= 2);
     let m1 = world
         .titles
         .iter()
