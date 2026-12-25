@@ -1141,13 +1141,62 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
         }
     }
 
+    // --- v6 Hard Forbidden Checks (ALL MUST == 0!) ---
+    // 1. Outbound active caravans must carry real cargo (`amount > 0`)
+    for car in &world.caravans {
+        if car.active && !car.returning && car.amount == 0 {
+            d.zero_cargo_outbound_caravans = d.zero_cargo_outbound_caravans.saturating_add(1);
+        }
+    }
+    // 2. Active LandlessCamps must have >= 2 living members AND sit strictly outside towns and off roads
+    for camp in &world.camps {
+        if !camp.active {
+            continue;
+        }
+        let living_members = camp
+            .members
+            .iter()
+            .filter(|&&pid| world.person(pid).is_some_and(|p| p.alive))
+            .count();
+        if living_members < 2 {
+            d.one_member_camps = d.one_member_camps.saturating_add(1);
+        }
+        let near_town = world.towns.iter().any(|t| {
+            t.alive && t.center.0.abs_diff(camp.tile.0).max(t.center.1.abs_diff(camp.tile.1)) < 5
+        });
+        let tile = world.tile(camp.tile.0, camp.tile.1);
+        if near_town || tile.building.is_some() || tile.road != RoadTier::None {
+            d.camp_inside_town_or_on_road = d.camp_inside_town_or_on_road.saturating_add(1);
+        }
+    }
+    // 3. Living Outlaws must NEVER sit calmly as InTown villagers inside a settlement
+    for p in &world.people {
+        if p.alive
+            && matches!(
+                p.role,
+                SocialRole::Outcast {
+                    kind: OutcastKind::Outlaw
+                }
+            )
+            && matches!(p.activity, ActivityMode::InTown { .. })
+        {
+            d.outlaw_inside_town = d.outlaw_inside_town.saturating_add(1);
+        }
+    }
+    // 4. Walls must NEVER be placed on top of Mythic Sites
+    for tile in &world.tiles {
+        if tile.wall != WallKind::None && tile.site.is_some() {
+            d.wall_on_mythic_site = d.wall_on_mythic_site.saturating_add(1);
+        }
+    }
+
     d
 }
 
 /// Formats a concise multi-line audit report listing any non-zero forbidden counters + liveness summary.
 pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
     let mut lines = Vec::new();
-    let checks: [(&str, u32); 60] = [
+    let checks: [(&str, u32); 65] = [
         ("water_walking_entities", d.water_walking_entities),
         ("ships_blocked_by_islands", d.ships_blocked_by_islands),
         ("landlocked_trade_ports", d.landlocked_trade_ports),
@@ -1250,6 +1299,17 @@ pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
         ("contradictory_bloc_nature", d.contradictory_bloc_nature),
         ("insult_card_spam", d.insult_card_spam),
         ("fake_teleported_contacts", d.fake_teleported_contacts),
+        (
+            "zero_cargo_outbound_caravans",
+            d.zero_cargo_outbound_caravans,
+        ),
+        ("one_member_camps", d.one_member_camps),
+        (
+            "camp_inside_town_or_on_road",
+            d.camp_inside_town_or_on_road,
+        ),
+        ("outlaw_inside_town", d.outlaw_inside_town),
+        ("wall_on_mythic_site", d.wall_on_mythic_site),
     ];
 
     lines.push(format!(

@@ -554,6 +554,8 @@ pub enum RoadTier {
 pub enum WallKind {
     None,
     TimberPalisade,
+    TimberGate,
+    TimberTower,
     StoneWall,
     Gatehouse,
     WaterGate,
@@ -1517,6 +1519,12 @@ pub struct Town {
     pub seasonal_ledger: TownLedger,
     #[serde(default)]
     pub colonial_charter_vassal: bool,
+    #[serde(default = "default_wage_bp")]
+    pub dynamic_wage_bp: u16,
+}
+
+fn default_wage_bp() -> u16 {
+    100
 }
 
 /// Nomadic Year-1 wanderer band trekking across untouched land before kindling a hearth
@@ -4487,6 +4495,18 @@ pub struct SimDiagnostics {
     // --- v5 Liveness Metrics ---
     #[serde(default)]
     pub physical_first_contacts: u32,
+
+    // --- v6 Hard Forbidden Counters (ALL MUST == 0!) ---
+    #[serde(default)]
+    pub zero_cargo_outbound_caravans: u32,
+    #[serde(default)]
+    pub one_member_camps: u32,
+    #[serde(default)]
+    pub camp_inside_town_or_on_road: u32,
+    #[serde(default)]
+    pub outlaw_inside_town: u32,
+    #[serde(default)]
+    pub wall_on_mythic_site: u32,
 }
 
 impl SimDiagnostics {
@@ -4551,5 +4571,10 @@ impl SimDiagnostics {
             + self.contradictory_bloc_nature
             + self.insult_card_spam
             + self.fake_teleported_contacts
+            + self.zero_cargo_outbound_caravans
+            + self.one_member_camps
+            + self.camp_inside_town_or_on_road
+            + self.outlaw_inside_town
+            + self.wall_on_mythic_site
     }
 }
