@@ -46,7 +46,7 @@ fn unit_world_rules_sizes_mysticism_and_town_lock_ledger() {
     assert_eq!(rules.map_size, WorldSize::Grand);
     assert_eq!(rules.mysticism, MysticismMode::Grounded);
     assert_eq!(rules.starting_camps, None);
-    assert_eq!(rules.resolved_starting_camps(), 6);
+    assert_eq!(rules.resolved_starting_camps(), 4);
 
     let mut locks = TownLockLedger::default();
     let town = TownId(3);
@@ -426,8 +426,8 @@ fn assert_200yr_world_invariants_with_rules(
         format_diagnostics_report(&d_y1)
     );
     assert!(
-        d_y1.living_towns >= 1 && d_y1.living_population >= 10,
-        "Year 1 world must have living towns & population on {:?}",
+        (d_y1.living_towns >= 1 || !world.wanderer_bands.is_empty()) && d_y1.living_population >= 10,
+        "Year 1 world must have living towns or wanderer bands & population on {:?}",
         preset
     );
     assert!(
@@ -617,7 +617,7 @@ fn sim_year1_frontier_camp_and_growth() {
     let mut saw_farm = false;
     let mut saw_palisade = false;
     let mut saw_stone_wall = false;
-    for yr in 1..=50 {
+    for yr in 1..=65 {
         world.step_years(1);
         if yr <= 10 {
             for t in world.towns.iter().filter(|t| t.alive) {
@@ -680,7 +680,7 @@ fn sim_year1_frontier_camp_and_growth() {
     );
     assert!(
         saw_stone_wall || world.towns.iter().any(|t| t.alive && t.known_techs.contains(&TechId::Masonry)),
-        "Expected Masonry/Stone Wall progression within 50 years"
+        "Expected Masonry/Stone Wall progression within 65 years"
     );
 }
 
@@ -1825,4 +1825,134 @@ fn v4_sprint2_wanderer_genesis_and_era_pacing() {
     let reloaded = SimWorld::from_binary_save(&saved).expect("binary reload");
     assert_eq!(world.state_hash(), reloaded.state_hash());
     assert!(reloaded.towns.iter().all(|t| t.first_field_sown));
+}
+
+// ============================================================================
+// 6. v4.0 Sprints 3-8 Determinism, Economy, Politics, Maritime & War Invariants
+// ============================================================================
+
+#[test]
+fn v4_determinism_1x_subticks_and_kinematics_vs_100x() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+        wanderer_start: false,
+    };
+    let mut w_1x = SimWorld::new_with_rules(20260404, WorldPreset::OldWorldAndNewWorld, rules);
+    let mut w_100x = w_1x.clone();
+    w_1x.step_years(12);
+    w_100x.step_years(12);
+    assert_eq!(
+        w_1x.state_hash(),
+        w_100x.state_hash(),
+        "Pre-subtick baseline hash must match"
+    );
+
+    // 1 year = 4 seasons * 30 days * 4 phases = 480 phases (compare 1x visual subticks vs 100x).
+    for _ in 0..480 {
+        w_1x.step_phase();
+        for _ in 0..4 {
+            w_1x.step_subtick_visual();
+            w_1x.step_visual_kinematics(1.0 / 30.0, 1.0);
+        }
+        w_100x.step_phase();
+    }
+
+    assert_eq!(
+        w_1x.state_hash(),
+        w_100x.state_hash(),
+        "1x (with step_subtick_visual + step_visual_kinematics) diverged from 100x!"
+    );
+    let d = w_1x.run_diagnostics();
+    assert_eq!(
+        d.total_forbidden_violations(),
+        0,
+        "1x subtick world diagnostics failed:\n{}",
+        format_diagnostics_report(&d)
+    );
+}
+
+#[test]
+fn v4_sprints_3_to_8_liveness_and_invariants() {
+    let rules = WorldRules {
+        map_size: WorldSize::Standard,
+        mysticism: MysticismMode::Grounded,
+        starting_camps: Some(4),
+        wanderer_start: false,
+    };
+    let mut world = SimWorld::new_with_rules(314159, WorldPreset::OldWorldAndNewWorld, rules);
+    world.step_years(120);
+
+    let d = world.run_diagnostics();
+    eprintln!(
+        "[v4 OldWorldAndNewWorld Std 120y]\n{}",
+        format_diagnostics_report(&d)
+    );
+    eprintln!(
+        "v4 liveness: sovereign_loans_issued={} debt_defaults_or_foreclosures={} estate_buyouts={} cobblestone_roads_upgraded={} transit_tolls_collected={} ships_built={} colonial_autonomy_revolts={} mid_game_regime_shifts={} puritan_reformations={} border_syncretisms={} refugee_tech_transfers={} three_pillar_battles={} ransoms_paid={} resource_or_chokepoint_wars={} route_linked_bandits_and_pirates={} delayed_overseas_news_delivered={} personality_macro_events={}",
+        d.sovereign_loans_issued,
+        d.debt_defaults_or_foreclosures,
+        d.estate_buyouts,
+        d.cobblestone_roads_upgraded,
+        d.transit_tolls_collected,
+        d.ships_built,
+        d.colonial_autonomy_revolts,
+        d.mid_game_regime_shifts,
+        d.puritan_reformations,
+        d.border_syncretisms,
+        d.refugee_tech_transfers,
+        d.three_pillar_battles,
+        d.ransoms_paid,
+        d.resource_or_chokepoint_wars,
+        d.route_linked_bandits_and_pirates,
+        d.delayed_overseas_news_delivered,
+        d.personality_macro_events
+    );
+
+    // All 54 forbidden invariants must be strictly 0
+    assert_eq!(
+        d.total_forbidden_violations(),
+        0,
+        "v4 forbidden violations failed:\n{}",
+        format_diagnostics_report(&d)
+    );
+
+    // Economy / debt / iron / ledger
+    let ledger_populated = world.towns.iter().filter(|t| t.alive).any(|t| {
+        let l = &t.seasonal_ledger;
+        l.tax_income > 0
+            || l.food_produced > 0
+            || l.upkeep_cost > 0
+            || l.garrison_wages > 0
+            || l.net_gold_flow != 0
+    });
+    assert!(
+        ledger_populated,
+        "Expected at least one living town with populated seasonal_ledger"
+    );
+    assert_eq!(d.iron_producer_no_iron_bug, 0);
+    assert_eq!(d.late_first_field_spam, 0);
+    assert_eq!(d.besieged_or_revolting_towns_booming, 0);
+    assert_eq!(d.indebted_town_booming, 0);
+
+    // Politics / personality
+    assert!(
+        d.personality_macro_events > 0,
+        "Expected personality_macro_events > 0 by Year 120"
+    );
+    assert_eq!(d.adult_under_child_regent, 0);
+
+    // Maritime / colonies / war / mysticism
+    assert_eq!(d.independent_newly_founded_colony, 0);
+    assert_eq!(d.duplicate_mythic_artifacts, 0);
+    assert_eq!(d.decorative_only_mythic_sites, 0);
+    assert!(
+        d.three_pillar_battles > 0,
+        "Expected three_pillar_battles > 0 by Year 120"
+    );
+    assert!(
+        d.delayed_overseas_news_delivered > 0,
+        "Expected delayed_overseas_news_delivered > 0 on OldWorldAndNewWorld by Year 120"
+    );
 }

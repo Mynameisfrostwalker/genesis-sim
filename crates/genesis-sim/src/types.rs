@@ -4068,7 +4068,7 @@ pub enum WatchPin {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeerHerd {
     pub tile: (u16, u16),
-    #[serde(default)]
+    #[serde(skip)]
     pub prev_tile: (u16, u16),
     pub count: u8,
     #[serde(skip)]

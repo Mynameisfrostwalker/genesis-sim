@@ -1998,11 +1998,27 @@ pub fn found_settlement_from_expedition(
         .unwrap_or(1);
 
     // Create Barony Title: EVERY overseas colony is ALWAYS a Colonial Charter Vassal
-    // under the founding crown (`independent_newly_founded_colony == 0`)!
-    let parent_tier = world
+    // under the founding crown (`independent_newly_founded_colony == 0`).
+    // If the founding crown is still a Barony, elevate it to a Duchy so the feudal edge
+    // strictly satisfies `liege.tier > vassal.tier` and is never stripped by title sanitization.
+    let mut parent_tier = world
         .title(parent_top_title)
         .map(|t| t.tier)
         .unwrap_or(TitleTier::Barony);
+    if is_overseas && parent_tier == TitleTier::Barony {
+        if let Some(pt) = world.title_mut(parent_top_title) {
+            pt.tier = TitleTier::Duchy;
+            if pt.peak_tier < TitleTier::Duchy {
+                pt.peak_tier = TitleTier::Duchy;
+            }
+            if pt.name.starts_with("Barony of ") {
+                pt.name = pt.name.replacen("Barony of ", "Duchy of ", 1);
+            } else if pt.name.starts_with("Chiefdom of ") {
+                pt.name = pt.name.replacen("Chiefdom of ", "Duchy of ", 1);
+            }
+            parent_tier = TitleTier::Duchy;
+        }
+    }
     let liege_opt = if is_overseas || parent_tier > TitleTier::Barony {
         Some(parent_top_title)
     } else {

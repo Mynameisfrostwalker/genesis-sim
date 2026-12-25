@@ -1855,6 +1855,11 @@ pub fn end_war(world: &mut SimWorld, war_id: WarId, outcome: WarOutcome) {
                     for &atk_title in &war.attackers {
                         let _ = crate::titles::set_liege(world, atk_title, None);
                         if let Some(tid) = world.title(atk_title).and_then(|t| t.town_id.or(t.capital_town)) {
+                            // Clear any prior fealty lock between the newly independent town and its old liege.
+                            world
+                                .town_locks
+                                .town_fealty_lock_until
+                                .retain(|&(lt, _), _| lt != tid);
                             if let Some(town) = world.town_mut(tid) {
                                 town.colonial_autonomy_desire = 0;
                                 town.colonial_charter_vassal = false;

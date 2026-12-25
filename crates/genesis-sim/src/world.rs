@@ -394,6 +394,9 @@ impl SimWorld {
                 s.prev_tile = s.tile;
             }
         }
+        for d in &mut self.deer_herds {
+            d.prev_tile = d.tile;
+        }
         crate::people::step_subtick_walking(self);
         crate::trade::step_subtick_caravans(self);
         for scene in &mut self.active_scenes {

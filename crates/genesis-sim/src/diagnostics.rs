@@ -602,6 +602,13 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
     // ------------------------------------------------------------------------
     // Audit People (#13, #25, #26, #27, #30, child_illegal_actions, dangling)
     // ------------------------------------------------------------------------
+    let unfounded_wanderers: BTreeSet<PersonId> = world
+        .wanderer_bands
+        .iter()
+        .filter(|b| b.founded_town.is_none())
+        .flat_map(|b| b.members.iter().copied())
+        .collect();
+
     for p in &world.people {
         if !p.alive {
             continue;
@@ -609,7 +616,7 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
         if is_nameless(&p.first_name) {
             d.nameless_entities_or_cultures += 1;
         }
-        if world.town(p.home_town).is_none() {
+        if world.town(p.home_town).is_none() && !unfounded_wanderers.contains(&p.id) {
             d.orphaned_dangling_ids += 1;
         }
 
