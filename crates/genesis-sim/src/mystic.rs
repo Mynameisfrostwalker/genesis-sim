@@ -191,8 +191,9 @@ pub fn step_year_mystic(world: &mut SimWorld) {
         return;
     }
     // 1. Hereditary Bloodline propagation from living parents to living children.
+    let p_start = world.first_alive_person.min(world.people.len());
     let child_links: Vec<(PersonId, BloodlineId)> = world
-        .people
+        .people[p_start..]
         .iter()
         .filter(|p| p.alive && p.bloodline.is_none())
         .filter_map(|p| {
@@ -218,7 +219,7 @@ pub fn step_year_mystic(world: &mut SimWorld) {
 
     // 2. Annual Bloodline effects & Great Cathedral curse lifting.
     let cursed_people: Vec<(PersonId, TownId)> = world
-        .people
+        .people[p_start..]
         .iter()
         .filter_map(|p| {
             if !p.alive {

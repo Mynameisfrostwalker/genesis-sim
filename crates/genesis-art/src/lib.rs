@@ -169,6 +169,30 @@ impl ArtEngine {
         renderer::render_world(&self.tile_atlas, &self.sprite_atlas, world, cam, opts, out_w, out_h)
     }
 
+    /// Zero-allocation world render into a caller-owned `RgbaBuffer` (`R-1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_world_into(
+        &self,
+        world: &SimWorld,
+        cam: &CameraView,
+        opts: &RenderOptions,
+        out_w: u32,
+        out_h: u32,
+        dst: &mut RgbaBuffer,
+    ) {
+        renderer::render_world_into(
+            &self.tile_atlas,
+            &self.sprite_atlas,
+            world,
+            cam,
+            opts,
+            out_w,
+            out_h,
+            dst,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn render_minimap(
         &self,
         world: &SimWorld,
@@ -194,6 +218,31 @@ impl ArtEngine {
         renderer::render_minimap_base(world, map_mode, out_w, out_h)
     }
 
+    /// Renders a zoomed/panned minimap region `(view_x0..view_x0+view_w, view_y0..view_y0+view_h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_minimap_base_region(
+        &self,
+        world: &SimWorld,
+        map_mode: MapMode,
+        view_x0: f32,
+        view_y0: f32,
+        view_w_tiles: f32,
+        view_h_tiles: f32,
+        out_w: u32,
+        out_h: u32,
+    ) -> RgbaBuffer {
+        renderer::render_minimap_base_region(
+            world,
+            map_mode,
+            view_x0,
+            view_y0,
+            view_w_tiles,
+            view_h_tiles,
+            out_w,
+            out_h,
+        )
+    }
+
     pub fn render_portrait(&self, world: &SimWorld, person: PersonId) -> RgbaBuffer {
         portraits::render_portrait(world, person)
     }
@@ -201,6 +250,11 @@ impl ArtEngine {
     /// Curated 24-color high-contrast RGB palette (WCAG relative luminance >= 0.35 against #1B202D).
     pub fn palette_color(color_idx: u8) -> [u8; 3] {
         palette::palette_color(color_idx)
+    }
+
+    /// Faith map-mode color (identical permutation used by Faiths map overlay & legend).
+    pub fn faith_palette_color(color_idx: u8) -> [u8; 3] {
+        palette::faith_palette_color(color_idx)
     }
 
     pub fn export_png(buf: &RgbaBuffer, path: &Path) -> Result<(), String> {
@@ -855,6 +909,8 @@ mod tests {
             transit_tolls_this_year: 0,
             transit_tolls_last_year: 0,
             seasonal_ledger: Default::default(),
+            last_season_ledger: Default::default(),
+            credit_frozen_until_year: 0,
             colonial_charter_vassal: false,
             food_price_bp: 120,
             dynamic_wage_bp: 100,
@@ -866,6 +922,15 @@ mod tests {
 
         SimWorld {
             save_version: 1,
+            first_alive_person: 0,
+            first_active_ship: 0,
+            first_active_army: 0,
+            first_active_camp: 0,
+            first_active_scheme: 0,
+            first_active_faction: 0,
+            town_anchors_cache: Vec::new(),
+            field_traveler_cache: Vec::new(),
+            field_cache_synced_day: None,
             seed: 42,
             requested_preset: WorldPreset::Classic,
             preset: WorldPreset::Classic,
@@ -1245,11 +1310,12 @@ mod tests {
 
     #[test]
     fn export_brain_visual_previews() {
+        let Some(dir_os) = std::env::var_os("GENESIS_ART_PREVIEW_DIR") else {
+            return;
+        };
         let engine = ArtEngine::new();
         let world = build_synthetic_test_world();
-        let brain_dir = Path::new(
-            r"C:\Users\USER\.gemini\antigravity\brain\da329c20-7bd0-4c3d-94b9-0780f25081a6",
-        );
+        let brain_dir = Path::new(&dir_os);
         if brain_dir.exists() {
             let atlas = engine.render_atlas_preview();
             let atlas_path = brain_dir.join("atlas_preview.png");
@@ -1374,4 +1440,64 @@ mod tests {
             assert_eq!(m.pixels.len(), 120 * 80 * 4);
         }
     }
+
+    #[test]
+    fn wave4_faith_palette_color_sync_contrast_and_wrapping() {
+        let mut distinct = std::collections::BTreeSet::new();
+        for idx in 0..24u8 {
+            let rgb = ArtEngine::faith_palette_color(idx);
+            let cr = palette::contrast_ratio(rgb, palette::HUD_BG_RGB);
+            assert!(
+                cr >= 3.0,
+                "Faith palette idx {} ({:?}) contrast {:.2} below readable floor",
+                idx,
+                rgb,
+                cr
+            );
+            distinct.insert(rgb);
+        }
+        assert_eq!(
+            ArtEngine::faith_palette_color(24),
+            ArtEngine::faith_palette_color(0)
+        );
+        assert!(
+            distinct.len() >= 12,
+            "Expected rich distinct faith palette colors, got {}",
+            distinct.len()
+        );
+
+        let engine = ArtEngine::new();
+        let world = build_synthetic_test_world();
+        let cam = CameraView {
+            center_x: 24.0,
+            center_y: 18.0,
+            zoom: 1.5,
+        };
+        let mut opts = RenderOptions::default();
+        opts.map_mode = MapMode::Faiths;
+        let frame = engine.render_world(&world, &cam, &opts, 320, 240);
+        assert_eq!(frame.width, 320);
+        assert_eq!(frame.height, 240);
+    }
+
+    #[test]
+    fn wave4_pasture_sheep_and_cow_sprites_baked_and_renderable() {
+        let engine = ArtEngine::new();
+        assert_eq!(engine.sprite_atlas.sheep.w, 10);
+        assert_eq!(engine.sprite_atlas.sheep.h, 8);
+        assert_eq!(engine.sprite_atlas.cow.w, 12);
+        assert_eq!(engine.sprite_atlas.cow.h, 9);
+
+        let world = build_synthetic_test_world();
+        let cam = CameraView {
+            center_x: 24.0,
+            center_y: 18.0,
+            zoom: 2.0,
+        };
+        let frame = engine.render_world(&world, &cam, &RenderOptions::default(), 320, 240);
+        assert_eq!(frame.width, 320);
+        assert_eq!(frame.height, 240);
+    }
+
+
 }

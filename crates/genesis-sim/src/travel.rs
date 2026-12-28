@@ -111,7 +111,7 @@ pub fn find_outside_town_walkable_tile(
         })
         .unwrap_or(4);
 
-    let start_r = base_r.saturating_add(min_extra_dist.max(2));
+    let start_r = base_r.saturating_add(min_extra_dist.max(1));
     for r in start_r..=(start_r + 14) {
         for dy in -(r as i32)..=(r as i32) {
             for dx in -(r as i32)..=(r as i32) {
@@ -145,7 +145,7 @@ pub fn find_outside_town_walkable_tile(
         }
     }
 
-    // Fallback: full-ring scan outward for any walkable land tile outside perimeter.
+    // Fallback 1: scan outward on the SAME landmass for any walkable land tile outside perimeter.
     for r in 4..=40i32 {
         for dy in -r..=r {
             for dx in -r..=r {
@@ -157,7 +157,14 @@ pub fn find_outside_town_walkable_tile(
                 if world.in_bounds(nx, ny) {
                     let ux = nx as u16;
                     let uy = ny as u16;
-                    if crate::topology::is_passable_on_foot(world, ux, uy)
+                    let lm = world
+                        .topology
+                        .landmass_id
+                        .get(world.tile_idx(ux, uy))
+                        .copied()
+                        .unwrap_or(0);
+                    if (town_landmass == 0 || lm == town_landmass)
+                        && crate::topology::is_passable_on_foot(world, ux, uy)
                         && !is_inside_town_perimeter(world, town_id, (ux, uy))
                     {
                         return (ux, uy);
@@ -166,19 +173,30 @@ pub fn find_outside_town_walkable_tile(
             }
         }
     }
-    // Fallback 2: on tiny archipelago islands where no dry tile exists within r<=40 outside perimeter,
-    // relocate to another living town's outskirts or any dry walkable tile >= 5 tiles from `center`!
+    // Fallback 2: on tiny islands with no room outside walls, allow any KNOWN reachable town
+    // (same landmass OR overseas via sea contact), never an undiscovered town!
     for other in &world.towns {
-        if other.alive && other.id != town_id {
+        if other.alive
+            && other.id != town_id
+            && crate::diplomacy::can_towns_interact(world, town_id, other.id, true, false)
+        {
             let oc = find_nearest_walkable_land(world, other.center);
             if chebyshev_dist(oc, center) >= 5 && !is_inside_town_perimeter(world, town_id, oc) {
                 return oc;
             }
         }
     }
+    // Fallback 3: any remaining dry walkable tile on the SAME landmass >= 5 tiles away.
     for y in 0..world.height {
         for x in 0..world.width {
-            if chebyshev_dist((x, y), center) >= 5
+            let lm = world
+                .topology
+                .landmass_id
+                .get(world.tile_idx(x, y))
+                .copied()
+                .unwrap_or(0);
+            if (town_landmass == 0 || lm == town_landmass)
+                && chebyshev_dist((x, y), center) >= 5
                 && crate::topology::is_passable_on_foot(world, x, y)
                 && !is_inside_town_perimeter(world, town_id, (x, y))
             {
@@ -198,6 +216,19 @@ pub fn step_one_land_tile(
     goal: (u16, u16),
     allow_siege_crossing: bool,
     forbidden_town: Option<TownId>,
+) -> Option<(u16, u16)> {
+    step_one_land_tile_avoiding(world, from, goal, allow_siege_crossing, forbidden_town, &[])
+}
+
+/// Detour-aware 1-tile land stepper that penalizes recently visited tiles so travelers NEVER
+/// ping-pong back and forth against mountain ridges or lakes.
+pub fn step_one_land_tile_avoiding(
+    world: &SimWorld,
+    from: (u16, u16),
+    goal: (u16, u16),
+    allow_siege_crossing: bool,
+    forbidden_town: Option<TownId>,
+    recent_tiles: &[(u16, u16)],
 ) -> Option<(u16, u16)> {
     if from == goal {
         return Some(from);
@@ -243,7 +274,8 @@ pub fn step_one_land_tile(
                 crate::types::RoadTier::Dirt => -1,
                 crate::types::RoadTier::None => 0,
             };
-            candidates.push(((ux, uy), dist_sq + road_bonus));
+            let revisit_penalty = if recent_tiles.contains(&(ux, uy)) { 600 } else { 0 };
+            candidates.push(((ux, uy), dist_sq + road_bonus + revisit_penalty));
         }
     }
 
@@ -286,8 +318,103 @@ pub fn start_field_mission(
     }
     let path = crate::topology::find_land_route(world, start_tile, target_tile).unwrap_or_default();
 
+    // Outfit scouts, envoys & settler leaders with a real Horse from town stables (depleted!)
+    let wants_mount = matches!(
+        kind,
+        FieldMissionKind::LandExplore
+            | FieldMissionKind::DiplomaticEnvoy
+            | FieldMissionKind::SettlerExpedition
+    );
+    let mounted = wants_mount
+        && world.town_mut(origin_town).is_some_and(|t| {
+            if t.stockpiles[GoodKind::Horses as usize] >= 1 {
+                t.stockpiles[GoodKind::Horses as usize] -= 1;
+                true
+            } else {
+                false
+            }
+        });
+    let mount_until = world.clock.total_days.saturating_add(3650);
+
+    // Optional Hired Escort: wealthy travelers (or wealthy patrons) can pay 8g conserved to a
+    // MercenaryCompany or local Watchman for road protection — poorer folk travel unescorted!
+    let escort_worthy = matches!(
+        kind,
+        FieldMissionKind::Pilgrimage(_)
+            | FieldMissionKind::DiplomaticEnvoy
+            | FieldMissionKind::MythicDelve(_)
+            | FieldMissionKind::RuinDelve(_)
+            | FieldMissionKind::SettlerExpedition
+            | FieldMissionKind::Tournament(_)
+    );
+    let payer_id = sponsor_id
+        .filter(|&sid| world.person(sid).is_some_and(|p| p.alive && p.wealth >= 45))
+        .or_else(|| {
+            world
+                .person(person_id)
+                .filter(|p| p.wealth >= 35)
+                .map(|_| person_id)
+        });
+    let mut hired_escort = false;
+    if escort_worthy {
+        if let Some(payer) = payer_id {
+            let camp_start = world.first_active_camp.min(world.camps.len());
+            let merc_idx = world.camps[camp_start..]
+                .iter()
+                .position(|c| {
+                    c.active
+                        && c.kind == crate::types::CampKind::MercenaryCompany
+                        && chebyshev_dist(c.tile, start_tile) <= 36
+                })
+                .map(|off| camp_start + off);
+            if let Some(ci) = merc_idx {
+                if let Some(pp) = world.person_mut(payer) {
+                    if pp.wealth >= 8 {
+                        pp.wealth -= 8;
+                        world.camps[ci].treasury = world.camps[ci].treasury.saturating_add(8);
+                        hired_escort = true;
+                    }
+                }
+            } else {
+                let guard = world.town(origin_town).and_then(|t| {
+                    t.residents.iter().copied().find(|&gpid| {
+                        gpid != payer
+                            && gpid != person_id
+                            && world.person(gpid).is_some_and(|gp| {
+                                gp.alive
+                                    && (matches!(
+                                        gp.role,
+                                        SocialRole::Commoner {
+                                            work: crate::types::CommonerWork::Watchman
+                                        }
+                                    ) || gp.is_knight)
+                            })
+                    })
+                });
+                if let Some(gpid) = guard {
+                    let paid = crate::economy::transfer_person_person_gold(world, payer, gpid, 8);
+                    if paid == 8 {
+                        hired_escort = true;
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(pm) = world.person_mut(person_id) {
         pm.tile = start_tile;
+        pm.walk_path.clear();
+        pm.walk_path.push(start_tile);
+        if mounted {
+            pm.cooldowns.insert("mounted_steed".to_string(), mount_until);
+        } else {
+            pm.cooldowns.remove("mounted_steed");
+        }
+        if hired_escort {
+            pm.cooldowns.insert("hired_escort".to_string(), mount_until);
+        } else {
+            pm.cooldowns.remove("hired_escort");
+        }
         pm.hunger = pm.hunger.max(85);
         pm.thirst = pm.thirst.max(85);
         pm.energy = pm.energy.max(85);
@@ -301,11 +428,25 @@ pub fn start_field_mission(
                 sponsor_id,
                 returning_home: false,
                 path,
+                discovered_towns: Vec::new(),
             },
         };
+        register_field_traveler(world, person_id);
         true
     } else {
         false
+    }
+}
+
+/// Inserts `person_id` into `world.field_traveler_cache` in canonical sorted ascending order
+/// without invalidating the whole cache (O(log N) & 100% Save -> Reload bit-exact!).
+#[inline]
+pub fn register_field_traveler(world: &mut SimWorld, person_id: PersonId) {
+    if world.field_cache_synced_day == Some(world.clock.total_days) {
+        let idx = person_id.index();
+        if let Err(pos) = world.field_traveler_cache.binary_search(&idx) {
+            world.field_traveler_cache.insert(pos, idx);
+        }
     }
 }
 
@@ -315,6 +456,11 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
     let phase = world.clock.phase;
     let is_winter = world.clock.season == Season::Winter;
     let is_blizzard = world.climate.global_weather == WeatherKind::Blizzard;
+
+    // On Dawn: step partial-nomad Year-1 bands (tracking deer herds, raiding frontier settlements, transitioning to farming)
+    if phase == DayPhase::Dawn {
+        step_nomadic_wanderer_bands(world);
+    }
 
     // On Day 2 of each season (starting Year 1 Summer / Year 2 Spring), dispatch visible land explorers.
     if phase == DayPhase::Dawn && world.clock.day_in_season == 2 {
@@ -348,7 +494,7 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
         if camp_tile != target && phase != DayPhase::Night {
             if let Some(next) = step_one_land_tile(world, camp_tile, target, true, None) {
                 world.camps[ci].tile = next;
-                for pid in std::iter::once(leader_id).chain(members.into_iter()) {
+                for pid in std::iter::once(leader_id).chain(members) {
                     if let Some(p) = world.person_mut(pid) {
                         if p.alive {
                             p.tile = next;
@@ -376,19 +522,41 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
         };
         if c_tile == c_target {
             if c_kind == crate::types::CampKind::OutlawBand && world.rng.chance_pct(15) {
+                let cid = world.camps[ci].id;
+                let raid_ready = world
+                    .town_locks
+                    .camp_raid_cooldown
+                    .get(&cid)
+                    .copied()
+                    .unwrap_or(0)
+                    <= world.clock.total_days;
                 let raid_target = world
                     .caravans
                     .iter()
-                    .filter(|cv| chebyshev_dist(cv.tile, c_tile) <= 18)
+                    .filter(|cv| {
+                        cv.active
+                            && chebyshev_dist(cv.tile, c_tile) <= 18
+                            && world
+                                .towns
+                                .iter()
+                                .all(|t| !t.alive || chebyshev_dist(t.center, cv.tile) > 6)
+                    })
                     .min_by_key(|cv| chebyshev_dist(cv.tile, c_tile))
                     .map(|cv| cv.tile)
                     .or_else(|| {
+                        if !raid_ready {
+                            return None;
+                        }
                         world
                             .towns
                             .iter()
-                            .filter(|t| t.alive && chebyshev_dist(t.center, c_tile) <= 18)
+                            .filter(|t| {
+                                t.alive
+                                    && t.garrison_strength < 8
+                                    && (7..=20).contains(&chebyshev_dist(t.center, c_tile))
+                            })
                             .min_by_key(|t| chebyshev_dist(t.center, c_tile))
-                            .map(|t| find_outside_town_walkable_tile(world, t.id, 3))
+                            .map(|t| find_outside_town_walkable_tile(world, t.id, 6))
                     });
                 if let Some(rt) = raid_target {
                     world.camps[ci].target_tile = rt;
@@ -420,38 +588,125 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                 }
             }
         } else if c_kind == crate::types::CampKind::OutlawBand {
-            // If outlaws approach within 4 tiles of a defended town, town watch intercepts with FieldClash!
-            if let Some(tid) = world.towns.iter().find_map(|t| {
-                if t.alive && t.garrison_strength >= 3 && chebyshev_dist(t.center, c_tile) <= 4 {
-                    Some(t.id)
+            // If outlaws/raiders reach a settlement perimeter: weak towns get raided for Grain/Horses/Gold, defended towns repel them!
+            if let Some((tid, gar, tname)) = world.towns.iter().find_map(|t| {
+                if t.alive && chebyshev_dist(t.center, c_tile) <= 5 {
+                    Some((t.id, t.garrison_strength, t.name.clone()))
                 } else {
                     None
                 }
             }) {
-                let retreat = find_outside_town_walkable_tile(world, tid, 6);
+                let cid = world.camps[ci].id;
+                world
+                    .town_locks
+                    .camp_raid_cooldown
+                    .insert(cid, world.clock.total_days.saturating_add(16));
+                let retreat = find_outside_town_walkable_tile(world, tid, 10);
                 world.camps[ci].target_tile = retreat;
-                world.push_visual_scene(crate::types::VisualScene {
-                    kind: crate::types::VisualSceneKind::FieldClash,
-                    tile: c_tile,
-                    secondary_tile: world.town(tid).map(|t| t.center),
-                    realm_color: 1,
-                    participants: vec![c_leader],
-                    ttl_subticks: 10,
-                    label: "Town watch drove off raiders".to_string(),
-                });
+                let cname = world.camps[ci].name.clone();
+                if gar < 7 {
+                    let (grain_stole, gold_stole, horse_stole) = world
+                        .town_mut(tid)
+                        .map(|t| {
+                            let gr = 12u32.min(t.stockpiles[GoodKind::Grain as usize] / 3);
+                            t.stockpiles[GoodKind::Grain as usize] -= gr;
+                            let go = 14u32.min(t.treasury / 6);
+                            t.treasury -= go;
+                            let ho = if t.stockpiles[GoodKind::Horses as usize] >= 2 {
+                                t.stockpiles[GoodKind::Horses as usize] -= 1;
+                                1u32
+                            } else {
+                                0
+                            };
+                            t.unrest = t.unrest.saturating_add(5).min(100);
+                            (gr, go, ho)
+                        })
+                        .unwrap_or((0, 0, 0));
+                    world.camps[ci].treasury = world.camps[ci].treasury.saturating_add(gold_stole);
+                    world.push_visual_scene(crate::types::VisualScene {
+                        kind: crate::types::VisualSceneKind::FieldClash,
+                        tile: c_tile,
+                        secondary_tile: world.town(tid).map(|t| t.center),
+                        realm_color: 1,
+                        participants: vec![c_leader],
+                        ttl_subticks: 8,
+                        label: format!("Raid on {}", tname),
+                    });
+                    if grain_stole > 0 || gold_stole > 0 || horse_stole > 0 {
+                        crate::chronicle::log_chronicle(
+                            world,
+                            ChronicleCategory::War,
+                            false,
+                            format!("{} raided the outskirts of {}", cname, tname),
+                            format!(
+                                "Raiders carried off {}g, {} grain{}.",
+                                gold_stole,
+                                grain_stole,
+                                if horse_stole > 0 { " and a horse" } else { "" }
+                            ),
+                            Some(tid),
+                            Some(c_tile),
+                            vec![c_leader],
+                            None,
+                        );
+                    }
+                } else {
+                    world.push_visual_scene(crate::types::VisualScene {
+                        kind: crate::types::VisualSceneKind::FieldClash,
+                        tile: c_tile,
+                        secondary_tile: world.town(tid).map(|t| t.center),
+                        realm_color: 1,
+                        participants: vec![c_leader],
+                        ttl_subticks: 8,
+                        label: "Town watch drove off raiders".to_string(),
+                    });
+                }
             }
         }
     }
     }
 
     // 2. Advance every individual `InFieldMission` and `WildernessExile` traveler.
+    // Refresh the compact field/exile index list once per day (on Dawn or whenever invalidated),
+    // so Day/Dusk/Night only touch the ~20 active travelers instead of streaming 4,000+ Person structs!
     let person_count = world.people.len();
-    for idx in 0..person_count {
+    if world.field_cache_synced_day != Some(world.clock.total_days) {
+        world.field_traveler_cache.clear();
+        let start_idx = world.first_alive_person.min(person_count);
+        for idx in start_idx..person_count {
+            let p = &world.people[idx];
+            if !p.alive {
+                continue;
+            }
+            if p.exiled_from.is_some()
+                || matches!(
+                    p.activity,
+                    ActivityMode::InFieldMission { .. } | ActivityMode::WildernessExile { .. }
+                )
+            {
+                world.field_traveler_cache.push(idx);
+            }
+        }
+        world.field_cache_synced_day = Some(world.clock.total_days);
+    }
+
+    let active_indices = std::mem::take(&mut world.field_traveler_cache);
+    let mut exile_checks: Vec<(PersonId, TownId)> = Vec::new();
+    for &idx in &active_indices {
+        if idx >= world.people.len() {
+            continue;
+        }
         let pid = PersonId(idx as u32);
         let (alive, tile, exiled_from, exploration, foraging, activity) = {
             let p = &world.people[idx];
             if !p.alive {
                 continue;
+            }
+            if let Some(bt) = p.exiled_from.or(match p.activity {
+                ActivityMode::WildernessExile { banished_from, .. } => Some(banished_from),
+                _ => None,
+            }) {
+                exile_checks.push((pid, bt));
             }
             match &p.activity {
                 ActivityMode::InFieldMission { .. } | ActivityMode::WildernessExile { .. } => (
@@ -494,21 +749,42 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                     if consume && mission.rations_days > 0 {
                         mission.rations_days -= 1;
                     }
+                    let is_inhabited = world.inhabited_person == Some(pid);
+                    let night_terrain = world.tile(cur_tile.0, cur_tile.1).terrain;
+                    let harsh_biome = matches!(
+                        night_terrain,
+                        TerrainKind::Tundra | TerrainKind::Desert | TerrainKind::SaltFlat | TerrainKind::MountainPass
+                    );
                     if let Some(p) = world.person_mut(pid) {
                         p.energy = p.energy.saturating_add(38).min(100);
                         if mission.rations_days > 0 {
                             p.hunger = p.hunger.max(85);
                             p.thirst = p.thirst.max(85);
-                        } else {
-                            p.hunger = p.hunger.saturating_sub(12);
-                            p.thirst = p.thirst.saturating_sub(12);
-                            if is_winter && is_blizzard {
-                                p.health = p.health.saturating_sub(5);
+                            if p.health < 95 && !is_blizzard {
+                                p.health = p.health.saturating_add(2).min(100);
                             }
+                        } else {
+                            p.hunger = p.hunger.saturating_sub(16);
+                            p.thirst = p.thirst.saturating_sub(16);
+                            let exposure_dmg: u8 = if is_winter && is_blizzard {
+                                10
+                            } else if is_winter || harsh_biome {
+                                6
+                            } else if p.hunger == 0 || p.thirst == 0 {
+                                5
+                            } else {
+                                2
+                            };
+                            let floor = if is_inhabited { 5 } else { 0 };
+                            p.health = p.health.saturating_sub(exposure_dmg).max(floor);
                         }
                         p.activity = ActivityMode::InFieldMission { mission };
                     }
                     if world.person(pid).is_some_and(|p| p.health == 0) {
+                        if let Some(p) = world.person_mut(pid) {
+                            p.cooldowns.remove("mounted_steed");
+                            p.cooldowns.remove("hired_escort");
+                        }
                         crate::people::on_person_died(world, pid, DeathCause::WinterExposure);
                     }
                     continue;
@@ -529,19 +805,25 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                             p.energy = p.energy.max(85);
                         }
                     } else {
-                        // Wild Foraging scaled by Foraging skill & local terrain!
+                        // Wild Foraging scaled genuinely by terrain, Foraging skill, deer herds & season!
                         let t_kind = world.tile(cur_tile.0, cur_tile.1).terrain;
                         let terrain_bonus: u16 = match t_kind {
-                            crate::types::TerrainKind::FertileFloodplain
-                            | crate::types::TerrainKind::Forest
-                            | crate::types::TerrainKind::DenseDeepwoods
-                            | crate::types::TerrainKind::Oasis => 4,
-                            crate::types::TerrainKind::Plains
-                            | crate::types::TerrainKind::Steppe
-                            | crate::types::TerrainKind::Hills => 3,
-                            _ => 2,
+                            TerrainKind::FertileFloodplain
+                            | TerrainKind::Forest
+                            | TerrainKind::DenseDeepwoods
+                            | TerrainKind::Oasis => 4,
+                            TerrainKind::Plains | TerrainKind::Steppe | TerrainKind::Hills => 3,
+                            TerrainKind::Marsh | TerrainKind::BeachSand => 2,
+                            TerrainKind::Tundra | TerrainKind::MountainPass => 1,
+                            _ => 0, // Desert & SaltFlat yield 0 natural forage unless skilled!
                         };
-                        let winter_penalty = if is_winter { 1 } else { 0 };
+                        let winter_penalty: u16 = if is_winter && is_blizzard {
+                            3
+                        } else if is_winter {
+                            2
+                        } else {
+                            0
+                        };
                         let deer_bonus = if world
                             .deer_herds
                             .iter()
@@ -551,26 +833,48 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                         } else {
                             0
                         };
-                        let yield_days = (terrain_bonus + (foraging as u16 / 20) + deer_bonus)
-                            .saturating_sub(winter_penalty)
-                            .max(2);
-                        mission.rations_days = mission.rations_days.saturating_add(yield_days).min(20);
-                        let gain_foraging = world.rng.chance_pct(15);
-                        if let Some(p) = world.person_mut(pid) {
-                            p.hunger = p.hunger.max(80);
-                            p.thirst = p.thirst.max(80);
-                            if gain_foraging {
-                                p.skills.foraging = p.skills.foraging.saturating_add(1).min(100);
+                        let yield_days = (terrain_bonus + (foraging as u16 / 22) + deer_bonus)
+                            .saturating_sub(winter_penalty);
+                        if yield_days > 0 {
+                            mission.rations_days = mission.rations_days.saturating_add(yield_days).min(20);
+                            let gain_foraging = world.rng.chance_pct(18);
+                            if let Some(p) = world.person_mut(pid) {
+                                p.hunger = p.hunger.max(80);
+                                p.thirst = p.thirst.max(80);
+                                if gain_foraging {
+                                    p.skills.foraging = p.skills.foraging.saturating_add(1).min(100);
+                                }
                             }
                         }
                     }
                 }
 
-                // Smooth per-phase daytime stepping: 1 tile per daytime phase (Dawn, Day, Dusk)
-                // along `mission.path` (fallback `step_one_land_tile`) instead of multi-tile bursts!
+                // Mounted travelers & Cobblestone/Paved Highways travel much faster (essential on Vast/Colossal maps!)
+                let is_mounted = world
+                    .person(pid)
+                    .is_some_and(|p| p.cooldowns.contains_key("mounted_steed"));
+                let road_tier = world.tile(cur_tile.0, cur_tile.1).road;
+                let base_steps: usize = match road_tier {
+                    crate::types::RoadTier::PavedHighway => 2,
+                    crate::types::RoadTier::Cobble if matches!(phase, DayPhase::Dawn | DayPhase::Day) => 2,
+                    _ => 1,
+                };
+                let max_steps: usize = if is_mounted {
+                    (base_steps + 1 + if world.width >= 512 { 1 } else { 0 }).min(4)
+                } else {
+                    base_steps
+                };
+                let mut recent = world
+                    .person(pid)
+                    .map(|p| p.walk_path.clone())
+                    .unwrap_or_default();
                 let prev_dist = chebyshev_dist(cur_tile, mission.target_tile);
                 let mut stepped = false;
-                if chebyshev_dist(cur_tile, mission.target_tile) > 1 {
+                for _ in 0..max_steps {
+                    if chebyshev_dist(cur_tile, mission.target_tile) <= 1 {
+                        break;
+                    }
+                    let mut step_ok = false;
                     while let Some(&next_wp) = mission.path.first() {
                         if next_wp == cur_tile {
                             mission.path.remove(0);
@@ -581,28 +885,89 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                             && exiled_from.is_none_or(|bf| !is_inside_town_perimeter(world, bf, next_wp))
                         {
                             cur_tile = mission.path.remove(0);
-                            stepped = true;
+                            step_ok = true;
                         } else {
                             mission.path.clear();
                         }
                         break;
                     }
-                    if !stepped {
-                        if let Some(next) =
-                            step_one_land_tile(world, cur_tile, mission.target_tile, false, exiled_from)
+                    if !step_ok {
+                        // Detour-aware fallback: replan clean A* every 4 Dawns; else step avoiding recent tiles!
+                        if phase == DayPhase::Dawn
+                            && world.clock.total_days.is_multiple_of(4)
+                            && mission.path.is_empty()
+                            && chebyshev_dist(cur_tile, mission.target_tile) > 2
                         {
-                            cur_tile = next;
-                            stepped = true;
+                            if let Some(replan) =
+                                crate::topology::find_land_route(world, cur_tile, mission.target_tile)
+                            {
+                                if replan.len() >= 2 {
+                                    mission.path = replan;
+                                    if mission.path.first() == Some(&cur_tile) {
+                                        mission.path.remove(0);
+                                    }
+                                    if let Some(&wp) = mission.path.first() {
+                                        if chebyshev_dist(cur_tile, wp) <= 1
+                                            && crate::topology::is_passable_on_foot(world, wp.0, wp.1)
+                                            && exiled_from.is_none_or(|bf| !is_inside_town_perimeter(world, bf, wp))
+                                        {
+                                            cur_tile = mission.path.remove(0);
+                                            step_ok = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !step_ok {
+                            if let Some(next) = step_one_land_tile_avoiding(
+                                world,
+                                cur_tile,
+                                mission.target_tile,
+                                false,
+                                exiled_from,
+                                &recent,
+                            ) {
+                                cur_tile = next;
+                                step_ok = true;
+                            }
                         }
                     }
+                    if step_ok {
+                        stepped = true;
+                        if recent.last() != Some(&cur_tile) {
+                            if recent.len() >= 6 {
+                                recent.remove(0);
+                            }
+                            recent.push(cur_tile);
+                        }
+                    } else {
+                        break;
+                    }
                 }
+                if let Some(p) = world.person_mut(pid) {
+                    p.walk_path = recent;
+                }
+
+                // Real Road Bandit Ambush & Robbery Risk for traveling pilgrims, scholars, envoys & delvers!
+                if phase == DayPhase::Day && maybe_bandit_ambush_traveler(world, pid, cur_tile, &mut mission) {
+                    continue;
+                }
+
                 let new_dist = chebyshev_dist(cur_tile, mission.target_tile);
 
-                // En-route discoveries on Dawn or whenever a LandExplore scout steps onto a new tile!
+                // En-route discoveries: LandExplore scouts record spotted towns locally and MUST
+                // walk home before origin_town.known_towns is updated (no telepathic caravans!).
                 let mut discovered_first_contact = false;
                 if phase == DayPhase::Dawn || (stepped && mission.kind == FieldMissionKind::LandExplore) {
-                    discovered_first_contact =
-                        record_en_route_discoveries(world, pid, mission.origin_town, cur_tile);
+                    let defer_contact = mission.kind == FieldMissionKind::LandExplore;
+                    discovered_first_contact = record_en_route_discoveries(
+                        world,
+                        pid,
+                        mission.origin_town,
+                        cur_tile,
+                        defer_contact,
+                        &mut mission.discovered_towns,
+                    );
                 }
 
                 // If an outbound LandExplore scout made first contact, flip them to walk home with word!
@@ -642,10 +1007,45 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                 if mission.returning_home {
                     let origin_alive = world.town(mission.origin_town).is_some_and(|t| t.alive);
                     if new_dist <= 2 || !origin_alive || (stuck_against_barrier && mission.rations_days <= 4) {
+                        if origin_alive && !mission.discovered_towns.is_empty() {
+                            for other in &mission.discovered_towns {
+                                if *other != mission.origin_town
+                                    && world.town(*other).is_some_and(|t| t.alive)
+                                {
+                                    let already_known = world
+                                        .town(mission.origin_town)
+                                        .is_some_and(|t| t.known_towns.contains(other));
+                                    if !already_known {
+                                        crate::diplomacy::handle_first_contact(
+                                            world,
+                                            mission.origin_town,
+                                            *other,
+                                            Some(pid),
+                                        );
+                                        world.counters.physical_first_contacts =
+                                            world.counters.physical_first_contacts.saturating_add(1);
+                                    }
+                                    exchange_carrier_intel(world, mission.origin_town, *other);
+                                }
+                            }
+                        }
+                        let returned_mount = world.person_mut(pid).is_some_and(|p| {
+                            p.cooldowns.remove("hired_escort");
+                            p.cooldowns.remove("mounted_steed").is_some()
+                        });
+                        if returned_mount {
+                            if let Some(ot) = world.town_mut(mission.origin_town) {
+                                if ot.alive {
+                                    ot.stockpiles[GoodKind::Horses as usize] =
+                                        ot.stockpiles[GoodKind::Horses as usize].saturating_add(1);
+                                }
+                            }
+                        }
                         let safe = safe_town_tile(world, mission.origin_town);
                         if let Some(p) = world.person_mut(pid) {
                             p.prev_tile = p.tile;
                             p.tile = if new_dist <= 2 { cur_tile } else { safe };
+                            p.walk_path.clear();
                             p.carrying = CarryKind::None;
                             p.activity = ActivityMode::InTown {
                                 task: TownTask::Idle,
@@ -677,16 +1077,66 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                     camp_tile = find_outside_town_walkable_tile(world, banished_from, 3);
                 }
 
-                // Self-sufficient wilderness foraging.
-                if let Some(p) = world.person_mut(pid) {
+                // Real wilderness survival: foraging scales with Foraging skill, terrain & season.
+                let t_kind = world.tile(camp_tile.0, camp_tile.1).terrain;
+               let forage_chance: u32 = match t_kind {
+    TerrainKind::FertileFloodplain
+    | TerrainKind::Forest
+    | TerrainKind::DenseDeepwoods
+    | TerrainKind::Oasis => 72u32,
+    TerrainKind::Plains | TerrainKind::Steppe | TerrainKind::Hills => 58u32,
+    _ => 42u32,
+}
+.saturating_add((foraging as u32) / 3)
+.saturating_sub(if is_winter { 18u32 } else { 0u32 })
+.clamp(25, 95);
+                let forage_ok = phase == DayPhase::Day && world.rng.chance_pct(forage_chance);
+                let gain_forage_skill = forage_ok && world.rng.chance_pct(15);
+
+               let inhabited_person = world.inhabited_person;
+let mut died_of_exposure = false;
+if let Some(p) = world.person_mut(pid) {
                     p.tile = camp_tile;
-                    p.hunger = p.hunger.max(70);
-                    p.thirst = p.thirst.max(70);
-                    p.energy = p.energy.max(70);
+                    match phase {
+                        DayPhase::Night => {
+                            p.energy = p.energy.saturating_add(30).min(95);
+                            p.hunger = p.hunger.saturating_sub(5);
+                            p.thirst = p.thirst.saturating_sub(5);
+                        }
+                        DayPhase::Day => {
+                            p.energy = p.energy.saturating_sub(10).max(20);
+                            if forage_ok {
+                                p.hunger = p.hunger.saturating_add(28).min(95);
+                                p.thirst = p.thirst.saturating_add(28).min(95);
+                                if gain_forage_skill {
+                                    p.skills.foraging = p.skills.foraging.saturating_add(1).min(100);
+                                }
+                            } else {
+                                p.hunger = p.hunger.saturating_sub(8);
+                                p.thirst = p.thirst.saturating_sub(8);
+                            }
+                        }
+                        _ => {
+                            p.hunger = p.hunger.saturating_sub(3);
+                            p.thirst = p.thirst.saturating_sub(3);
+                        }
+                    }
+                    if (is_winter && is_blizzard && p.hunger < 30) || p.hunger == 0 || p.thirst == 0 {
+                        p.health = p.health.saturating_sub(if is_blizzard { 6 } else { 3 });
+                       if p.health == 0 && Some(pid) != inhabited_person {
+                            died_of_exposure = true;
+                        }
+                    } else if p.hunger >= 60 && p.thirst >= 60 {
+                        p.health = p.health.saturating_add(1).min(100);
+                    }
                     p.activity = ActivityMode::WildernessExile {
                         banished_from,
                         camp_tile,
                     };
+                }
+                if died_of_exposure {
+                    crate::people::on_person_died(world, pid, DeathCause::WinterExposure);
+                    continue;
                 }
 
                 // Periodically check if another reachable known town exists on the same landmass to seek refuge.
@@ -697,9 +1147,13 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
                         .get(world.tile_idx(camp_tile.0, camp_tile.1))
                         .copied()
                         .unwrap_or(0);
+                    let banned_realm = world.town_locks.realm_exiles.get(&pid).copied();
                     let refuge = world.towns.iter().find(|t| {
                         t.alive
                             && t.id != banished_from
+                            && banned_realm.is_none_or(|br| {
+                                crate::titles::top_liege(world, t.barony_title) != br
+                            })
                             && t.under_siege.is_none()
                             && !t.gates_quarantined
                             && (my_lm == 0 || t.landmass_id == my_lm)
@@ -725,45 +1179,53 @@ pub fn step_phase_travelers(world: &mut SimWorld) {
         }
     }
 
-    // 3. Authoritative Exile Integrity Guard (runs identically on 1x & 100x at Dawn & Night):
-    // Guarantee no living exiled person is ever in `banished_from.residents`, `InTown` at `banished_from`,
-    // or standing within <= 4 tiles of `banished_from.center` (`exiled_inside_banishing_town == 0`).
-    if matches!(phase, DayPhase::Dawn | DayPhase::Night) {
-        let exiled_ids: Vec<(PersonId, TownId)> = world
-            .people
-            .iter()
-            .filter_map(|p| {
-                if p.alive {
-                    p.exiled_from.map(|bt| (p.id, bt))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for (pid, bt) in exiled_ids {
-            if let Some(t) = world.town_mut(bt) {
-                t.residents.retain(|&id| id != pid);
+    world.field_traveler_cache = active_indices;
+
+    // 3. Authoritative Exile Integrity Guard (reuses the single pass above — zero extra scans!).
+    for (pid, bt) in exile_checks {
+        enforce_exile_integrity_for_person(world, pid, bt);
+    }
+}
+
+/// Guarantees a living exiled person is never in `banished_from.residents`,
+/// `InTown` at `banished_from`, or standing within `<= 4` tiles of `banished_from.center`.
+pub(crate) fn enforce_exile_integrity_for_person(world: &mut SimWorld, pid: PersonId, bt: TownId) {
+    if !world.person(pid).is_some_and(|p| p.alive) {
+        return;
+    }
+    if let Some(t) = world.town_mut(bt) {
+        t.residents.retain(|&id| id != pid);
+    }
+    let needs_relocate = world.person(pid).is_some_and(|p| {
+        let in_banished_town =
+            matches!(p.activity, ActivityMode::InTown { .. }) && p.home_town == bt;
+        let too_close = world
+            .town(bt)
+            .is_some_and(|t| t.alive && chebyshev_dist(p.tile, t.center) <= 4);
+        in_banished_town || too_close
+    });
+    if needs_relocate {
+        let mut camp = find_outside_town_walkable_tile(world, bt, 4);
+        if world
+            .town(bt)
+            .is_some_and(|t| t.alive && chebyshev_dist(camp, t.center) <= 4)
+        {
+            if let Some(alt_town) = world.towns.iter().find(|t| t.alive && t.id != bt) {
+                camp = find_outside_town_walkable_tile(world, alt_town.id, 2);
             }
-            let needs_relocate = world.person(pid).is_some_and(|p| {
-                let in_banished_town =
-                    matches!(p.activity, ActivityMode::InTown { .. }) && p.home_town == bt;
-                let too_close = world
-                    .town(bt)
-                    .is_some_and(|t| t.alive && chebyshev_dist(p.tile, t.center) <= 4);
-                in_banished_town || too_close
-            });
-            if needs_relocate {
-                let camp = find_outside_town_walkable_tile(world, bt, 4);
-                if let Some(p) = world.person_mut(pid) {
-                    p.prev_tile = camp;
-                    p.tile = camp;
-                    if matches!(p.activity, ActivityMode::InTown { .. }) && p.home_town == bt {
-                        p.activity = ActivityMode::WildernessExile {
-                            banished_from: bt,
-                            camp_tile: camp,
-                        };
-                    }
-                }
+        }
+        if let Some(p) = world.person_mut(pid) {
+            p.prev_tile = camp;
+            p.tile = camp;
+            p.walk_path.clear();
+            p.walk_target = None;
+            if matches!(p.activity, ActivityMode::InTown { .. }) && p.home_town == bt {
+                p.activity = ActivityMode::WildernessExile {
+                    banished_from: bt,
+                    camp_tile: camp,
+                };
+            } else if let ActivityMode::WildernessExile { camp_tile, .. } = &mut p.activity {
+                *camp_tile = camp;
             }
         }
     }
@@ -853,6 +1315,8 @@ fn record_en_route_discoveries(
     person_id: PersonId,
     origin_town: TownId,
     tile: (u16, u16),
+    defer_contact: bool,
+    discovered_towns: &mut Vec<TownId>,
 ) -> bool {
     // First-sighting terrain discovery chronicle (shared with `people.rs`).
     crate::people::record_terrain_discovery(world, person_id, tile);
@@ -901,23 +1365,32 @@ fn record_en_route_discoveries(
         let already_known = world
             .town(origin_town)
             .is_some_and(|t| t.known_towns.contains(&other));
-        if !already_known {
-            crate::diplomacy::handle_first_contact(world, origin_town, other, Some(person_id));
-            world.counters.physical_first_contacts =
-                world.counters.physical_first_contacts.saturating_add(1);
-            made_first_contact = true;
+        if defer_contact {
+            if !already_known && !discovered_towns.contains(&other) {
+                discovered_towns.push(other);
+                made_first_contact = true;
+            }
+        } else {
+            if !already_known {
+                crate::diplomacy::handle_first_contact(world, origin_town, other, Some(person_id));
+                world.counters.physical_first_contacts =
+                    world.counters.physical_first_contacts.saturating_add(1);
+                made_first_contact = true;
+            }
+            exchange_carrier_intel(world, origin_town, other);
         }
-        exchange_carrier_intel(world, origin_town, other);
     }
 
-    // Chart promising inland colony/outpost sites (>= 5 tiles from ocean, >= MIN_TOWN_SPACING from all towns)!
+    // Chart promising inland colony/outpost sites (prioritizing missing Iron/Salt/Horses; Border Fortresses strictly inland!)
     if world.in_bounds(tile.0 as i32, tile.1 as i32) && world.tile(tile.0, tile.1).terrain.is_habitable() {
+        let chart_cap = if world.width >= 512 { 10 } else { 6 };
+        let min_sp = world.rules.map_size.min_town_spacing().max(crate::types::MIN_TOWN_SPACING);
         let can_chart_more = world
             .town(origin_town)
-            .is_some_and(|t| t.charted_inland_sites.len() < 6);
+            .is_some_and(|t| t.charted_inland_sites.len() < chart_cap);
         let far_from_towns = can_chart_more
             && world.towns.iter().all(|t| {
-                !t.alive || chebyshev_dist(t.center, tile) >= crate::types::MIN_TOWN_SPACING
+                !t.alive || chebyshev_dist(t.center, tile) >= min_sp
             });
         if far_from_towns {
             let mut near_ocean = false;
@@ -942,41 +1415,70 @@ fn record_en_route_discoveries(
                     }
                 }
             }
-            if !near_ocean {
-                let already_charted = world.town(origin_town).is_some_and(|t| {
-                    t.charted_inland_sites
-                        .iter()
-                        .any(|&(sx, sy, _)| chebyshev_dist((sx, sy), tile) < 10)
+            let already_charted = world.town(origin_town).is_some_and(|t| {
+                t.charted_inland_sites
+                    .iter()
+                    .any(|&(sx, sy, _)| chebyshev_dist((sx, sy), tile) < 10)
+            });
+            if !already_charted {
+                let tinfo = world.tile(tile.0, tile.1);
+                let near_mythic = world
+                    .mythic_sites
+                    .iter()
+                    .any(|s| chebyshev_dist(s.tile, tile) <= 8);
+                let origin_realm = world
+                    .town(origin_town)
+                    .map(|t| crate::titles::top_liege(world, t.barony_title));
+                let origin_has_faith = world.town(origin_town).is_some_and(|t| t.faith_id.is_some());
+                let near_foreign_border = origin_realm.is_some_and(|my_r| {
+                    world.towns.iter().any(|t| {
+                        t.alive
+                            && crate::titles::top_liege(world, t.barony_title) != my_r
+                            && chebyshev_dist(t.center, tile) <= 30
+                    })
                 });
-                if !already_charted {
-                    let tinfo = world.tile(tile.0, tile.1);
-                    let near_mythic = world
-                        .mythic_sites
-                        .iter()
-                        .any(|s| chebyshev_dist(s.tile, tile) <= 8);
-                    let origin_dist = world
-                        .town(origin_town)
-                        .map(|t| chebyshev_dist(t.center, tile))
-                        .unwrap_or(0);
-                    let site_origin = if near_pass || origin_dist >= 18 {
-                        FoundingOrigin::RoyalBorderFortress
-                    } else if near_river || tinfo.road != crate::types::RoadTier::None {
-                        FoundingOrigin::TradeOutpost
-                    } else if tinfo.ore_richness >= 30
-                        || matches!(
-                            tinfo.terrain,
-                            TerrainKind::Hills | TerrainKind::DenseDeepwoods | TerrainKind::Forest
+                let (needs_iron, needs_salt, needs_horses) = world
+                    .town(origin_town)
+                    .map(|t| {
+                        (
+                            !t.regional_goods.contains(&GoodKind::IronOre),
+                            !t.regional_goods.contains(&GoodKind::Salt),
+                            !t.regional_goods.contains(&GoodKind::Horses),
                         )
-                    {
-                        FoundingOrigin::ResourceOutpost
-                    } else if near_mythic {
-                        FoundingOrigin::MonasticShrine
-                    } else {
-                        FoundingOrigin::OvercrowdedColony
-                    };
-                    if let Some(ot) = world.town_mut(origin_town) {
-                        ot.charted_inland_sites.push((tile.0, tile.1, site_origin));
-                    }
+                    })
+                    .unwrap_or((false, false, false));
+                let supplies_missing_good = (needs_iron
+                    && (tinfo.ore_richness >= 40 || tinfo.terrain == TerrainKind::Hills))
+                    || (needs_salt
+                        && matches!(tinfo.terrain, TerrainKind::SaltFlat | TerrainKind::Marsh))
+                    || (needs_horses
+                        && matches!(tinfo.terrain, TerrainKind::Steppe | TerrainKind::Oasis));
+                let site_hash = (tile.0 as u32 * 31) ^ (tile.1 as u32 * 17) ^ origin_town.0;
+                let site_origin = if supplies_missing_good {
+                    FoundingOrigin::ResourceOutpost
+                } else if !near_ocean && (near_pass || near_foreign_border) {
+                    // Royal Border Fortresses stay strictly inland (never coastal!)
+                    FoundingOrigin::RoyalBorderFortress
+                } else if near_ocean || near_river || tinfo.road != crate::types::RoadTier::None {
+                    FoundingOrigin::TradeOutpost
+                } else if near_mythic
+                    || (origin_has_faith
+                        && matches!(
+                            tinfo.terrain,
+                            TerrainKind::Hills | TerrainKind::Forest | TerrainKind::DenseDeepwoods
+                        )
+                        && site_hash.is_multiple_of(3))
+                {
+                    FoundingOrigin::MonasticShrine
+                } else if tinfo.ore_richness >= 35
+                    || matches!(tinfo.terrain, TerrainKind::Hills | TerrainKind::DenseDeepwoods)
+                {
+                    FoundingOrigin::ResourceOutpost
+                } else {
+                    FoundingOrigin::OvercrowdedColony
+                };
+                if let Some(ot) = world.town_mut(origin_town) {
+                    ot.charted_inland_sites.push((tile.0, tile.1, site_origin));
                 }
             }
         }
@@ -1030,6 +1532,36 @@ fn handle_mission_arrival(world: &mut SimWorld, pid: PersonId, mission: FieldMis
         }
         FieldMissionKind::Pilgrimage(dest_town) => {
             exchange_carrier_intel(world, mission.origin_town, dest_town);
+            // Conserved pilgrim offering transferred directly into the host Faith's treasury!
+            if let Some(dest_faith) = world.town(dest_town).and_then(|t| t.faith_id) {
+                let cur_bal = world
+                    .economy_ledger
+                    .faith_treasuries
+                    .get(&dest_faith)
+                    .copied()
+                    .unwrap_or(0);
+                let headroom = 4_000u32.saturating_sub(cur_bal);
+                let donated = world
+                    .person_mut(pid)
+                    .map(|p| {
+                        let give = (p.wealth / 4).min(12).min(headroom);
+                        if p.wealth >= 6 && give >= 2 {
+                            p.wealth -= give;
+                            give
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(0);
+                if donated > 0 {
+                    let e = world
+                        .economy_ledger
+                        .faith_treasuries
+                        .entry(dest_faith)
+                        .or_insert(0);
+                    *e = (*e).saturating_add(donated);
+                }
+            }
             if let Some(p) = world.person_mut(pid) {
                 p.stress = p.stress.saturating_sub(20);
                 p.prestige += 8;
@@ -1055,6 +1587,43 @@ fn handle_mission_arrival(world: &mut SimWorld, pid: PersonId, mission: FieldMis
             return_traveler_home(world, pid, mission.origin_town);
         }
         FieldMissionKind::DiplomaticEnvoy => {
+            // Check if this traveler is a Physical Traveling Scholar carrying a tech manuscript!
+            if let Some((tech, manuscript_dest)) =
+                world.economy_ledger.scholar_manuscripts.remove(&pid)
+            {
+                if world.town(manuscript_dest).is_some_and(|t| t.alive) {
+                    exchange_carrier_intel(world, mission.origin_town, manuscript_dest);
+                    crate::tech::grant_experiential_tech_progress(world, manuscript_dest, tech, 240);
+                    if let Some(p) = world.person_mut(pid) {
+                        p.skills.scholarship = p.skills.scholarship.saturating_add(2).min(100);
+                        p.prestige += 10;
+                    }
+                    let sname = world.full_name(pid);
+                    let dname = world
+                        .town(manuscript_dest)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
+                    let dtile = world.town(manuscript_dest).map(|t| t.center);
+                    crate::chronicle::log_chronicle(
+                        world,
+                        ChronicleCategory::Tech,
+                        false,
+                        format!(
+                            "Scholar {} delivered the {} manuscript to {}",
+                            sname,
+                            tech.label(),
+                            dname
+                        ),
+                        "Physical scholarly exchange accelerated research at the host town.".to_string(),
+                        Some(manuscript_dest),
+                        dtile,
+                        vec![pid],
+                        None,
+                    );
+                }
+                return_traveler_home(world, pid, mission.origin_town);
+                return;
+            }
             let target_town = world
                 .towns
                 .iter()
@@ -1191,12 +1760,21 @@ fn handle_mission_arrival(world: &mut SimWorld, pid: PersonId, mission: FieldMis
         FieldMissionKind::SettlerExpedition => {
             // Attempt to found an inland colony/outpost (honoring charted FoundingOrigin) if spacing & habitability allow!
             let tile = mission.target_tile;
+            let min_sp = world.rules.map_size.min_town_spacing().max(crate::types::MIN_TOWN_SPACING);
+            let max_towns = match world.rules.map_size {
+                crate::types::WorldSize::Small => 16,
+                crate::types::WorldSize::Standard => 26,
+                crate::types::WorldSize::Grand => 42,
+                crate::types::WorldSize::Vast => 64,
+                crate::types::WorldSize::Colossal => 90,
+                crate::types::WorldSize::Titanic => 120,
+            };
             let spacing_ok = world.towns.iter().all(|t| {
-                !t.alive || chebyshev_dist(t.center, tile) >= crate::types::MIN_TOWN_SPACING
+                !t.alive || chebyshev_dist(t.center, tile) >= min_sp
             });
             let habitable = world.in_bounds(tile.0 as i32, tile.1 as i32)
                 && world.tile(tile.0, tile.1).terrain.is_habitable();
-            if spacing_ok && habitable && world.living_town_count() < 28 {
+            if spacing_ok && habitable && world.living_town_count() < max_towns {
                 let chosen_origin = world
                     .town(mission.origin_town)
                     .and_then(|t| {
@@ -1225,16 +1803,23 @@ fn handle_mission_arrival(world: &mut SimWorld, pid: PersonId, mission: FieldMis
                     ot.charted_inland_sites
                         .retain(|&(sx, sy, _)| chebyshev_dist((sx, sy), tile) > 4);
                 }
-                if crate::maritime::found_settlement_from_expedition(
+                if let Some(new_tid) = crate::maritime::found_settlement_from_expedition(
                     world,
                     mission.origin_town,
                     tile,
                     settlers,
                     chosen_origin,
                     false,
-                )
-                .is_some()
-                {
+                ) {
+                    let had_mount = world
+                        .person_mut(pid)
+                        .is_some_and(|p| p.cooldowns.remove("mounted_steed").is_some());
+                    if had_mount {
+                        if let Some(nt) = world.town_mut(new_tid) {
+                            nt.stockpiles[GoodKind::Horses as usize] =
+                                nt.stockpiles[GoodKind::Horses as usize].saturating_add(1);
+                        }
+                    }
                     world.counters.inland_colonies_founded =
                         world.counters.inland_colonies_founded.saturating_add(1);
                 }
@@ -1255,8 +1840,12 @@ fn handle_mission_arrival(world: &mut SimWorld, pid: PersonId, mission: FieldMis
             }
         }
         FieldMissionKind::LandExplore => {
-            record_en_route_discoveries(world, pid, mission.origin_town, mission.target_tile);
+            let mut disc = mission.discovered_towns;
+            record_en_route_discoveries(world, pid, mission.origin_town, mission.target_tile, true, &mut disc);
             if let Some(p) = world.person_mut(pid) {
+                if let ActivityMode::InFieldMission { mission: m } = &mut p.activity {
+                    m.discovered_towns = disc;
+                }
                 p.skills.exploration = p.skills.exploration.saturating_add(2).min(100);
                 p.carrying = CarryKind::None;
             }
@@ -1286,17 +1875,29 @@ pub fn step_season_land_explorers(world: &mut SimWorld) {
         .map(|t| t.id)
         .collect();
 
+    let start_p = world.first_alive_person.min(world.people.len());
+    let mut towns_with_scout: std::collections::BTreeSet<TownId> = std::collections::BTreeSet::new();
+    for p in &world.people[start_p..] {
+        if p.alive {
+            if let ActivityMode::InFieldMission { mission } = &p.activity {
+                if mission.kind == FieldMissionKind::LandExplore {
+                    towns_with_scout.insert(mission.origin_town);
+                }
+            }
+        }
+    }
+
+    let mut dispatched_this_season = 0usize;
+    let season_cap = if world.clock.year <= 6 { 4 } else { 3 };
     for tid in town_ids {
+        if dispatched_this_season >= season_cap {
+            break;
+        }
         // Skip if this town already has an active LandExplore scout out in the field.
-        let has_active_scout = world.people.iter().any(|p| {
-            p.alive
-                && matches!(
-                    &p.activity,
-                    ActivityMode::InFieldMission { mission }
-                        if mission.origin_town == tid && mission.kind == FieldMissionKind::LandExplore
-                )
-        });
-        if has_active_scout {
+        if towns_with_scout.contains(&tid) {
+            continue;
+        }
+        if world.clock.year > 6 && !(tid.0 + world.clock.year + world.clock.season as u32).is_multiple_of(2) {
             continue;
         }
 
@@ -1400,6 +2001,7 @@ pub fn step_season_land_explorers(world: &mut SimWorld) {
                 dest_tile,
                 None,
             ) {
+                dispatched_this_season += 1;
                 if let Some(p) = world.person_mut(scout_id) {
                     p.carrying = CarryKind::Scroll;
                 }
@@ -1459,10 +2061,15 @@ fn return_traveler_home(world: &mut SimWorld, pid: PersonId, origin_town: TownId
         home_center
     };
 
-    let (cur_tile, cur_kind, cur_sponsor) = match world.person(pid) {
+    let (cur_tile, cur_kind, cur_sponsor, cur_discovered) = match world.person(pid) {
         Some(p) => match &p.activity {
-            ActivityMode::InFieldMission { mission } => (p.tile, mission.kind, mission.sponsor_id),
-            _ => (p.tile, FieldMissionKind::LandExplore, None),
+            ActivityMode::InFieldMission { mission } => (
+                p.tile,
+                mission.kind,
+                mission.sponsor_id,
+                mission.discovered_towns.clone(),
+            ),
+            _ => (p.tile, FieldMissionKind::LandExplore, None, Vec::new()),
         },
         None => return,
     };
@@ -1497,15 +2104,30 @@ fn return_traveler_home(world: &mut SimWorld, pid: PersonId, origin_town: TownId
                     sponsor_id: cur_sponsor,
                     returning_home: true,
                     path: return_path,
+                    discovered_towns: cur_discovered,
                 },
             };
         }
+        register_field_traveler(world, pid);
         return;
     }
 
+    let returned_mount = world.person_mut(pid).is_some_and(|p| {
+        p.cooldowns.remove("hired_escort");
+        p.cooldowns.remove("mounted_steed").is_some()
+    });
+    if returned_mount {
+        if let Some(ot) = world.town_mut(origin_town) {
+            if ot.alive {
+                ot.stockpiles[GoodKind::Horses as usize] =
+                    ot.stockpiles[GoodKind::Horses as usize].saturating_add(1);
+            }
+        }
+    }
     if let Some(p) = world.person_mut(pid) {
         p.prev_tile = p.tile;
         p.tile = safe_tile;
+        p.walk_path.clear();
         p.carrying = CarryKind::None;
         p.activity = ActivityMode::InTown {
             task: TownTask::Idle,
@@ -1517,12 +2139,51 @@ fn return_traveler_home(world: &mut SimWorld, pid: PersonId, origin_town: TownId
 /// and council seats, relocates them strictly outside the banishing town's walls (`WildernessExile`
 /// or `ExileRefuge` walk to another known reachable town), and records `exiled_from`.
 pub fn banish_person(world: &mut SimWorld, person_id: PersonId, from_town: TownId) {
-    if let Some(t) = world.town_mut(from_town) {
-        t.residents.retain(|&id| id != person_id);
+    register_field_traveler(world, person_id);
+    world.economy_ledger.scholar_manuscripts.remove(&person_id);
+
+    // Expand banishment scope across the entire banishing realm (Town / Duchy / Kingdom / Empire)!
+    let banishing_realm = world
+        .town(from_town)
+        .map(|t| crate::titles::top_liege(world, t.barony_title));
+    let mut banned_towns: Vec<TownId> = banishing_realm
+        .map(|r| crate::titles::realm_towns(world, r))
+        .unwrap_or_else(|| vec![from_town]);
+    if !banned_towns.contains(&from_town) {
+        banned_towns.push(from_town);
     }
+    if let Some(br) = banishing_realm {
+        world.town_locks.realm_exiles.insert(person_id, br);
+    }
+
+    for &bt in &banned_towns {
+        if let Some(t) = world.town_mut(bt) {
+            t.residents.retain(|&id| id != person_id);
+        }
+    }
+    let mut forfeited_props: Vec<crate::id::PropertyId> = Vec::new();
     for prop in &mut world.properties {
         prop.tenants.retain(|&id| id != person_id);
         prop.apprentices.retain(|&id| id != person_id);
+        if banned_towns.contains(&prop.town_id) && prop.owner_id == Some(person_id) {
+            prop.owner_id = None;
+            forfeited_props.push(prop.id);
+        }
+    }
+    let home_property_belongs_to_realm = world
+        .person(person_id)
+        .and_then(|p| p.home_property)
+        .and_then(|hp| world.properties.get(hp.index()))
+        .is_some_and(|pr| banned_towns.contains(&pr.town_id));
+
+    if let Some(p) = world.person_mut(person_id) {
+        if !forfeited_props.is_empty() {
+            p.owned_properties
+                .retain(|id| !forfeited_props.contains(id));
+        }
+        if home_property_belongs_to_realm {
+            p.home_property = None;
+        }
     }
     for title in &mut world.titles {
         title.council.remove_person(person_id);
@@ -1531,25 +2192,20 @@ pub fn banish_person(world: &mut SimWorld, person_id: PersonId, from_town: TownI
         }
     }
 
-    let camp_tile = find_outside_town_walkable_tile(world, from_town, 4);
+    let camp_tile = find_outside_town_walkable_tile(world, from_town, 5);
     let from_lm = world.town(from_town).map(|t| t.landmass_id).unwrap_or(0);
 
-    // Check for another known reachable town on the same landmass to walk to for refuge.
-    let refuge_target = world
-        .town(from_town)
-        .and_then(|bt| {
-            bt.known_towns
-                .iter()
-                .copied()
-                .find(|&other| {
-                    other != from_town
-                        && world.town(other).is_some_and(|ot| {
-                            ot.alive
-                                && ot.under_siege.is_none()
-                                && (from_lm == 0 || ot.landmass_id == from_lm)
-                        })
+    // Seek refuge ONLY in a foreign known reachable town strictly outside the banishing realm!
+    let refuge_target = world.town(from_town).and_then(|bt| {
+        bt.known_towns.iter().copied().find(|&other| {
+            !banned_towns.contains(&other)
+                && world.town(other).is_some_and(|ot| {
+                    ot.alive
+                        && ot.under_siege.is_none()
+                        && (from_lm == 0 || ot.landmass_id == from_lm)
                 })
-        });
+        })
+    });
 
     if let Some(p) = world.person_mut(person_id) {
         p.exiled_from = Some(from_town);
@@ -1576,12 +2232,14 @@ pub fn banish_person(world: &mut SimWorld, person_id: PersonId, from_town: TownI
             );
         }
     }
+    crate::titles::reconcile_all_titles(world);
 
     let name = world.full_name(person_id);
-    let tname = world
-        .town(from_town)
-        .map(|t| t.name.clone())
-        .unwrap_or_else(|| "the town".to_string());
+    let tname = banishing_realm
+        .and_then(|r| world.title(r))
+        .map(|ti| ti.name.clone())
+        .or_else(|| world.town(from_town).map(|t| t.name.clone()))
+        .unwrap_or_else(|| "the realm".to_string());
     crate::people::add_memory_dedup(
         world,
         person_id,
@@ -1609,4 +2267,454 @@ pub fn banish_person(world: &mut SimWorld, person_id: PersonId, from_town: TownI
         vec![person_id],
         None,
     );
+}
+
+/// Steps partial-nomad Year-1 bands (`is_nomadic == true`): tracks nearby deer herds, depletes
+/// local wild game, launches visible Nomad Raids on settled neighbor towns, and transitions to
+/// permanent agrarian settlement after migrating through the wilds.
+fn step_nomadic_wanderer_bands(world: &mut SimWorld) {
+    if !world
+        .wanderer_bands
+        .iter()
+        .any(|b| b.is_nomadic && b.founded_town.is_none())
+    {
+        return;
+    }
+    let band_len = world.wanderer_bands.len();
+    for bi in 0..band_len {
+        let (is_nomadic, founded, tile, target, migrations, raid_cd, leader, members) = {
+            let b = &world.wanderer_bands[bi];
+            (
+                b.is_nomadic,
+                b.founded_town,
+                b.tile,
+                b.target_site,
+                b.nomad_migrations_left,
+                b.nomad_raid_cooldown,
+                b.leader,
+                b.members.clone(),
+            )
+        };
+        if !is_nomadic || founded.is_some() {
+            continue;
+        }
+        if raid_cd > 0 {
+            world.wanderer_bands[bi].nomad_raid_cooldown -= 1;
+        }
+        // Prune any deceased members from the roaming band & keep leader alive
+        let alive_members: Vec<PersonId> = members
+            .into_iter()
+            .filter(|&pid| world.person(pid).is_some_and(|p| p.alive))
+            .collect();
+        world.wanderer_bands[bi].members = alive_members.clone();
+        if alive_members.is_empty() {
+            continue;
+        }
+        let leader = if alive_members.contains(&leader) {
+            leader
+        } else {
+            world.wanderer_bands[bi].leader = alive_members[0];
+            alive_members[0]
+        };
+        let members = alive_members;
+
+        // Keep camp_days reset while nomadic so bands roam visibly before settling!
+        world.wanderer_bands[bi].camp_days = 0;
+
+        let band_lm = crate::topology::landmass_at(world, tile.0, tile.1);
+        // Follow exact A* land route around rivers & ridges so nomads roam cleanly without bank-wiggling!
+        let mut cur_tile = tile;
+        if cur_tile != target {
+            let next_opt = crate::topology::find_land_route(world, cur_tile, target)
+                .and_then(|r| r.get(1).copied())
+                .or_else(|| step_one_land_tile(world, cur_tile, target, true, None));
+            if let Some(next) = next_opt {
+                cur_tile = next;
+                world.wanderer_bands[bi].tile = cur_tile;
+                for &pid in &members {
+                    if let Some(p) = world.person_mut(pid) {
+                        if p.alive {
+                            p.prev_tile = p.tile;
+                            p.tile = cur_tile;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check for Nomad Raid if near a settled living town!
+        if world.wanderer_bands[bi].nomad_raid_cooldown == 0 {
+            let raid_town = world.towns.iter().find_map(|t| {
+                if t.alive
+                    && (band_lm == 0 || t.landmass_id == band_lm)
+                    && chebyshev_dist(t.center, cur_tile) <= 5
+                {
+                    Some((t.id, t.name.clone(), t.garrison_strength))
+                } else {
+                    None
+                }
+            });
+            if let Some((tid, tname, gar)) = raid_town {
+                world.wanderer_bands[bi].nomad_raid_cooldown = 10;
+                let lname = world.full_name(leader);
+                let (stole_grain, stole_gold, stole_horse) = if gar < 8 {
+                    world
+                        .town_mut(tid)
+                        .map(|t| {
+                            let gr = 10u32.min(t.stockpiles[GoodKind::Grain as usize] / 3);
+                            t.stockpiles[GoodKind::Grain as usize] -= gr;
+                            let go = 10u32.min(t.treasury / 6);
+                            t.treasury -= go;
+                            let ho = if t.stockpiles[GoodKind::Horses as usize] >= 2 {
+                                t.stockpiles[GoodKind::Horses as usize] -= 1;
+                                1u32
+                            } else {
+                                0
+                            };
+                            t.unrest = t.unrest.saturating_add(4).min(100);
+                            (gr, go, ho)
+                        })
+                        .unwrap_or((0, 0, 0))
+                } else {
+                    (0, 0, 0)
+                };
+                if stole_gold > 0 {
+                    if let Some(lp) = world.person_mut(leader) {
+                        lp.wealth = lp.wealth.saturating_add(stole_gold);
+                    }
+                }
+                world.push_visual_scene(VisualScene {
+                    kind: VisualSceneKind::FieldClash,
+                    tile: cur_tile,
+                    secondary_tile: world.town(tid).map(|t| t.center),
+                    realm_color: 5,
+                    participants: vec![leader],
+                    ttl_subticks: 8,
+                    label: format!("Nomad raid on {}", tname),
+                });
+                crate::chronicle::log_chronicle(
+                    world,
+                    ChronicleCategory::War,
+                    false,
+                    if stole_grain + stole_gold + stole_horse > 0 {
+                        format!("Nomadic band of {} raided {}", lname, tname)
+                    } else {
+                        format!("{} drove off a nomadic raid led by {}", tname, lname)
+                    },
+                    if stole_grain + stole_gold + stole_horse > 0 {
+                        format!(
+                            "Nomads seized {} grain, {}g{} before vanishing into the wilds.",
+                            stole_grain,
+                            stole_gold,
+                            if stole_horse > 0 { " and a horse" } else { "" }
+                        )
+                    } else {
+                        "Local watchmen repelled the nomadic raiders at the perimeter.".to_string()
+                    },
+                    Some(tid),
+                    Some(cur_tile),
+                    vec![leader],
+                    None,
+                );
+                // Retreat away from raided town
+                let retreat = find_outside_town_walkable_tile(world, tid, 9);
+                world.wanderer_bands[bi].target_site = retreat;
+                continue;
+            }
+        }
+
+        // Keep nomads roaming, hunting & raiding frontier towns for 8–10 years before adopting agriculture!
+        if migrations == 0 && world.clock.year < 8 {
+            world.wanderer_bands[bi].nomad_migrations_left = 2;
+        }
+        if world.clock.year >= 10 || (migrations == 0 && world.clock.year >= 8) {
+            let min_sp = world.rules.map_size.min_town_spacing().max(crate::types::MIN_TOWN_SPACING);
+            let mut best_valley: Option<(i32, (u16, u16))> = None;
+            for dy in -14i32..=14 {
+                for dx in -14i32..=14 {
+                    if (dx + dy).abs() % 2 != 0 {
+                        continue;
+                    }
+                    let nx = cur_tile.0 as i32 + dx;
+                    let ny = cur_tile.1 as i32 + dy;
+                    if !world.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    let cand = (nx as u16, ny as u16);
+                    if !crate::topology::is_passable_on_foot(world, cand.0, cand.1)
+                        || (band_lm != 0 && crate::topology::landmass_at(world, cand.0, cand.1) != band_lm)
+                    {
+                        continue;
+                    }
+                    let t = world.tile(cand.0, cand.1);
+                    if !t.terrain.is_habitable() || t.building.is_some() || t.site.is_some() {
+                        continue;
+                    }
+                    let spaced = world
+                        .towns
+                        .iter()
+                        .all(|tw| !tw.alive || chebyshev_dist(tw.center, cand) >= min_sp);
+                    if !spaced {
+                        continue;
+                    }
+                    let sc = t.fertility as i32
+                        + if matches!(t.terrain, TerrainKind::FertileFloodplain | TerrainKind::Oasis) {
+                            30
+                        } else {
+                            0
+                        };
+                    if best_valley.is_none_or(|(bs, _)| sc > bs) {
+                        best_valley = Some((sc, cand));
+                    }
+                }
+            }
+            world.wanderer_bands[bi].target_site = best_valley
+                .map(|(_, settle_xy)| settle_xy)
+                .unwrap_or(cur_tile);
+            world.wanderer_bands[bi].is_nomadic = false;
+            world.wanderer_bands[bi].campfire_lit = true;
+            let lname = world.full_name(leader);
+            let tname = world.wanderer_bands[bi].town_name.clone();
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Founding,
+                false,
+                format!("Nomadic band of {} adopted agriculture to settle {}", lname, tname),
+                "After tracking wild herds across the frontier, the band chose a fertile valley for permanent hearths.".to_string(),
+                None,
+                Some(cur_tile),
+                vec![leader],
+                None,
+            );
+            continue;
+        }
+
+        // Arrived near current deer/forage target -> deplete local wild game & pick next deer herd or raid target!
+        if chebyshev_dist(cur_tile, target) <= 2 {
+            world.wanderer_bands[bi].campfire_lit = true;
+            world.wanderer_bands[bi].nomad_migrations_left = migrations.saturating_sub(1);
+            // Deplete nearby deer herd & drive it onward
+            if let Some(hi) = world
+                .deer_herds
+                .iter()
+                .position(|h| chebyshev_dist(h.tile, cur_tile) <= 4)
+            {
+                world.deer_herds[hi].count = world.deer_herds[hi].count.saturating_sub(2).max(2);
+            }
+            // Prefer raiding a nearby settled town (within 18 tiles) if cooldown == 0, else trail another deer herd!
+            let next_raid = if world.wanderer_bands[bi].nomad_raid_cooldown == 0 {
+                world
+                    .towns
+                    .iter()
+                    .filter(|t| {
+                        t.alive
+                            && (band_lm == 0 || t.landmass_id == band_lm)
+                            && (6..=18).contains(&chebyshev_dist(t.center, cur_tile))
+                    })
+                    .min_by_key(|t| chebyshev_dist(t.center, cur_tile))
+                    .map(|t| find_outside_town_walkable_tile(world, t.id, 3))
+            } else {
+                None
+            };
+            let next_herd = world
+                .deer_herds
+                .iter()
+                .filter(|h| {
+                    chebyshev_dist(h.tile, cur_tile) >= 5
+                        && chebyshev_dist(h.tile, cur_tile) <= 28
+                        && crate::topology::is_passable_on_foot(world, h.tile.0, h.tile.1)
+                        && (band_lm == 0
+                            || crate::topology::landmass_at(world, h.tile.0, h.tile.1) == band_lm)
+                })
+                .min_by_key(|h| chebyshev_dist(h.tile, cur_tile))
+                .map(|h| h.tile);
+            if let Some(next_goal) = next_raid.or(next_herd) {
+                world.wanderer_bands[bi].target_site = next_goal;
+            }
+        }
+    }
+}
+
+/// Evaluates road bandit ambush & conserved robbery risk for an `InFieldMission` traveler
+/// outside settlement walls. Returns `true` iff the traveler was killed in the ambush.
+fn maybe_bandit_ambush_traveler(
+    world: &mut SimWorld,
+    pid: PersonId,
+    pos: (u16, u16),
+    mission: &mut FieldMission,
+) -> bool {
+    // Only ambush in open country >= 6 tiles from all living towns
+    if world
+        .towns
+        .iter()
+        .any(|t| t.alive && chebyshev_dist(t.center, pos) < 6)
+    {
+        return false;
+    }
+
+    let camp_start = world.first_active_camp.min(world.camps.len());
+    let nearby_band = world.camps[camp_start..]
+        .iter()
+        .enumerate()
+        .find(|(_, c)| {
+            c.active
+                && c.kind == crate::types::CampKind::OutlawBand
+                && chebyshev_dist(c.tile, pos) <= 6
+        })
+        .map(|(off, _)| camp_start + off);
+
+    let bandit_camp_idx = if let Some(ci) = nearby_band {
+        if !world.rng.chance_pct(22) {
+            return false;
+        }
+        ci
+    } else {
+        if !world.rng.chance_bp(45) {
+            return false;
+        }
+        let pos_lm = crate::topology::landmass_at(world, pos.0, pos.1);
+        let Some(ci) = world.camps[camp_start..]
+            .iter()
+            .enumerate()
+            .find(|(_, c)| {
+                c.active
+                    && c.kind == crate::types::CampKind::OutlawBand
+                    && (pos_lm == 0
+                        || crate::topology::landmass_at(world, c.tile.0, c.tile.1) == pos_lm)
+            })
+            .map(|(off, _)| camp_start + off)
+        else {
+            return false;
+        };
+        ci
+    };
+
+    let (has_escort, combat, is_knight, wealth) = match world.person(pid) {
+        Some(p) if p.alive => (
+            p.cooldowns.contains_key("hired_escort"),
+            p.skills.combat,
+            p.is_knight,
+            p.wealth,
+        ),
+        _ => return false,
+    };
+
+    // 1. Hired Escort defends the traveler (82% repel rate)!
+    if has_escort && world.rng.chance_pct(82) {
+        if world.rng.chance_pct(20) {
+            if let Some(p) = world.person_mut(pid) {
+                p.cooldowns.remove("hired_escort");
+            }
+        }
+        world.push_visual_scene(VisualScene {
+            kind: VisualSceneKind::FieldClash,
+            tile: pos,
+            secondary_tile: None,
+            realm_color: 2,
+            participants: vec![pid],
+            ttl_subticks: 6,
+            label: "Escort drove off road bandits".to_string(),
+        });
+        return false;
+    }
+
+    // 2. Skilled fighter or knight can fight free (50% chance)
+    if (is_knight || combat >= 55) && world.rng.chance_pct(50) {
+        if let Some(p) = world.person_mut(pid) {
+            p.health = p.health.saturating_sub(8).max(12);
+            p.skills.combat = p.skills.combat.saturating_add(1).min(100);
+        }
+        world.push_visual_scene(VisualScene {
+            kind: VisualSceneKind::FieldClash,
+            tile: pos,
+            secondary_tile: None,
+            realm_color: 1,
+            participants: vec![pid],
+            ttl_subticks: 6,
+            label: "Traveler fought off bandits".to_string(),
+        });
+        return false;
+    }
+
+    // 3. Robbed! Conserved coin flows directly into the OutlawBand's treasury + rations lost + injury!
+    let stolen_gold = if wealth >= 4 {
+        (wealth / 3).clamp(4, 30).min(wealth)
+    } else {
+        0
+    };
+    let stolen_rations = mission.rations_days.min(3);
+    mission.rations_days = mission.rations_days.saturating_sub(stolen_rations);
+    let dmg = world.rng.gen_range_u32(8, 19) as u8;
+    let is_inhabited = world.inhabited_person == Some(pid);
+    let floor = if is_inhabited { 5 } else { 0 };
+
+    let mut died = false;
+    if let Some(p) = world.person_mut(pid) {
+        p.wealth -= stolen_gold;
+        p.stress = p.stress.saturating_add(12).min(100);
+        p.health = p.health.saturating_sub(dmg).max(floor);
+        p.cooldowns.remove("hired_escort");
+        if p.health == 0 {
+            p.cooldowns.remove("mounted_steed");
+            died = true;
+        }
+    }
+    world.camps[bandit_camp_idx].treasury =
+        world.camps[bandit_camp_idx].treasury.saturating_add(stolen_gold);
+    world.camps[bandit_camp_idx].rations_days = world.camps[bandit_camp_idx]
+        .rations_days
+        .saturating_add(stolen_rations)
+        .min(40);
+    world.counters.route_linked_bandits_and_pirates =
+        world.counters.route_linked_bandits_and_pirates.saturating_add(1);
+
+    let cname = world.camps[bandit_camp_idx].name.clone();
+    let pname = world.full_name(pid);
+    world.push_visual_scene(VisualScene {
+        kind: VisualSceneKind::FieldClash,
+        tile: pos,
+        secondary_tile: None,
+        realm_color: 1,
+        participants: vec![pid],
+        ttl_subticks: 6,
+        label: "Bandit ambush on traveler".to_string(),
+    });
+
+    if died {
+        world.economy_ledger.scholar_manuscripts.remove(&pid);
+        crate::chronicle::log_chronicle(
+            world,
+            ChronicleCategory::War,
+            false,
+            format!("{} slew {} on the road", cname, pname),
+            format!(
+                "Highwaymen ambushed an unescorted traveler and took {}g and {}d of rations.",
+                stolen_gold, stolen_rations
+            ),
+            Some(mission.origin_town),
+            Some(pos),
+            vec![pid],
+            None,
+        );
+        crate::people::on_person_died(world, pid, DeathCause::Battle);
+        return true;
+    }
+
+    if stolen_gold >= 8 {
+        crate::chronicle::log_chronicle(
+            world,
+            ChronicleCategory::Economy,
+            false,
+            format!("{} robbed {} of {}g on the road", cname, pname, stolen_gold),
+            format!(
+                "Bandits waylaid an unescorted traveler, seizing {}g and {}d of provisions.",
+                stolen_gold, stolen_rations
+            ),
+            Some(mission.origin_town),
+            Some(pos),
+            vec![pid],
+            None,
+        );
+    }
+    false
 }

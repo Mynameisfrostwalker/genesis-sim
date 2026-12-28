@@ -26,19 +26,19 @@ pub const PALETTE_24: [[u8; 3]; 24] = [
     [174, 218, 92],  // 8  Chartreuse Leaf
     [148, 166, 252], // 9  Periwinkle Azure
     [248, 152, 114], // 10 Apricot Copper
-    [198, 204, 214], // 11 Silver Parchment
+    [172, 214, 224], // 11 Ice Steel
     [126, 224, 178], // 12 Mint Jade
     [242, 222, 108], // 13 Sunlit Saffron
-    [186, 156, 248], // 14 Lavender Mist
+    [182, 148, 252], // 14 Vivid Violet
     [126, 212, 246], // 15 Glacier Cyan
     [222, 190, 134], // 16 Warm Sand
-    [242, 136, 218], // 17 Magenta Plum
+    [242, 130, 206], // 17 Deep Fuchsia
     [156, 198, 128], // 18 Sage Olive
-    [252, 156, 156], // 19 Salmon Blush
-    [122, 178, 228], // 20 Pale Cobalt
+    [252, 138, 112], // 19 Terracotta Coral
+    [92, 170, 242],  // 20 Bright Azure
     [226, 178, 96],  // 21 Honey Ochre
     [144, 218, 122], // 22 Spring Lime
-    [224, 152, 174], // 23 Dusty Rose
+    [236, 148, 172], // 23 Crimson Rose
 ];
 
 #[inline]

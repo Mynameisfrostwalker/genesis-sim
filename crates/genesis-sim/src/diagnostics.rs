@@ -8,6 +8,7 @@ use crate::world::SimWorld;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Runs a complete, zero-loophole structural, simulation, formatting, and liveness audit over `world`.
+#[allow(clippy::field_reassign_with_default)]
 pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
     let mut d = SimDiagnostics::default();
 
@@ -109,9 +110,9 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
         if !ship.active {
             continue;
         }
-        if !is_navigable_water_tile(world, ship.tile) {
-            d.ships_blocked_by_islands += 1;
-        } else if ship.path.iter().any(|&pt| !is_navigable_water_tile(world, pt)) {
+        if !is_navigable_water_tile(world, ship.tile)
+            || ship.path.iter().any(|&pt| !is_navigable_water_tile(world, pt))
+        {
             d.ships_blocked_by_islands += 1;
         }
     }
@@ -334,11 +335,10 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
         }
 
         // #11 Early settled Way of Life before Year 16
-        if town.way_of_life != WayOfLife::FrontierFolk {
-            if town.way_of_life_adopted_year.is_some_and(|yr| yr < 16) || world.clock.year < 16 {
+        if town.way_of_life != WayOfLife::FrontierFolk
+            && (town.way_of_life_adopted_year.is_some_and(|yr| yr < 16) || world.clock.year < 16) {
                 d.early_archetypes_before_y20 += 1;
             }
-        }
 
         // #16 Overseas colony must inherit base Era I+II tech AND start with Wooden Pier
         if town.founding_origin == FoundingOrigin::OverseasColony {
@@ -408,9 +408,9 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
             || at_war_now
             || town.debt_total > town.treasury.saturating_mul(2).saturating_add(150);
 
-        if severe_crisis && town.economy.score > 34 {
-            d.boom_during_crisis_or_wrong_econ_cause += 1;
-        } else if moderate_strain && town.economy.score > 69 {
+        if (severe_crisis && town.economy.score > 34)
+            || (moderate_strain && town.economy.score > 69)
+        {
             d.boom_during_crisis_or_wrong_econ_cause += 1;
         }
         if EconomyTier::from_score(town.economy.score) != town.economy.tier {
@@ -620,19 +620,19 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
             d.orphaned_dangling_ids += 1;
         }
 
-        // #25 Sitting ruler Role Bar classification (Archons/Mayors/High Priests!)
-        if p.age >= 16 && crate::titles::is_sitting_ruler(world, p.id) {
-            if world.inhabit_role_bar_kind(p.id) != RoleBarKind::Ruler {
+        // #25 Sitting ruler Role Bar classification (Archons/Mayors/High Priests holding a title or regency!)
+        if p.age >= 16
+            && (crate::titles::primary_title(world, p.id).is_some()
+                || crate::titles::regency_title(world, p.id).is_some())
+            && world.inhabit_role_bar_kind(p.id) != RoleBarKind::Ruler {
                 d.archon_or_ruler_misclassified_bar += 1;
             }
-        }
 
         // Child age-gating (< 16)
-        if p.age < 16 {
-            if world.inhabit_role_bar_kind(p.id) != RoleBarKind::ChildLocked {
+        if p.age < 16
+            && world.inhabit_role_bar_kind(p.id) != RoleBarKind::ChildLocked {
                 d.child_illegal_actions += 1;
             }
-        }
 
         // #26 Exempt roles cannot have Commoner role
         if exempt_from_menial.contains(&p.id) && matches!(p.role, SocialRole::Commoner { .. }) {
@@ -642,10 +642,9 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
         // #27 Exiled character must never remain inside banishing town
         if let Some(banished_town) = p.exiled_from {
             if let Some(town) = world.town(banished_town) {
-                if town.residents.contains(&p.id) {
-                    d.exiled_inside_banishing_town += 1;
-                } else if matches!(p.activity, ActivityMode::InTown { .. })
-                    && p.home_town == banished_town
+                if town.residents.contains(&p.id)
+                    || (matches!(p.activity, ActivityMode::InTown { .. })
+                        && p.home_town == banished_town)
                 {
                     d.exiled_inside_banishing_town += 1;
                 } else if town.alive {
@@ -947,11 +946,9 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
         .collect::<BTreeSet<_>>()
         .len() as u32;
     d.distinct_ways_of_life = ways_of_life_seen.len() as u32;
-    d.sacred_city_share_pct = if living_towns_count > 0 {
-        ((sacred_city_count * 100) / living_towns_count) as u8
-    } else {
-        0
-    };
+    d.sacred_city_share_pct = (sacred_city_count * 100)
+        .checked_div(living_towns_count)
+        .unwrap_or(0) as u8;
     d.highest_era_reached = world.highest_era() as u8;
     d.de_jure_duchies_created = world.counters.de_jure_duchies_created;
     d.de_jure_vassal_kingdoms_created = world.counters.de_jure_vassal_kingdoms_created;
@@ -995,13 +992,9 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
     d.milestones_unlocked = world.milestones_count();
     d.higher_gear_battles = world.counters.higher_gear_battles;
     d.higher_gear_wins = world.counters.higher_gear_wins;
-    d.route_failure_rate_pct = if world.topology.route_cache.total_searches > 0 {
-        ((world.topology.route_cache.failed_searches * 100)
-            / world.topology.route_cache.total_searches)
-            .min(100) as u8
-    } else {
-        0
-    };
+    d.route_failure_rate_pct = (world.topology.route_cache.failed_searches * 100)
+        .checked_div(world.topology.route_cache.total_searches)
+        .map_or(0, |v| v.min(100) as u8);
     d.alliance_calls_honoured = world.counters.alliance_calls_honoured;
     d.allied_armies_fought = world.counters.allied_armies_fought;
     d.allied_siege_reliefs = world.counters.allied_siege_reliefs;
@@ -1085,16 +1078,21 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
         }
     }
 
-    // 2. lingering_battle_anims: combat/siege VFX must not persist when wars/sieges are inactive or ttl == 0
+    // 2. lingering_battle_anims: war/siege VFX must not persist when wars/sieges are inactive or ttl == 0
+    // (short-lived raid/bandit/nomad skirmishes with ttl > 0 are legitimate peacetime scenes)
     let any_siege = world.towns.iter().any(|t| t.alive && t.under_siege.is_some());
     for sc in &world.active_scenes {
         let is_combat = matches!(
             sc.kind,
             VisualSceneKind::FieldClash | VisualSceneKind::SiegeAssault
         );
+        let is_non_war_skirmish = sc.kind == VisualSceneKind::FieldClash && {
+            let low = sc.label.to_ascii_lowercase();
+            low.contains("raid") || low.contains("bandit") || low.contains("nomad")
+        };
         if is_combat
             && (sc.ttl_subticks == 0
-                || (world.active_wars.is_empty() && !any_siege))
+                || (!is_non_war_skirmish && world.active_wars.is_empty() && !any_siege))
         {
             d.lingering_battle_anims = d.lingering_battle_anims.saturating_add(1);
         }
@@ -1162,7 +1160,17 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
             d.one_member_camps = d.one_member_camps.saturating_add(1);
         }
         let near_town = world.towns.iter().any(|t| {
-            t.alive && t.center.0.abs_diff(camp.tile.0).max(t.center.1.abs_diff(camp.tile.1)) < 5
+            if !t.alive {
+                return false;
+            }
+            let wall_r = t
+                .wall_tiles
+                .iter()
+                .map(|&(wx, wy)| wx.abs_diff(t.center.0).max(wy.abs_diff(t.center.1)))
+                .max()
+                .unwrap_or(0);
+            let min_r = wall_r.saturating_add(1).max(5);
+            t.center.0.abs_diff(camp.tile.0).max(t.center.1.abs_diff(camp.tile.1)) < min_r
         });
         let tile = world.tile(camp.tile.0, camp.tile.1);
         if near_town || tile.building.is_some() || tile.road != RoadTier::None {
@@ -1265,8 +1273,7 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
             let al = crate::topology::nearest_walkable_tile(world, (ax, ay), 3)
                 .map(|(px, py)| crate::topology::landmass_at(world, px, py))
                 .unwrap_or(al_stored);
-            for j in (i + 1)..living_town_ids.len() {
-                let (_b, (bx, by), bl_stored) = living_town_ids[j];
+            for &(_b, (bx, by), bl_stored) in living_town_ids.iter().skip(i + 1) {
                 let bc = if world.in_bounds(bx as i32, by as i32) {
                     continent_id[world.tile_idx(bx, by)]
                 } else {
@@ -1286,6 +1293,37 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
     }
 
     d
+}
+
+/// Computes `(circulating_gold, expected_net_minted)` across every coin holder in the world (`E-1`).
+pub fn compute_world_gold_totals(world: &SimWorld) -> (u64, i64) {
+    let town_g: u64 = world.towns.iter().map(|t| t.treasury as u64).sum();
+    let person_g: u64 = world.people.iter().map(|p| p.wealth as u64).sum();
+    let guild_g: u64 = world.guilds.iter().map(|g| g.treasury as u64).sum();
+    let order_g: u64 = world.orders.iter().map(|o| o.treasury as u64).sum();
+    let camp_g: u64 = world
+        .camps
+        .iter()
+        .filter(|c| c.active)
+        .map(|c| c.treasury as u64)
+        .sum();
+    let car_g: u64 = world
+        .caravans
+        .iter()
+        .filter(|c| c.active)
+        .map(|c| c.gold_carried as u64)
+        .sum();
+    let faith_g: u64 = world
+        .economy_ledger
+        .faith_treasuries
+        .values()
+        .map(|&v| v as u64)
+        .sum();
+    let ruin_g: u64 = world.ruins.iter().map(|r| r.buried_gold as u64).sum();
+    let circulating = town_g + person_g + guild_g + order_g + camp_g + car_g + faith_g + ruin_g;
+    let net_minted =
+        (world.economy_ledger.total_minted_gold as i64) - (world.economy_ledger.total_destroyed_gold as i64);
+    (circulating, net_minted)
 }
 
 /// Formats a concise multi-line audit report listing any non-zero forbidden counters + liveness summary.

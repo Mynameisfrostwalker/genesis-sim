@@ -164,12 +164,61 @@ pub struct RuntimeCounters {
     pub inland_colonies_founded: u32,
     #[serde(default)]
     pub role_leaked_interactions: u32,
+    #[serde(default)]
+    pub next_pact_id: u32,
+    #[serde(default)]
+    pub next_betrothal_id: u32,
 }
 
 /// Complete, lossless, deterministic world state for Genesis: Civilisation Simulator.
+/// Ephemeral per-town building & resource-edge anchor cache for step_phase_villagers.
+#[derive(Clone, Debug, Default)]
+pub struct TownAnchorsCache {
+    pub synced_year: u32,
+    pub buildings_len: usize,
+    pub center: (u16, u16),
+    pub wall_tier: u8,
+    pub center_walkable: bool,
+    pub town_hall_b: Option<(BuildingId, (u16, u16))>,
+    pub temple_b: Option<(BuildingId, (u16, u16))>,
+    pub tavern_b: Option<(BuildingId, (u16, u16))>,
+    pub well_b: Option<(BuildingId, (u16, u16))>,
+    pub granary_b: Option<(BuildingId, (u16, u16))>,
+    pub market_b: Option<(BuildingId, (u16, u16))>,
+    pub library_b: Option<(BuildingId, (u16, u16))>,
+    pub guardhouse_b: Option<(BuildingId, (u16, u16))>,
+    pub dock_b: Option<(BuildingId, (u16, u16))>,
+    pub dwellings: Vec<(BuildingId, (u16, u16))>,
+    pub farms: Vec<(BuildingId, (u16, u16))>,
+    pub workshops: Vec<(BuildingId, (u16, u16))>,
+    pub forest_edges: [(u16, u16); 16],
+    pub forest_len: usize,
+    pub ore_edges: [(u16, u16); 16],
+    pub ore_len: usize,
+    pub fish_edges: [(u16, u16); 16],
+    pub fish_len: usize,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SimWorld {
     pub save_version: u32,
+    #[serde(skip)]
+    pub first_alive_person: usize,
+    #[serde(skip)]
+    pub first_active_ship: usize,
+    #[serde(skip)]
+    pub first_active_army: usize,
+    #[serde(skip)]
+    pub first_active_camp: usize,
+    #[serde(skip)]
+    pub first_active_scheme: usize,
+    #[serde(skip)]
+    pub first_active_faction: usize,
+    #[serde(skip)]
+    pub town_anchors_cache: Vec<TownAnchorsCache>,
+    #[serde(skip)]
+    pub field_traveler_cache: Vec<usize>,
+    #[serde(skip)]
+    pub field_cache_synced_day: Option<u32>,
     pub seed: u64,
     pub requested_preset: WorldPreset,
     pub preset: WorldPreset, // Resolved concrete preset (never "Random" after worldgen!)
@@ -378,7 +427,8 @@ impl SimWorld {
     }
 
     pub fn living_population(&self) -> usize {
-        self.people.iter().filter(|p| p.alive).count()
+        let start = self.first_alive_person.min(self.people.len());
+        self.people[start..].iter().filter(|p| p.alive).count()
     }
 
     pub fn milestones_count(&self) -> u8 {
@@ -392,6 +442,20 @@ impl SimWorld {
             .map(|t| t.era)
             .max()
             .unwrap_or(Era::Era1)
+    }
+
+    pub fn alloc_pact_id(&mut self) -> PactId {
+        let floor = self.pacts.iter().map(|p| p.id.0 + 1).max().unwrap_or(0);
+        let next = self.counters.next_pact_id.max(floor);
+        self.counters.next_pact_id = next.saturating_add(1);
+        PactId(next)
+    }
+
+    pub fn alloc_betrothal_id(&mut self) -> BetrothalId {
+        let floor = self.betrothals.iter().map(|b| b.id.0 + 1).max().unwrap_or(0);
+        let next = self.counters.next_betrothal_id.max(floor);
+        self.counters.next_betrothal_id = next.saturating_add(1);
+        BetrothalId(next)
     }
 
     // ------------------------------------------------------------------------
@@ -466,12 +530,15 @@ impl SimWorld {
     /// Advances simulation by 1 DayPhase (4 phases/day, 32 days/year).
     pub fn step_phase(&mut self) {
         self.clock.total_phases += 1;
+        if self.clock.total_phases == 1 && prof_enabled() {
+            PROF_NS.with(|p| *p.borrow_mut() = [0u64; PROF_SLOTS]);
+        }
 
         // Per-phase physical movement & field/war enactment
-        crate::travel::step_phase_travelers(self);
-        crate::maritime::step_phase_ships(self);
-        crate::war::step_phase_armies(self);
-        crate::people::step_phase_villagers(self);
+        prof_time!(0, crate::travel::step_phase_travelers(self));
+        prof_time!(1, crate::maritime::step_phase_ships(self));
+        prof_time!(2, crate::war::step_phase_armies(self));
+        prof_time!(3, crate::people::step_phase_villagers(self));
 
         let next_phase = self.clock.phase.next();
         self.clock.phase = next_phase;
@@ -483,37 +550,41 @@ impl SimWorld {
     fn step_day_internal(&mut self) {
         self.clock.total_days += 1;
         // Atomic daily VFX scene TTL prune & combat-scene purge when no war/siege is active
-        let any_war_or_siege = !self.active_wars.is_empty()
-            || self.towns.iter().any(|t| t.alive && t.under_siege.is_some());
-        for scene in &mut self.active_scenes {
-            scene.ttl_subticks = scene.ttl_subticks.saturating_sub(4);
-        }
-        self.active_scenes.retain(|s| {
-            s.ttl_subticks > 0
-                && (any_war_or_siege
-                    || !matches!(
-                        s.kind,
-                        VisualSceneKind::FieldClash | VisualSceneKind::SiegeAssault
-                    ))
+        prof_time!(21, {
+            let any_war_or_siege = !self.active_wars.is_empty()
+                || self.towns.iter().any(|t| t.alive && t.under_siege.is_some());
+            for scene in &mut self.active_scenes {
+                scene.ttl_subticks = scene.ttl_subticks.saturating_sub(4);
+            }
+            self.active_scenes.retain(|s| {
+                s.ttl_subticks > 0
+                    && (any_war_or_siege
+                        || !matches!(
+                            s.kind,
+                            VisualSceneKind::FieldClash | VisualSceneKind::SiegeAssault
+                        ))
+            });
+            if !self.wanderer_bands.is_empty() {
+                crate::people::step_day_wanderer_bands(self);
+            }
         });
-        if !self.wanderer_bands.is_empty() {
-            crate::people::step_day_wanderer_bands(self);
-        }
-        crate::siege::step_day_sieges(self);
-        crate::economy::step_day_economy(self);
-        crate::buildings::step_day_scaffolds(self);
-        crate::trade::step_day_trade(self);
-        crate::plague::step_day_plagues(self);
-        crate::demography::step_day_demography(self);
-        crate::people::record_nearby_visited_towns(self);
-        crate::god_mode::step_day_prayers(self);
-        crate::inhabit::step_day_inhabit(self);
+        prof_time!(4, crate::siege::step_day_sieges(self));
+        prof_time!(5, crate::economy::step_day_economy(self));
+        prof_time!(6, crate::buildings::step_day_scaffolds(self));
+        prof_time!(7, crate::trade::step_day_trade(self));
+        prof_time!(8, crate::plague::step_day_plagues(self));
+        prof_time!(9, crate::demography::step_day_demography(self));
+        prof_time!(10, crate::people::record_nearby_visited_towns(self));
+        prof_time!(11, {
+            crate::god_mode::step_day_prayers(self);
+            crate::inhabit::step_day_inhabit(self);
+        });
 
         // Amortized daily political/diplomatic/intrigue bucket (`town_idx % 8`)
         let bucket = (self.clock.day_in_season.saturating_sub(1)) as usize;
-        crate::politics::step_day_bucket(self, bucket);
-        crate::diplomacy::step_day_bucket(self, bucket);
-        crate::intrigue::step_day_bucket(self, bucket);
+        prof_time!(12, crate::politics::step_day_bucket(self, bucket));
+        prof_time!(13, crate::diplomacy::step_day_bucket(self, bucket));
+        prof_time!(14, crate::intrigue::step_day_bucket(self, bucket));
 
         if self.clock.day_in_season < DAYS_PER_SEASON {
             self.clock.day_in_season += 1;
@@ -521,30 +592,70 @@ impl SimWorld {
             self.clock.day_in_season = 1;
             let next_season = self.clock.season.next();
             self.clock.season = next_season;
-            self.step_season_internal();
+            prof_time!(15, self.step_season_internal());
             if next_season == Season::Spring {
                 self.clock.year += 1;
-                self.step_year_internal();
+                prof_time!(16, self.step_year_internal());
+                if prof_enabled() && (self.clock.year == 201 || self.clock.year == 501) {
+                    dump_prof_report(self.clock.year.saturating_sub(1));
+                }
             }
         }
 
         // Keep wars, regencies, town economy breakdowns, and milestones 100% reconciled
         // at end of every day so live frames AND Tick-0 Save->Reload stay bit-exact!
-        self.reconcile_wars_and_regencies();
-        self.reconcile_camps_and_outlaws_daily();
-        crate::economy::recompute_all_town_economies(self);
-        crate::chronicle::update_milestones(self);
+        prof_time!(17, self.reconcile_wars_and_regencies());
+        prof_time!(18, self.reconcile_camps_and_outlaws_daily());
+        prof_time!(19, crate::economy::recompute_all_town_economies(self));
+        prof_time!(20, crate::chronicle::update_milestones(self));
 
         // Sync discrete mover prev_tile -> tile at end of every day identically at 1x and 100x
         // (including deactivated armies/ships so mid-day disbands NEVER diverge `state_hash()`!).
-        for a in &mut self.armies {
+        let army_start = self.first_active_army.min(self.armies.len());
+        for a in &mut self.armies[army_start..] {
             a.prev_tile = a.tile;
         }
-        for s in &mut self.ships {
+        let ship_start = self.first_active_ship.min(self.ships.len());
+        for s in &mut self.ships[ship_start..] {
             s.prev_tile = s.tile;
         }
         for d in &mut self.deer_herds {
             d.prev_tile = d.tile;
+        }
+
+        // Advance O(1) monotonic dead-prefix cursors (safe: dead people/ships/armies never reactivate,
+        // and prev_tile == tile is already guaranteed above so save/reload state_hash stays bit-exact!).
+        while self.first_alive_person < self.people.len()
+            && !self.people[self.first_alive_person].alive
+        {
+            self.first_alive_person += 1;
+        }
+        while self.first_active_ship < self.ships.len()
+            && !self.ships[self.first_active_ship].active
+            && self.ships[self.first_active_ship].prev_tile
+                == self.ships[self.first_active_ship].tile
+        {
+            self.first_active_ship += 1;
+        }
+        while self.first_active_army < self.armies.len()
+            && !self.armies[self.first_active_army].active
+            && self.armies[self.first_active_army].prev_tile
+                == self.armies[self.first_active_army].tile
+        {
+            self.first_active_army += 1;
+        }
+        while self.first_active_camp < self.camps.len() && !self.camps[self.first_active_camp].active {
+            self.first_active_camp += 1;
+        }
+        while self.first_active_scheme < self.schemes.len()
+            && !self.schemes[self.first_active_scheme].active
+        {
+            self.first_active_scheme += 1;
+        }
+        while self.first_active_faction < self.factions.len()
+            && !self.factions[self.first_active_faction].active
+        {
+            self.first_active_faction += 1;
         }
     }
 
@@ -553,7 +664,8 @@ impl SimWorld {
     /// still in `ActivityMode::InTown` to `WildernessExile` outside town (`outlaw_inside_town == 0`).
     fn reconcile_camps_and_outlaws_daily(&mut self) {
         let mut lone_survivors: Vec<(PersonId, (u16, u16))> = Vec::new();
-        for c_idx in 0..self.camps.len() {
+        let camp_start = self.first_active_camp.min(self.camps.len());
+        for c_idx in camp_start..self.camps.len() {
             if !self.camps[c_idx].active {
                 continue;
             }
@@ -599,22 +711,27 @@ impl SimWorld {
             }
         }
 
-        // Evict any living OutcastKind::Outlaw still sitting in ActivityMode::InTown
-        let stray_outlaws: Vec<(PersonId, TownId)> = self
-            .people
-            .iter()
-            .filter(|p| {
-                p.alive
-                    && matches!(
-                        p.role,
-                        SocialRole::Outcast {
-                            kind: OutcastKind::Outlaw
-                        }
-                    )
-                    && matches!(p.activity, ActivityMode::InTown { .. })
-            })
-            .map(|p| (p.id, p.home_town))
-            .collect();
+        // Evict any living OutcastKind::Outlaw in town AND enforce exile integrity at day end
+        let p_start = self.first_alive_person.min(self.people.len());
+        let mut stray_outlaws: Vec<(PersonId, TownId)> = Vec::new();
+        let mut exiled_checks: Vec<(PersonId, TownId)> = Vec::new();
+        for p in &self.people[p_start..] {
+            if !p.alive {
+                continue;
+            }
+            if matches!(
+                p.role,
+                SocialRole::Outcast {
+                    kind: OutcastKind::Outlaw
+                }
+            ) && matches!(p.activity, ActivityMode::InTown { .. })
+            {
+                stray_outlaws.push((p.id, p.home_town));
+            }
+            if let Some(bt) = p.exiled_from {
+                exiled_checks.push((p.id, bt));
+            }
+        }
         for (pid, ht) in stray_outlaws {
             if let Some(t) = self.town_mut(ht) {
                 t.residents.retain(|&id| id != pid);
@@ -631,30 +748,44 @@ impl SimWorld {
                 };
             }
         }
+        for (pid, bt) in exiled_checks {
+            crate::travel::enforce_exile_integrity_for_person(self, pid, bt);
+        }
     }
 
     fn step_season_internal(&mut self) {
-        crate::climate::step_season_climate(self);
-        crate::economy::step_season_economy(self);
-        crate::buildings::step_season_buildings_and_works(self);
-        crate::tech::step_season_tech_and_blocs(self);
-        crate::politics::step_season_politics(self);
-        crate::culture_faith::step_season_culture_faith(self);
-        crate::war::step_season_wars(self);
-        crate::maritime::step_season_maritime(self);
-        crate::mystic::step_season_mystic(self);
-        crate::chronicle::step_season_gatherings_and_milestones(self);
+        prof_time!(22, crate::climate::step_season_climate(self));
+        prof_time!(23, crate::economy::step_season_economy(self));
+        prof_time!(24, crate::buildings::step_season_buildings_and_works(self));
+        prof_time!(25, crate::tech::step_season_tech_and_blocs(self));
+        prof_time!(26, crate::politics::step_season_politics(self));
+        prof_time!(27, crate::culture_faith::step_season_culture_faith(self));
+        prof_time!(28, crate::war::step_season_wars(self));
+        prof_time!(29, crate::maritime::step_season_maritime(self));
+        prof_time!(30, crate::mystic::step_season_mystic(self));
+        prof_time!(31, crate::chronicle::step_season_gatherings_and_milestones(self));
+        crate::titles::reconcile_all_titles(self);
     }
 
     fn step_year_internal(&mut self) {
-        crate::climate::step_year_climate(self);
-        crate::demography::step_year_demography(self);
-        crate::titles::step_year_titles(self);
-        crate::culture_faith::step_year_culture_faith(self);
-        crate::buildings::step_year_ecology_and_ruins(self);
-        crate::mystic::step_year_mystic(self);
-        crate::chronicle::step_year_history(self);
-        if self.clock.year > 1 && self.clock.year % 50 == 0 {
+        if self.clock.year > 5 {
+            for t in &mut self.towns {
+                t.first_field_sown = true;
+            }
+        }
+        let port_sync_due = self.clock.year >= 3
+            && (self.width < 512 || self.clock.year.is_multiple_of(3));
+        if port_sync_due {
+            prof_time!(32, crate::topology::sync_coastal_territory_ports(self));
+        }
+        prof_time!(33, crate::climate::step_year_climate(self));
+        prof_time!(34, crate::demography::step_year_demography(self));
+        prof_time!(35, crate::titles::step_year_titles(self));
+        prof_time!(36, crate::culture_faith::step_year_culture_faith(self));
+        prof_time!(37, crate::buildings::step_year_ecology_and_ruins(self));
+        prof_time!(38, crate::mystic::step_year_mystic(self));
+        prof_time!(39, crate::chronicle::step_year_history(self));
+        if self.clock.year > 1 && self.clock.year.is_multiple_of(50) {
             self.archive_old_history();
         }
     }
@@ -733,6 +864,22 @@ impl SimWorld {
                 p.plague_immune.clear();
             }
         }
+
+        // Prune dead scholars, dead exiles & expired raid cooldowns to keep 500yr+ saves lean
+        let people_ref = &self.people;
+        self.economy_ledger.scholar_manuscripts.retain(|pid, _| {
+            people_ref.get(pid.index()).is_some_and(|p| {
+                p.alive && matches!(p.activity, ActivityMode::InFieldMission { .. })
+            })
+        });
+        self.town_locks
+            .realm_exiles
+            .retain(|pid, _| people_ref.get(pid.index()).is_some_and(|p| p.alive));
+        let cur_day = self.clock.total_days;
+        let camps_ref = &self.camps;
+        self.town_locks.camp_raid_cooldown.retain(|cid, &mut until| {
+            until > cur_day && camps_ref.get(cid.index()).is_some_and(|c| c.active)
+        });
     }
 
     pub fn step_days(&mut self, days: u32) {
@@ -799,9 +946,16 @@ impl SimWorld {
             }
         }
 
-        // Remove finished/malformed wars from active_wars and strip orphaned sieges/blockades.
-        self.active_wars
-            .retain(|w| w.outcome.is_none() && !w.attackers.is_empty() && !w.defenders.is_empty());
+        // Properly conclude any finished/invalidated/malformed wars via `end_war` so armies disband!
+        let to_conclude: Vec<(WarId, WarOutcome)> = self
+            .active_wars
+            .iter()
+            .filter(|w| w.outcome.is_some() || w.attackers.is_empty() || w.defenders.is_empty())
+            .map(|w| (w.id, w.outcome.unwrap_or(WarOutcome::Invalidated)))
+            .collect();
+        for (wid, outcome) in to_conclude {
+            crate::war::end_war(self, wid, outcome);
+        }
         let active_war_ids: BTreeSet<WarId> = self.active_wars.iter().map(|w| w.id).collect();
         self.sieges.retain(|s| {
             active_war_ids.contains(&s.war_id)
@@ -899,4 +1053,92 @@ impl SimWorld {
     pub fn inhabit_role_bar_kind(&self, person: PersonId) -> RoleBarKind {
         crate::inhabit::classify_role_bar(self, person)
     }
+}
+
+const PROF_SLOTS: usize = 40;
+const PROF_NAMES: [&str; PROF_SLOTS] = [
+    "phase_travelers",
+    "phase_ships",
+    "phase_armies",
+    "phase_villagers",
+    "day_sieges",
+    "day_economy",
+    "day_scaffolds",
+    "day_trade",
+    "day_plagues",
+    "day_demography",
+    "day_visited_towns",
+    "day_prayers_inhabit",
+    "day_politics_bucket",
+    "day_diplomacy_bucket",
+    "day_intrigue_bucket",
+    "season_internal",
+    "year_internal",
+    "reconcile_wars_reg",
+    "reconcile_camps",
+    "recompute_all_econ",
+    "update_milestones",
+    "day_scenes_wanderers",
+    "  s_climate",
+    "  s_economy",
+    "  s_buildings",
+    "  s_tech",
+    "  s_politics",
+    "  s_culture_faith",
+    "  s_wars",
+    "  s_maritime",
+    "  s_mystic",
+    "  s_chronicle",
+    "  y_ports",
+    "  y_climate",
+    "  y_demography",
+    "  y_titles_people",
+    "  y_culture_faith",
+    "  y_ecology_ruins",
+    "  y_mystic",
+    "  y_history",
+];
+
+thread_local! {
+    static PROF_NS: std::cell::RefCell<[u64; PROF_SLOTS]> = const { std::cell::RefCell::new([0u64; PROF_SLOTS]) };
+}
+
+#[inline]
+fn prof_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GENESIS_PROFILE").is_some())
+}
+
+macro_rules! prof_time {
+    ($slot:expr, $expr:expr) => {{
+        if prof_enabled() {
+            let t0 = std::time::Instant::now();
+            let r = $expr;
+            let ns = t0.elapsed().as_nanos() as u64;
+            PROF_NS.with(|p| p.borrow_mut()[$slot] += ns);
+            r
+        } else {
+            $expr
+        }
+    }};
+}
+use prof_time;
+
+fn dump_prof_report(completed_years: u32) {
+    PROF_NS.with(|p| {
+        let arr = *p.borrow();
+        let total_ns: u64 = arr[..22].iter().sum::<u64>().max(1);
+        let mut rows: Vec<(u64, &str)> = arr
+            .iter()
+            .copied()
+            .zip(PROF_NAMES.iter().copied())
+            .collect();
+        rows.sort_by_key(|a| std::cmp::Reverse(a.0));
+        eprintln!("=== GENESIS_PROFILE @ Year {} ({:.2}s accounted) ===", completed_years, total_ns as f64 / 1e9);
+        for (ns, name) in rows {
+            if ns >= 50_000_000 {
+                eprintln!("  {:22} {:8.1} ms  ({:5.1}%)", name, ns as f64 / 1e6, (ns as f64 * 100.0) / total_ns as f64);
+            }
+        }
+    });
 }

@@ -381,6 +381,12 @@ impl TileAtlas {
     }
 }
 
+impl Default for TileAtlas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame: u8) -> Sprite {
     let v = variant as u32;
     let shift = if frame == 0 { 0i32 } else { 2i32 };
@@ -390,7 +396,7 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             let darker = darken(pal.deep_ocean, 0.90);
             for y in 0..16 {
                 for x in 0..16 {
-                    if tile_hash(x, y, 101 + v) % 7 == 0 {
+                    if tile_hash(x, y, 101 + v).is_multiple_of(7) {
                         s.set_rgb(x as i32, y as i32, darker);
                     }
                 }
@@ -402,7 +408,7 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             let wy2 = 10 + ((v as i32 * 2) % 4);
             let wx2 = (8 + (v as i32 * 3) + shift) % 12;
             s.hline(wx2, wx2 + 3, wy2, rgb_to_rgba(pal.deep_ocean_wave, 255));
-            if variant % 2 == 0 {
+            if variant.is_multiple_of(2) {
                 let wx3 = (1 + (v as i32 * 7) + shift) % 13;
                 s.hline(wx3, wx3 + 1, 7, rgb_to_rgba(lighten(pal.deep_ocean_wave, 0.18), 255));
             }
@@ -413,7 +419,7 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             let deep_tint = darken(pal.shallow_water, 0.92);
             for y in 0..16 {
                 for x in 0..16 {
-                    if tile_hash(x, y, 202 + v) % 8 == 0 {
+                    if tile_hash(x, y, 202 + v).is_multiple_of(8) {
                         s.set_rgb(x as i32, y as i32, deep_tint);
                     }
                 }
@@ -450,12 +456,12 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             for y in 0..16u32 {
                 for x in 0..16u32 {
                     let h = tile_hash(x, y, 303 + v);
-                    if h % 13 == 0 {
+                    if h.is_multiple_of(13) {
                         s.set_rgb(x as i32, y as i32, pal.beach_speck);
-                        if h % 26 == 0 && x < 15 {
+                        if h.is_multiple_of(26) && x < 15 {
                             s.set_rgb(x as i32 + 1, y as i32, pal.beach_speck);
                         }
-                    } else if h % 19 == 0 {
+                    } else if h.is_multiple_of(19) {
                         s.set_rgb(x as i32, y as i32, light);
                     }
                 }
@@ -467,9 +473,9 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             for y in 0..16u32 {
                 for x in 0..16u32 {
                     let h = tile_hash(x, y, 404 + v);
-                    if h % 7 == 0 {
+                    if h.is_multiple_of(7) {
                         s.set_rgb(x as i32, y as i32, pal.plains_alt);
-                    } else if h % 11 == 0 {
+                    } else if h.is_multiple_of(11) {
                         s.set_rgb(x as i32, y as i32, pal.plains_tuft);
                     }
                 }
@@ -478,7 +484,7 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             let f1x = (2 + (tile_hash(v, 1, 411) % 12)) as i32;
             let f1y = (2 + (tile_hash(v, 2, 412) % 12)) as i32;
             s.set_rgb(f1x, f1y, pal.flower_a);
-            if variant % 2 == 0 {
+            if variant.is_multiple_of(2) {
                 let f2x = (2 + (tile_hash(v, 3, 413) % 12)) as i32;
                 let f2y = (2 + (tile_hash(v, 4, 414) % 12)) as i32;
                 s.set_rgb(f2x, f2y, pal.flower_b);
@@ -502,9 +508,9 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             for y in 0..16u32 {
                 for x in 0..16u32 {
                     let h = tile_hash(x, y, 505 + v);
-                    if h % 5 == 0 {
+                    if h.is_multiple_of(5) {
                         s.set_rgb(x as i32, y as i32, pal.floodplain_alt);
-                    } else if h % 17 == 0 {
+                    } else if h.is_multiple_of(17) {
                         s.set_rgb(x as i32, y as i32, pal.plains_tuft);
                     }
                 }
@@ -526,7 +532,7 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             let mut s = Sprite::filled(16, 16, pal.forest_ground);
             for y in 0..16u32 {
                 for x in 0..16u32 {
-                    if tile_hash(x, y, 601 + v) % 6 == 0 {
+                    if tile_hash(x, y, 601 + v).is_multiple_of(6) {
                         s.set_rgb(x as i32, y as i32, pal.plains_alt);
                     }
                 }
@@ -560,7 +566,7 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             let mut s = Sprite::filled(16, 16, pal.hills_ground);
             for y in 0..16u32 {
                 for x in 0..16u32 {
-                    if tile_hash(x, y, 701 + v) % 8 == 0 {
+                    if tile_hash(x, y, 701 + v).is_multiple_of(8) {
                         s.set_rgb(x as i32, y as i32, pal.plains_alt);
                     }
                 }
@@ -614,9 +620,9 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             for y in 0..16u32 {
                 for x in 0..16u32 {
                     let h = tile_hash(x, y, 808 + v);
-                    if h % 9 == 0 {
+                    if h.is_multiple_of(9) {
                         s.set_rgb(x as i32, y as i32, pal.steppe_speck);
-                    } else if h % 15 == 0 {
+                    } else if h.is_multiple_of(15) {
                         s.set_rgb(x as i32, y as i32, light);
                     }
                 }
@@ -661,9 +667,9 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             for y in 0..16u32 {
                 for x in 0..16u32 {
                     let h = tile_hash(x, y, 909 + v);
-                    if h % 6 == 0 {
+                    if h.is_multiple_of(6) {
                         s.set_rgb(x as i32, y as i32, pal.tundra_speck);
-                    } else if h % 19 == 0 {
+                    } else if h.is_multiple_of(19) {
                         s.set_rgb(x as i32, y as i32, pal.rock_dark);
                     }
                 }
@@ -800,7 +806,7 @@ fn bake_road_tile(tier: RoadTier, mask: u8, pal: &SeasonPalette) -> Sprite {
                             || s.get(x, y + 1)[3] == 0;
                         if is_border {
                             s.set(x, y, edge);
-                        } else if tile_hash(x as u32, y as u32, 1200 + mask as u32) % 9 == 0 {
+                        } else if tile_hash(x as u32, y as u32, 1200 + mask as u32).is_multiple_of(9) {
                             s.set(x, y, speck);
                         }
                     }
@@ -1023,9 +1029,9 @@ fn bake_volcanic_ash_tile(variant: u8) -> Sprite {
     for y in 0..16u32 {
         for x in 0..16u32 {
             let h = tile_hash(x, y, 1666 + v);
-            if h % 5 == 0 {
+            if h.is_multiple_of(5) {
                 s.set_rgb(x as i32, y as i32, VOLCANIC_ASH_DARK);
-            } else if h % 11 == 0 {
+            } else if h.is_multiple_of(11) {
                 s.set_rgb(x as i32, y as i32, VOLCANIC_ASH_SPECK);
             }
         }

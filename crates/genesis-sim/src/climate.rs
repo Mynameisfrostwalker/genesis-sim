@@ -402,18 +402,26 @@ pub fn step_season_climate(world: &mut SimWorld) {
     // Annual Spring grass regrowth on light footpaths (avoids 3x full-grid scans/yr!)
     if season == Season::Spring && world.road_wear.len() == world.tiles.len() {
         let decay = 5u8;
-        for i in 0..world.road_wear.len() {
-            if world.road_wear[i] > 0
-                && matches!(world.tiles[i].road, RoadTier::None | RoadTier::Dirt)
-            {
-                world.road_wear[i] = world.road_wear[i].saturating_sub(decay);
-                world.tiles[i].road_traffic = world.tiles[i].road_traffic.saturating_sub(1);
-                if world.road_wear[i] == 0
-                    && world.tiles[i].road == RoadTier::Dirt
-                    && world.tiles[i].road_traffic == 0
-                    && world.tiles[i].bridge == BridgeMaterial::None
-                {
-                    world.tiles[i].road = RoadTier::None;
+        for (chunk_idx, chunk) in world.road_wear.chunks_mut(64).enumerate() {
+            if chunk.iter().all(|&v| v == 0) {
+                continue;
+            }
+            let base = chunk_idx * 64;
+            for (off, wv) in chunk.iter_mut().enumerate() {
+                if *wv > 0 {
+                    let i = base + off;
+                    if matches!(world.tiles[i].road, RoadTier::None | RoadTier::Dirt) {
+                        *wv = wv.saturating_sub(decay);
+                        world.tiles[i].road_traffic =
+                            world.tiles[i].road_traffic.saturating_sub(1);
+                        if *wv == 0
+                            && world.tiles[i].road == RoadTier::Dirt
+                            && world.tiles[i].road_traffic == 0
+                            && world.tiles[i].bridge == BridgeMaterial::None
+                        {
+                            world.tiles[i].road = RoadTier::None;
+                        }
+                    }
                 }
             }
         }
@@ -623,7 +631,7 @@ pub fn step_wildlife_visual(world: &mut SimWorld, dt_secs: f32, speed_mult: f32)
                     target_x: hx + ox,
                     target_y: hy + oy,
                     pause_secs: amb_rand(s ^ 0x5151) * 2.2,
-                    is_cow: (b.id.0 + k as u32) % 3 == 0,
+                    is_cow: (b.id.0 + k as u32).is_multiple_of(3),
                     facing_left: k % 2 == 1,
                 });
             }
@@ -829,7 +837,7 @@ pub fn step_wildlife_visual(world: &mut SimWorld, dt_secs: f32, speed_mult: f32)
                 continue;
             }
             let emit = matches!(b.kind, BuildingKind::Campfire | BuildingKind::Kiln | BuildingKind::Smithy)
-                || (nightish && b.kind == BuildingKind::Dwelling && (bi as u32 + tick_seed) % 5 == 0);
+                || (nightish && b.kind == BuildingKind::Dwelling && (bi as u32 + tick_seed).is_multiple_of(5));
             if emit && amb_rand(tick_seed.wrapping_add(bi as u32 * 97)) > 0.58 {
                 world.ambient_life.smoke_puffs.push(SmokePuff {
                     x: b.tile.0 as f32 + 0.5 + (amb_rand(tick_seed ^ bi as u32) - 0.5) * 0.25,
@@ -858,7 +866,9 @@ pub fn step_wildlife_visual(world: &mut SimWorld, dt_secs: f32, speed_mult: f32)
         world.ambient_life.ripple_spawn_accum = 0.0;
         let s0 = (t * 60.0) as u32;
         for attempt in 0..8u32 {
-            let s = s0.wrapping_mul(1664525).wrapping_add(attempt * 1013904223);
+            let s = s0
+                .wrapping_mul(1664525)
+                .wrapping_add(attempt.wrapping_mul(1013904223));
             let rx = (1.0 + amb_rand(s) * (w_max - 2.0).max(1.0)) as u16;
             let ry = (1.0 + amb_rand(s ^ 0x5A5A) * (h_max - 2.0).max(1.0)) as u16;
             let tk = world.tile(rx, ry).terrain;

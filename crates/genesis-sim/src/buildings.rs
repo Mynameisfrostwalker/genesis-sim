@@ -150,21 +150,42 @@ pub fn can_build(
                     .count();
             match kind {
                 BuildingKind::FarmPlot => {
-                    let cap = ((pop * 3) / 5).max(4).min(38);
+                    let farm_max = match world.rules.map_size {
+                        WorldSize::Small | WorldSize::Standard | WorldSize::Grand => 38,
+                        WorldSize::Vast => 52,
+                        WorldSize::Colossal | WorldSize::Titanic => 64,
+                    };
+                    let cap = ((pop * 3) / 5).max(4).min(farm_max);
                     if cur_count >= cap {
                         return Err("Farm plot limit reached for town population.".to_string());
                     }
                 }
                 BuildingKind::Pasture => {
-                    let cap = (1 + pop / 16).min(6);
+                    let cap = (1 + pop / 16).min(8);
                     if cur_count >= cap {
                         return Err("Pasture limit reached for town population.".to_string());
                     }
                 }
                 BuildingKind::Dwelling => {
-                    let cap = (pop / 3 + 4).max(3);
+                    let cap = (pop / 3 + 5).max(3);
                     if cur_count >= cap {
                         return Err("Sufficient dwellings exist for current population.".to_string());
+                    }
+                }
+                BuildingKind::Smithy
+                | BuildingKind::Weaver
+                | BuildingKind::Windmill
+                | BuildingKind::Tavern
+                | BuildingKind::Kiln => {
+                    let cap = (1 + pop / 24).min(5);
+                    if cur_count >= cap {
+                        return Err("Workshop limit reached for town population.".to_string());
+                    }
+                }
+                BuildingKind::Apothecary | BuildingKind::Guardhouse => {
+                    let cap = (1 + pop / 35).min(3);
+                    if cur_count >= cap {
+                        return Err("Civic outpost limit reached for town population.".to_string());
                     }
                 }
                 _ => {}
@@ -200,6 +221,25 @@ pub fn queue_scaffold(
             .ok_or_else(|| "No free buildable tile near town.".to_string())?
     };
 
+    // Realistic medieval coin cost for Tier 2+ upgrades & stone civic/industrial works (Tier 1 huts/farms/palisades stay 0g!)
+    let coin_cost: u32 = if target_tier >= 2 {
+        12 * (target_tier as u32)
+    } else if matches!(
+        kind,
+        BuildingKind::Market | BuildingKind::Library | BuildingKind::Smithy | BuildingKind::Windmill | BuildingKind::Kiln
+    ) {
+        15
+    } else {
+        0
+    };
+    if coin_cost > 0 {
+        let avail = world.town(town_id).map(|t| t.treasury).unwrap_or(0);
+        if avail < coin_cost {
+            return Err(format!("Requires {}g in treasury to commission.", coin_cost));
+        }
+        crate::economy::destroy_gold_from_town(world, town_id, coin_cost);
+    }
+
     let sid = ScaffoldId(world.scaffolds.len() as u32);
     world.scaffolds.push(Scaffold {
         id: sid,
@@ -232,7 +272,7 @@ pub fn pick_crop_kind_for_tile(world: &SimWorld, town_id: TownId, tile: (u16, u1
     let h = (town_id.0.wrapping_mul(31)) ^ (tile.0 as u32 * 17) ^ (tile.1 as u32 * 23);
     match terrain {
         TerrainKind::FertileFloodplain => {
-            if h % 2 == 0 {
+            if h.is_multiple_of(2) {
                 CropKind::Rice
             } else {
                 CropKind::Wheat
@@ -244,7 +284,7 @@ pub fn pick_crop_kind_for_tile(world: &SimWorld, town_id: TownId, tile: (u16, u1
             _ => CropKind::Flax,
         },
         TerrainKind::Steppe | TerrainKind::Hills => {
-            if h % 2 == 0 {
+            if h.is_multiple_of(2) {
                 CropKind::Rye
             } else {
                 CropKind::Barley
@@ -353,6 +393,15 @@ pub fn upgrade_town_walls(world: &mut SimWorld, town_id: TownId, stone: bool) ->
             }
         }
     }
+    let wall_gold_cost: u32 = if stone { 30 } else { 0 };
+    if wall_gold_cost > 0 {
+        let avail = world.town(town_id).map(|t| t.treasury).unwrap_or(0);
+        if avail < wall_gold_cost {
+            return Err("Stone Walls require 30g for mortar, quarrying, and masons.".to_string());
+        }
+        crate::economy::destroy_gold_from_town(world, town_id, wall_gold_cost);
+    }
+
     let sid = ScaffoldId(world.scaffolds.len() as u32);
     world.scaffolds.push(Scaffold {
         id: sid,
@@ -652,7 +701,24 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
         }
     }
 
-    // New building creation
+    // New building creation — guard against a wall or other building claiming `sc.tile` mid-construction!
+    let build_tile = if world.in_bounds(sc.tile.0 as i32, sc.tile.1 as i32)
+        && world.tile(sc.tile.0, sc.tile.1).building.is_none()
+        && (sc.kind == BuildingKind::Dock || world.tile(sc.tile.0, sc.tile.1).wall == WallKind::None)
+    {
+        sc.tile
+    } else if sc.kind == BuildingKind::Dock {
+        let Some(alt) = find_dock_land_tile(world, sc.town_id) else {
+            return false;
+        };
+        alt
+    } else {
+        let Some(alt) = find_build_tile_for_kind(world, sc.town_id, sc.kind) else {
+            return false;
+        };
+        alt
+    };
+
     let bid = BuildingId(world.buildings.len() as u32);
     let mut prop_id_opt = None;
     let needs_prop = matches!(
@@ -719,7 +785,7 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
     };
 
     let crop_kind = if sc.kind == BuildingKind::FarmPlot {
-        pick_crop_kind_for_tile(world, sc.town_id, sc.tile)
+        pick_crop_kind_for_tile(world, sc.town_id, build_tile)
     } else {
         CropKind::Wheat
     };
@@ -729,7 +795,7 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
         town_id: sc.town_id,
         kind: sc.kind,
         tier: sc.target_tier,
-        tile: sc.tile,
+        tile: build_tile,
         condition: 100,
         property_id: prop_id_opt,
         crop_kind,
@@ -738,17 +804,18 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
         abandoned_years: 0,
         great_work: None,
     });
-    if world.in_bounds(sc.tile.0 as i32, sc.tile.1 as i32) {
-        world.tile_mut(sc.tile.0, sc.tile.1).building = Some(bid);
+    if world.in_bounds(build_tile.0 as i32, build_tile.1 as i32) {
+        world.tile_mut(build_tile.0, build_tile.1).building = Some(bid);
     }
     if let Some(t) = world.town_mut(sc.town_id) {
         t.buildings.push(bid);
         t.development = t.development.saturating_add(3);
         if sc.kind == BuildingKind::Dock {
             t.dock_tier = t.dock_tier.max(sc.target_tier);
+            t.wall_tiles.retain(|&wt| wt != build_tile);
             // Guarantee shoreline dock is never trapped behind a wall!
-            if world.in_bounds(sc.tile.0 as i32, sc.tile.1 as i32) {
-                let wtile = world.tile_mut(sc.tile.0, sc.tile.1);
+            if world.in_bounds(build_tile.0 as i32, build_tile.1 as i32) {
+                let wtile = world.tile_mut(build_tile.0, build_tile.1);
                 if wtile.wall != WallKind::None {
                     wtile.wall = WallKind::None;
                     wtile.wall_owner_town = None;
@@ -758,6 +825,9 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
     }
     if sc.kind == BuildingKind::Dwelling {
         sync_household_housing(world, sc.town_id);
+    }
+    if needs_prop {
+        sync_property_workers_and_tenants(world, sc.town_id);
     }
     if sc.kind == BuildingKind::TownHall {
         paint_central_plaza(world, sc.town_id);
@@ -851,10 +921,15 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         .map(|&(bx, by)| bx.abs_diff(center.0).max(by.abs_diff(center.1)) as i32)
         .max()
         .unwrap_or(3);
+    let max_wall_r = match world.rules.map_size {
+        WorldSize::Small | WorldSize::Standard | WorldSize::Grand => 12,
+        WorldSize::Vast => 15,
+        WorldSize::Colossal | WorldSize::Titanic => 18,
+    };
     let radius: i32 = if stone && !already_expanded {
-        (max_b_dist + 2).clamp(4, 11)
+        (max_b_dist + 2).clamp(4, max_wall_r)
     } else {
-        (max_b_dist + 1).clamp(4, 11)
+        (max_b_dist + 1).clamp(4, max_wall_r)
     };
 
     let dock_tile = world.town(town_id).and_then(|t| {
@@ -880,12 +955,26 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         if tile.site.is_some() {
             return true; // NEVER place a wall on or enclose a MythicSite!
         }
+        if tile.wall != WallKind::None && tile.wall_owner_town.is_some_and(|ot| ot != town_id) {
+            return true; // NEVER overwrite a neighbouring town's wall ring!
+        }
+        let my_d2 = (ux.abs_diff(center.0) as u32).pow(2) + (uy.abs_diff(center.1) as u32).pow(2);
+        if world.towns.iter().any(|ot| {
+            ot.alive && ot.id != town_id && {
+                let od2 = (ux.abs_diff(ot.center.0) as u32).pow(2)
+                    + (uy.abs_diff(ot.center.1) as u32).pow(2);
+                od2 <= my_d2.saturating_add(40)
+            }
+        }) {
+            return true; // Preserve a clean corridor between neighbouring walled cities!
+        }
         if let Some(bid) = tile.building {
             if world.buildings.get(bid.index()).is_some_and(|b| {
-                matches!(
-                    b.kind,
-                    BuildingKind::FarmPlot | BuildingKind::Pasture | BuildingKind::Dock
-                )
+                b.town_id != town_id
+                    || matches!(
+                        b.kind,
+                        BuildingKind::FarmPlot | BuildingKind::Pasture | BuildingKind::Dock
+                    )
             }) {
                 return true;
             }
@@ -899,10 +988,16 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         false
     };
 
+    // Organic curved fortification footprint: rounded circular core + rounded halos around inner buildings
+    // (curves gracefully around docks, farms & mythic sites instead of forcing rigid squares!)
     let inner_r = (radius - 1).max(3);
+    let r2_limit = inner_r * inner_r + inner_r;
     let mut interior: std::collections::BTreeSet<(u16, u16)> = std::collections::BTreeSet::new();
     for dy in -inner_r..=inner_r {
         for dx in -inner_r..=inner_r {
+            if dx * dx + dy * dy > r2_limit {
+                continue; // Chamfer square corners into a clean curved perimeter!
+            }
             let wx = center.0 as i32 + dx;
             let wy = center.1 as i32 + dy;
             if !world.in_bounds(wx, wy) {
@@ -914,27 +1009,90 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
             }
         }
     }
+    let outer_r2 = radius * radius + radius;
     for &(bx, by) in &inner_buildings {
-        for dy in -1i32..=1 {
-            for dx in -1i32..=1 {
-                let wx = bx as i32 + dx;
-                let wy = by as i32 + dy;
-                if !world.in_bounds(wx, wy) {
-                    continue;
-                }
-                if (wx - center.0 as i32).abs() > radius || (wy - center.1 as i32).abs() > radius {
-                    continue;
-                }
-                let (ux, uy) = (wx as u16, wy as u16);
-                if !is_excluded_outside(ux, uy) {
-                    interior.insert((ux, uy));
-                }
+        for (dx, dy) in [(0i32, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let wx = bx as i32 + dx;
+            let wy = by as i32 + dy;
+            if !world.in_bounds(wx, wy) {
+                continue;
+            }
+            let cdx = wx - center.0 as i32;
+            let cdy = wy - center.1 as i32;
+            if cdx * cdx + cdy * cdy > outer_r2 {
+                continue;
+            }
+            let (ux, uy) = (wx as u16, wy as u16);
+            if !is_excluded_outside(ux, uy) {
+                interior.insert((ux, uy));
             }
         }
     }
 
+    // Step 1: Keep `interior` strictly 4-connected from `center` so detached pockets never spawn floating walls!
+    let mut connected_interior: std::collections::BTreeSet<(u16, u16)> =
+        std::collections::BTreeSet::new();
+    let mut q = std::collections::VecDeque::new();
+    if interior.contains(&center) {
+        connected_interior.insert(center);
+        q.push_back(center);
+    } else if let Some(&first) = interior.iter().next() {
+        connected_interior.insert(first);
+        q.push_back(first);
+    }
+    while let Some((cx, cy)) = q.pop_front() {
+        for (ox, oy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = cx as i32 + ox;
+            let ny = cy as i32 + oy;
+            if world.in_bounds(nx, ny) {
+                let np = (nx as u16, ny as u16);
+                if interior.contains(&np) && connected_interior.insert(np) {
+                    q.push_back(np);
+                }
+            }
+        }
+    }
+    // Step 2: Absorb any non-rural building tile sitting right on the perimeter into `connected_interior`
+    // so the wall wraps cleanly OUTSIDE it instead of leaving a 1-2 tile gap!
+    let mut absorb: Vec<(u16, u16)> = Vec::new();
+    for &(ix, iy) in &connected_interior {
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let wx = ix as i32 + dx;
+                let wy = iy as i32 + dy;
+                if !world.in_bounds(wx, wy) {
+                    continue;
+                }
+                let pos = (wx as u16, wy as u16);
+                if connected_interior.contains(&pos) || is_excluded_outside(pos.0, pos.1) {
+                    continue;
+                }
+                if world.tile(pos.0, pos.1).building.is_some() {
+                    absorb.push(pos);
+                }
+            }
+        }
+    }
+    for pos in absorb {
+        connected_interior.insert(pos);
+    }
+
+    let active_scaffold_tiles: std::collections::BTreeSet<(u16, u16)> = world
+        .scaffolds
+        .iter()
+        .filter(|s| s.town_id == town_id && !s.is_wall && !s.is_bridge && s.progress < 100)
+        .map(|s| s.tile)
+        .collect();
+
+    // Step 3: Build strictly 4-connected outer wall ring around `connected_interior` (`B-7`)
     let mut boundary_set: std::collections::BTreeSet<(u16, u16)> = std::collections::BTreeSet::new();
-    for &(ix, iy) in &interior {
+    let can_wall_tile = |pos: (u16, u16)| -> bool {
+        !connected_interior.contains(&pos)
+            && !is_excluded_outside(pos.0, pos.1)
+            && world.tile(pos.0, pos.1).building.is_none()
+            && !active_scaffold_tiles.contains(&pos)
+    };
+    for &(ix, iy) in &connected_interior {
         for dy in -1i32..=1 {
             for dx in -1i32..=1 {
                 if dx == 0 && dy == 0 {
@@ -946,20 +1104,61 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
                     continue;
                 }
                 let pos = (wx as u16, wy as u16);
-                if interior.contains(&pos) || is_excluded_outside(pos.0, pos.1) {
-                    continue;
+                if can_wall_tile(pos) {
+                    boundary_set.insert(pos);
                 }
-                if world.tile(pos.0, pos.1).building.is_some() {
-                    continue;
-                }
-                boundary_set.insert(pos);
             }
         }
     }
 
+    // Step 3b: Seal diagonal staircase steps with orthogonal elbow tiles so N/E/S/W walls never leave gaps!
+    let mut elbows: Vec<(u16, u16)> = Vec::new();
+    for &(ux, uy) in &boundary_set {
+        for (dx, dy) in [(1i32, 1), (1, -1), (-1, 1), (-1, -1)] {
+            let nx = ux as i32 + dx;
+            let ny = uy as i32 + dy;
+            if !world.in_bounds(nx, ny) {
+                continue;
+            }
+            let diag = (nx as u16, ny as u16);
+            if !boundary_set.contains(&diag) {
+                continue;
+            }
+            let e1 = (nx as u16, uy);
+            let e2 = (ux, ny as u16);
+            if boundary_set.contains(&e1) || boundary_set.contains(&e2) {
+                continue;
+            }
+            if can_wall_tile(e1) {
+                elbows.push(e1);
+            } else if can_wall_tile(e2) {
+                elbows.push(e2);
+            }
+        }
+    }
+    for e in elbows {
+        boundary_set.insert(e);
+    }
+
+    // Step 4: Prune isolated 0-cardinal-neighbor floating wall stubs!
+    let pruned: std::collections::BTreeSet<(u16, u16)> = boundary_set
+        .iter()
+        .copied()
+        .filter(|&(ux, uy)| {
+            [(1i32, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+                let nx = ux as i32 + dx;
+                let ny = uy as i32 + dy;
+                world.in_bounds(nx, ny) && boundary_set.contains(&(nx as u16, ny as u16))
+            })
+        })
+        .collect();
+    let boundary_set = if pruned.is_empty() { boundary_set } else { pruned };
+
     let boundary_tiles: Vec<(u16, u16)> = boundary_set.iter().copied().collect();
     let mut new_walls = Vec::new();
     let mut gate_count = 0usize;
+    let mut placed_gates: Vec<(u16, u16)> = Vec::new();
+    let mut placed_towers: Vec<(u16, u16)> = Vec::new();
     let gate_kind = if stone {
         WallKind::Gatehouse
     } else {
@@ -976,6 +1175,38 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         WallKind::TimberPalisade
     };
 
+    // Pre-pick a guaranteed 4-connected land exit gate so narrow coastal/delta peninsulas never seal shut!
+    let forced_exit_tile: Option<(u16, u16)> = boundary_tiles
+        .iter()
+        .copied()
+        .filter(|&(ux, uy)| {
+            if world.tile(ux, uy).terrain == TerrainKind::River {
+                return false;
+            }
+            let touches_in = [(1i32, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(ox, oy)| {
+                let nx = ux as i32 + ox;
+                let ny = uy as i32 + oy;
+                world.in_bounds(nx, ny) && connected_interior.contains(&(nx as u16, ny as u16))
+            });
+            let touches_out = [(1i32, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(ox, oy)| {
+                let nx = ux as i32 + ox;
+                let ny = uy as i32 + oy;
+                if !world.in_bounds(nx, ny) {
+                    return false;
+                }
+                let np = (nx as u16, ny as u16);
+                !connected_interior.contains(&np)
+                    && !boundary_set.contains(&np)
+                    && crate::topology::is_passable_on_foot(world, np.0, np.1)
+            });
+            touches_in && touches_out
+        })
+        .min_by_key(|&(ux, uy)| {
+            let road_prio = if world.tile(ux, uy).road != RoadTier::None { 0u8 } else { 1 };
+            let d = ux.abs_diff(center.0) + uy.abs_diff(center.1);
+            (road_prio, d, ux, uy)
+        });
+
     for &(ux, uy) in &boundary_tiles {
         let terrain = world.tile(ux, uy).terrain;
         let dx = ux as i32 - center.0 as i32;
@@ -984,17 +1215,32 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         let has_s = boundary_set.contains(&(ux, uy + 1));
         let has_w = ux > 0 && boundary_set.contains(&(ux - 1, uy));
         let has_e = boundary_set.contains(&(ux + 1, uy));
+        let cardinal_deg = (has_n as u8) + (has_s as u8) + (has_w as u8) + (has_e as u8);
         let is_bend_corner =
             (has_n || has_s) && (has_e || has_w) && !(has_n && has_s && has_e && has_w);
+        let is_coastal_end = cardinal_deg <= 1;
         let has_road = world.tile(ux, uy).road != RoadTier::None;
         let near_dock =
             dock_tile.is_some_and(|dt| dt.0.abs_diff(ux) <= 1 && dt.1.abs_diff(uy) <= 1);
+        let near_existing_gate = placed_gates
+            .iter()
+            .any(|&(gx, gy)| gx.abs_diff(ux).max(gy.abs_diff(uy)) <= 2);
         let kind = if terrain == TerrainKind::River {
             WallKind::WaterGate
-        } else if near_dock || dx == 0 || dy == 0 || has_road {
+        } else if has_road
+            || forced_exit_tile == Some((ux, uy))
+            || (!is_coastal_end && !near_existing_gate && (near_dock || dx == 0 || dy == 0))
+        {
             gate_count += 1;
+            placed_gates.push((ux, uy));
             gate_kind
-        } else if is_bend_corner {
+        } else if is_coastal_end
+            || (is_bend_corner
+                && !placed_towers
+                    .iter()
+                    .any(|&(tx, ty)| tx.abs_diff(ux).max(ty.abs_diff(uy)) <= 3))
+        {
+            placed_towers.push((ux, uy));
             tower_kind
         } else {
             wall_kind
@@ -1073,10 +1319,11 @@ pub fn step_season_buildings_and_works(world: &mut SimWorld) {
 
     let is_spring = world.clock.season == Season::Spring;
     for tid in town_ids {
-        // 1b. Keep household housing occupancy strictly accurate (once/yr on Spring + on Dwelling completion!)
+        // 1b. Keep household housing & real property tenant/worker rosters strictly accurate!
         if is_spring {
             sync_household_housing(world, tid);
         }
+        sync_property_workers_and_tenants(world, tid);
         if world.town(tid).is_some_and(|t| {
             t.residents.len() >= 12
                 && world.tile(t.center.0, t.center.1).road != RoadTier::Cobble
@@ -1237,6 +1484,174 @@ pub fn sync_household_housing(world: &mut SimWorld, town_id: TownId) {
     }
 }
 
+/// Synchronizes real `Property::tenants` & `Property::apprentices` across all properties in `town_id`:
+/// - Strictly scrubs dead, non-resident, underage, or exempt (`Ruler`/`Clergy`/`LandedNoble`/`Regent`/`HeadOfFaith`) people.
+/// - Dwellings list non-owner living non-exempt adult occupants as paying tenants.
+/// - Farms, Pastures & Workshops (especially Noble Estates) assign landless non-exempt adult workers as tenants
+///   so production and rents reflect real local labor!
+pub fn sync_property_workers_and_tenants(world: &mut SimWorld, town_id: TownId) {
+    let Some((residents, prop_ids)) = world
+        .town(town_id)
+        .map(|t| (t.residents.clone(), t.properties.clone()))
+    else {
+        return;
+    };
+    if prop_ids.is_empty() {
+        return;
+    }
+
+    // Pre-index sitting rulers, active regents & heads of faith ONCE per town (O(titles), not O(pop * titles)!)
+    let mut exempt_officials = std::collections::BTreeSet::new();
+    for t in &world.titles {
+        if t.dissolved_year.is_none() {
+            if let Some(h) = t.holder {
+                exempt_officials.insert(h);
+            }
+            if let Some(ref reg) = t.regent {
+                exempt_officials.insert(reg.regent_id);
+            }
+        }
+    }
+    for f in &world.faiths {
+        if let Some(hof) = f.head_of_faith {
+            exempt_officials.insert(hof);
+        }
+    }
+
+    let mut eligible_set = std::collections::BTreeSet::new();
+    let mut eligible_adults: Vec<PersonId> = Vec::with_capacity(residents.len());
+    let mut youth_candidates: Vec<PersonId> = Vec::new();
+    let mut home_occupants: std::collections::BTreeMap<PropertyId, Vec<PersonId>> =
+        std::collections::BTreeMap::new();
+
+    for &pid in &residents {
+        let Some(p) = world.person(pid) else {
+            continue;
+        };
+        if !p.alive {
+            continue;
+        }
+        let exempt = p.role.is_exempt_from_menial_labor() || exempt_officials.contains(&pid);
+        if p.age >= 16 && !exempt {
+            eligible_set.insert(pid);
+            eligible_adults.push(pid);
+            if let Some(hp) = p.home_property {
+                home_occupants.entry(hp).or_default().push(pid);
+            }
+        } else if (11..=15).contains(&p.age) && !exempt {
+            youth_candidates.push(pid);
+        }
+    }
+
+    // 1. Scrub invalid/dead/exempt entries from all properties in town & count existing workloads
+    let mut work_load: std::collections::BTreeMap<PersonId, u8> = std::collections::BTreeMap::new();
+    let mut apprenticed: std::collections::BTreeSet<PersonId> = std::collections::BTreeSet::new();
+
+    for &prid in &prop_ids {
+        let Some(pr) = world.properties.get_mut(prid.index()) else {
+            continue;
+        };
+        if pr.kind == BuildingKind::Dwelling {
+            // 2. Sync Dwelling tenants in O(1) from pre-grouped `home_occupants`!
+            let owner_opt = pr.owner_id;
+            pr.tenants.clear();
+            if let Some(occ) = home_occupants.get(&prid) {
+                for &pid in occ {
+                    if owner_opt != Some(pid) {
+                        pr.tenants.push(pid);
+                        if pr.tenants.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+            pr.apprentices.clear();
+            continue;
+        }
+        pr.tenants.retain(|pid| eligible_set.contains(pid));
+        pr.apprentices.retain(|&pid| youth_candidates.contains(&pid));
+        for &a in &pr.apprentices {
+            apprenticed.insert(a);
+        }
+        if let Some(oid) = pr.owner_id {
+            if eligible_set.contains(&oid) {
+                *work_load.entry(oid).or_insert(0) += 1;
+            }
+        }
+        for &tid in &pr.tenants {
+            *work_load.entry(tid).or_insert(0) += 1;
+        }
+    }
+
+    // 3. Assign real adult workers to unstaffed Farms, Pastures & Workshops (up to 3 plots/worker)
+    for &prid in &prop_ids {
+        let Some((kind, owner_opt, is_estate, cur_tenants_len)) =
+            world.properties.get(prid.index()).map(|pr| {
+                (pr.kind, pr.owner_id, pr.is_noble_estate, pr.tenants.len())
+            })
+        else {
+            continue;
+        };
+        if kind == BuildingKind::Dwelling {
+            continue;
+        }
+        let owner_works = owner_opt.is_some_and(|o| eligible_set.contains(&o));
+        let _ = is_estate;
+        let target_tenants: usize = usize::from(!owner_works);
+
+        if cur_tenants_len < target_tenants {
+            let need = target_tenants - cur_tenants_len;
+            for _ in 0..need {
+                let best = eligible_adults
+                    .iter()
+                    .copied()
+                    .filter(|&pid| {
+                        owner_opt != Some(pid)
+                            && !world.properties[prid.index()].tenants.contains(&pid)
+                            && work_load.get(&pid).copied().unwrap_or(0) < 3
+                    })
+                    .min_by_key(|&pid| {
+                        let load = work_load.get(&pid).copied().unwrap_or(0);
+                        let role_pen: u8 = match (kind, world.person(pid).map(|p| p.role)) {
+                            (
+                                BuildingKind::FarmPlot | BuildingKind::Pasture,
+                                Some(SocialRole::Commoner { .. }),
+                            ) => 0,
+                            (
+                                BuildingKind::Smithy
+                                | BuildingKind::Weaver
+                                | BuildingKind::Windmill
+                                | BuildingKind::Tavern
+                                | BuildingKind::Kiln,
+                                Some(SocialRole::Burgher { .. }),
+                            ) => 0,
+                            _ => 1,
+                        };
+                        (load, role_pen, pid.0)
+                    });
+                if let Some(worker) = best {
+                    world.properties[prid.index()].tenants.push(worker);
+                    *work_load.entry(worker).or_insert(0) += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // 4. Assign 1 local youth apprentice to staffed craft workshops
+        let is_workshop = matches!(
+            kind,
+            BuildingKind::Smithy | BuildingKind::Weaver | BuildingKind::Windmill | BuildingKind::Kiln
+        );
+        if is_workshop && world.properties[prid.index()].apprentices.is_empty() && owner_opt.is_some() {
+            if let Some(&youth) = youth_candidates.iter().find(|y| !apprenticed.contains(y)) {
+                world.properties[prid.index()].apprentices.push(youth);
+                apprenticed.insert(youth);
+            }
+        }
+    }
+}
+
 /// Drives 4 distinct seasonal crop stages (`crop_growth 0..=100`) & `soil_health`:
 /// Spring sowing, Summer growing, Autumn harvest (protecting unripened crops), Winter fallow rest.
 fn step_seasonal_crop_stages(world: &mut SimWorld) {
@@ -1296,8 +1711,12 @@ fn step_seasonal_crop_stages(world: &mut SimWorld) {
         }
         if harvest_bonus > 0 {
             if let Some(t) = world.town_mut(tid) {
+                let to_granary = harvest_bonus / 2;
+                t.granary_food = t.granary_food.saturating_add(to_granary);
                 t.stockpiles[GoodKind::Grain as usize] =
-                    t.stockpiles[GoodKind::Grain as usize].saturating_add(harvest_bonus);
+                    t.stockpiles[GoodKind::Grain as usize].saturating_add(harvest_bonus - to_granary);
+                t.seasonal_ledger.food_produced =
+                    t.seasonal_ledger.food_produced.saturating_add(harvest_bonus as i32);
             }
         }
     }
@@ -1385,11 +1804,10 @@ pub fn start_great_work(
                 return Err("Great Toll Bridge requires Masonry.".to_string());
             }
         }
-        GreatWorkKind::DrainMarsh => {
-            if !town.known_techs.contains(&TechId::Agriculture) {
+        GreatWorkKind::DrainMarsh
+            if !town.known_techs.contains(&TechId::Agriculture) => {
                 return Err("Draining marshlands requires Agriculture.".to_string());
             }
-        }
         _ => {}
     }
 
@@ -1446,12 +1864,34 @@ fn advance_great_work(world: &mut SimWorld, town_id: TownId) {
     let step = if hearth_bonus { 18 } else { 14 };
     gw.progress = gw.progress.saturating_add(step).min(100);
 
-    // Pay small conserved mason wages into resident pool
-    if let Some(worker) = world
-        .town(town_id)
-        .and_then(|t| t.residents.first().copied())
-    {
-        crate::economy::transfer_person_town_gold(world, worker, town_id, 10, false);
+    // Real Great Work seasonal material sink (6g) + mason wage (4g) paid to an actual builder/commoner
+    crate::economy::destroy_gold_from_town(world, town_id, 6);
+    let mason = world.town(town_id).and_then(|t| {
+        t.residents
+            .iter()
+            .copied()
+            .find(|&pid| {
+                world.person(pid).is_some_and(|p| {
+                    p.alive
+                        && matches!(
+                            p.role,
+                            SocialRole::Burgher {
+                                craft: CraftKind::MasonBuilder,
+                                ..
+                            }
+                        )
+                })
+            })
+            .or_else(|| {
+                t.residents.iter().copied().find(|&pid| {
+                    world
+                        .person(pid)
+                        .is_some_and(|p| p.alive && p.age >= 16 && !p.role.is_exempt_from_menial_labor())
+                })
+            })
+    });
+    if let Some(worker) = mason {
+        crate::economy::transfer_person_town_gold(world, worker, town_id, 4, false);
     }
 
     if gw.progress >= 100 {
@@ -1683,23 +2123,75 @@ fn plan_town_construction(world: &mut SimWorld, town_id: TownId) {
         stone >= (material_cost(k, tier).1 as u32)
     };
 
-    // Priority 0.5: Coastal Dock T1 (Wooden Pier = 0 stone!) once town has basic 2 dwellings & 2 farms
-    // so coastal ports reliably launch ships, trade cogs & colonies instead of building farms endlessly!
     let dwellings = count_kind(BuildingKind::Dwelling);
     let farm_cnt = count_kind(BuildingKind::FarmPlot);
+    let roofless_cnt = world
+        .town(town_id)
+        .map(|t| {
+            t.residents
+                .iter()
+                .filter(|&&pid| {
+                    world
+                        .person(pid)
+                        .is_some_and(|p| p.alive && p.home_property.is_none())
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let critical_homelessness = pop >= 10 && roofless_cnt * 100 >= pop * 25;
+
+    // Priority 0: Critical Homelessness Emergency — build OR upgrade Dwellings first so riots don't erupt!
+    if critical_homelessness {
+        // First try upgrading an existing Mud Hut / Timber Cottage in-place (+1 capacity each!)
+        let upgrade_cand = buildings.iter().copied().find_map(|bid| {
+            let b = world.buildings.get(bid.index())?;
+            if b.kind != BuildingKind::Dwelling || b.condition == 0 {
+                return None;
+            }
+            if b.tier == 1 && known_techs.contains(&TechId::Carpentry) {
+                Some((bid, 2u8))
+            } else if b.tier == 2
+                && known_techs.contains(&TechId::Masonry)
+                && can_afford_stone(BuildingKind::Dwelling, 3)
+            {
+                Some((bid, 3u8))
+            } else {
+                None
+            }
+        });
+        if let Some((bid, next_t)) = upgrade_cand {
+            if queue_scaffold(world, town_id, BuildingKind::Dwelling, next_t, Some(bid)).is_ok() {
+                return;
+            }
+        }
+        // Otherwise queue a fresh dwelling immediately
+        let tier = if known_techs.contains(&TechId::Masonry) && can_afford_stone(BuildingKind::Dwelling, 3) {
+            3
+        } else if known_techs.contains(&TechId::Carpentry) && dwellings >= 1 {
+            2
+        } else {
+            1
+        };
+        if can_afford_stone(BuildingKind::Dwelling, tier)
+            && queue_scaffold(world, town_id, BuildingKind::Dwelling, tier, None).is_ok()
+        {
+            return;
+        }
+    }
+
+    // Priority 0.5: Coastal Dock T1 (Wooden Pier = 0 stone!) once town has basic 2 dwellings & 2 farms
+    // so coastal ports reliably launch ships, trade cogs & colonies instead of building farms endlessly!
     if has_ocean
         && dock_tier == 0
         && dwellings >= 2
         && farm_cnt >= 2
         && known_techs.contains(&TechId::Sailing)
-    {
-        if queue_scaffold(world, town_id, BuildingKind::Dock, 1, None).is_ok() {
+        && queue_scaffold(world, town_id, BuildingKind::Dock, 1, None).is_ok() {
             return;
         }
-    }
 
     // Priority 1: First shelter / housing for growing population (0 stone for Mud Hut & Timber Cottage!)
-    if dwellings == 0 || dwellings * 3 < pop + 2 {
+    if dwellings == 0 || dwellings * 3 < pop + 2 || roofless_cnt >= 4 {
         let tier = if known_techs.contains(&TechId::Masonry) && can_afford_stone(BuildingKind::Dwelling, 3) {
             3
         } else if known_techs.contains(&TechId::Carpentry) && dwellings >= 1 {
@@ -1715,54 +2207,53 @@ fn plan_town_construction(world: &mut SimWorld, town_id: TownId) {
     }
 
     // Priority 2: Sprawling FarmPlots & Pastures scaling organically with population (12-38 farms!)
-    let farms_target = ((pop * 3) / 5).max(4).min(38);
+    let farms_target = ((pop * 3) / 5).clamp(4, 38);
     if farm_cnt < farms_target
         && known_techs.contains(&TechId::Agriculture)
         && can_afford_stone(BuildingKind::FarmPlot, 1)
-    {
-        if queue_scaffold(world, town_id, BuildingKind::FarmPlot, 1, None).is_ok() {
+        && queue_scaffold(world, town_id, BuildingKind::FarmPlot, 1, None).is_ok() {
             return;
         }
-    }
     if count_kind(BuildingKind::Pasture) < (1 + pop / 20).min(4)
         && known_techs.contains(&TechId::AnimalHusbandry)
         && can_afford_stone(BuildingKind::Pasture, 1)
-    {
-        if queue_scaffold(world, town_id, BuildingKind::Pasture, 1, None).is_ok() {
+        && queue_scaffold(world, town_id, BuildingKind::Pasture, 1, None).is_ok() {
             return;
         }
+
+    // Debt Austerity Gate: heavily indebted or credit-frozen towns halt non-essential civic/luxury builds
+    // (essential Dwellings & FarmPlots above still proceed so the town can recover!).
+    let under_debt_austerity = world.town(town_id).is_some_and(|t| {
+        t.debt_total > 150 || world.clock.year < t.credit_frozen_until_year
+    });
+    if under_debt_austerity {
+        return;
     }
 
     // Priority 3: Coastal Dock T1 (Wooden Pier = 0 stone!) RIGHT after basic housing/farm so
     // coastal Old World & Archipelago towns build ports, launch ships, and colonize reliably!
-    if has_ocean && dock_tier == 0 && known_techs.contains(&TechId::Sailing) {
-        if queue_scaffold(world, town_id, BuildingKind::Dock, 1, None).is_ok() {
+    if has_ocean && dock_tier == 0 && known_techs.contains(&TechId::Sailing)
+        && queue_scaffold(world, town_id, BuildingKind::Dock, 1, None).is_ok() {
             return;
         }
-    }
 
     // Priority 4: Moot Hall (TownHall T1 = 0 stone) & Granary T1 (0 stone)
-    if count_kind(BuildingKind::TownHall) == 0 && pop >= 8 {
-        if queue_scaffold(world, town_id, BuildingKind::TownHall, 1, None).is_ok() {
+    if count_kind(BuildingKind::TownHall) == 0 && pop >= 8
+        && queue_scaffold(world, town_id, BuildingKind::TownHall, 1, None).is_ok() {
             return;
         }
-    }
     if count_kind(BuildingKind::Granary) == 0
         && known_techs.contains(&TechId::Pottery)
         && can_afford_stone(BuildingKind::Granary, 1)
-    {
-        if queue_scaffold(world, town_id, BuildingKind::Granary, 1, None).is_ok() {
+        && queue_scaffold(world, town_id, BuildingKind::Granary, 1, None).is_ok() {
             return;
         }
-    }
     if count_kind(BuildingKind::Windmill) == 0
         && known_techs.contains(&TechId::Milling)
         && can_afford_stone(BuildingKind::Windmill, 1)
-    {
-        if queue_scaffold(world, town_id, BuildingKind::Windmill, 1, None).is_ok() {
+        && queue_scaffold(world, town_id, BuildingKind::Windmill, 1, None).is_ok() {
             return;
         }
-    }
 
     // Harbour upgrades (strictly stone-checked!)
     if has_ocean
@@ -1823,15 +2314,25 @@ fn plan_town_construction(world: &mut SimWorld, town_id: TownId) {
         (BuildingKind::Kiln, Some(TechId::Pottery), 14),
     ];
     for (kind, req, min_pop) in tier1_queue {
+        let max_ws = match world.rules.map_size {
+            WorldSize::Small | WorldSize::Standard | WorldSize::Grand => 2,
+            WorldSize::Vast => 3,
+            WorldSize::Colossal | WorldSize::Titanic => 4,
+        };
+        let target_cnt = if kind.is_unique_per_town() {
+            1
+        } else if matches!(kind, BuildingKind::Apothecary | BuildingKind::Guardhouse) {
+            (1 + pop / 40).min(max_ws.min(3))
+        } else {
+            (1 + pop / 28).min(max_ws)
+        };
         if pop >= min_pop
-            && count_kind(kind) == 0
+            && count_kind(kind) < target_cnt
             && req.is_none_or(|t| known_techs.contains(&t))
             && can_afford_stone(kind, 1)
-        {
-            if queue_scaffold(world, town_id, kind, 1, None).is_ok() {
+            && queue_scaffold(world, town_id, kind, 1, None).is_ok() {
                 return;
             }
-        }
     }
 
     // Priority 7: In-place Civic Heart upgrades (Hall->Keep->Citadel, Shrine->Chapel->Cathedral) & Bridges
@@ -2086,7 +2587,7 @@ pub fn step_year_ecology_and_ruins(world: &mut SimWorld) {
     }
 
     // 3. Recompute contiguous BFS territory grid every 5 years (plus immediately on ruin/founding/walls)
-    if world.clock.year % 5 == 0 {
+    if world.clock.year.is_multiple_of(5) {
         crate::topology::recompute_territory_owner(world);
     }
 }
@@ -2207,13 +2708,18 @@ fn find_build_tile_for_kind(
             .max()
             .unwrap_or(0)
     };
+    let (urban_cap, rural_cap) = match world.rules.map_size {
+        WorldSize::Small | WorldSize::Standard | WorldSize::Grand => (12i32, 18i32),
+        WorldSize::Vast => (15, 22),
+        WorldSize::Colossal | WorldSize::Titanic => (18, 28),
+    };
     let (r_min, r_max) = if is_rural {
         (
             if wall_radius > 0 { wall_radius + 1 } else { 3 },
-            (8 + (pop / 6) as i32).clamp(8, 17),
+            (8 + (pop / 6) as i32).clamp(8, rural_cap),
         )
     } else {
-        (2i32, (5 + (pop / 12) as i32).clamp(5, 11))
+        (2i32, (5 + (pop / 10) as i32).clamp(5, urban_cap))
     };
 
     // O(active): pre-collect ONLY this town's active scaffold tiles

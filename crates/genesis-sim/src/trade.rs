@@ -22,6 +22,9 @@ pub fn step_day_trade(world: &mut SimWorld) {
         WorldSize::Small => 18,
         WorldSize::Standard => 26,
         WorldSize::Grand => 38,
+        WorldSize::Vast => 56,
+        WorldSize::Colossal => 76,
+        WorldSize::Titanic => 96,
     };
 
     if active_caravans < max_caravans {
@@ -52,8 +55,139 @@ pub fn step_day_trade(world: &mut SimWorld) {
         }
     }
 
+    // 2b. Cohesive Realm Emergency Relief: surplus sister towns immediately supply starving/freezing towns in the same realm!
+    if world.clock.day_in_season == 3 {
+        dispatch_realm_emergency_relief(world);
+    }
+
     // 3. Assign cargo to idle unblockaded Sea Trade Cogs (and settle arrived Trade Cogs)
     step_sea_trade_cogs(world);
+}
+
+/// Cohesive multi-town realm relief: if a Duchy/Kingdom/Empire town faces food or winter firewood
+/// shortage while a sister town in the same sovereign realm holds surplus, immediately dispatch
+/// an emergency land caravan (same landmass) or coastal sea supply transfer (unblockaded ports).
+fn dispatch_realm_emergency_relief(world: &mut SimWorld) {
+    let is_winter = world.clock.season == Season::Winter;
+    let mut needy: Vec<(TownId, crate::id::TitleId, u16, bool)> = Vec::new();
+    for t in &world.towns {
+        if !t.alive || t.under_siege.is_some() {
+            continue;
+        }
+        let pop = (t.residents.len() as u32).max(1);
+        let food = t.granary_food
+            + t.stockpiles[GoodKind::Grain as usize]
+            + t.stockpiles[GoodKind::Bread as usize]
+            + t.stockpiles[GoodKind::Fish as usize];
+        let low_food = food < pop.saturating_mul(2).max(16);
+        let low_wood = is_winter && t.stockpiles[GoodKind::Firewood as usize] < pop.max(10);
+        if low_food || low_wood {
+            let top = crate::titles::top_liege(world, t.barony_title);
+            needy.push((t.id, top, t.landmass_id, low_food));
+        }
+    }
+
+    for (dst_id, top_realm, dst_lm, needs_food) in needy {
+        let donor = world
+            .towns
+            .iter()
+            .filter(|t| {
+                t.alive
+                    && t.id != dst_id
+                    && t.under_siege.is_none()
+                    && !t.gates_quarantined
+                    && crate::titles::top_liege(world, t.barony_title) == top_realm
+                    && t.known_towns.contains(&dst_id)
+            })
+            .filter_map(|t| {
+                let pop = (t.residents.len() as u32).max(1);
+                let good = if needs_food {
+                    [GoodKind::Grain, GoodKind::Bread, GoodKind::Fish]
+                        .into_iter()
+                        .find(|&g| t.stockpiles[g as usize] >= (pop * 2).max(20))?
+                } else if t.stockpiles[GoodKind::Firewood as usize] >= (pop * 2).max(20) {
+                    GoodKind::Firewood
+                } else {
+                    return None;
+                };
+                let same_land = t.landmass_id != 0 && t.landmass_id == dst_lm;
+                let sea_ok = !same_land
+                    && t.has_ocean_access
+                    && t.dock_tier > 0
+                    && t.blockaded_by.is_none()
+                    && world.town(dst_id).is_some_and(|dt| {
+                        dt.has_ocean_access && dt.dock_tier > 0 && dt.blockaded_by.is_none()
+                    });
+                if !same_land && !sea_ok {
+                    return None;
+                }
+                let avail = t.stockpiles[good as usize];
+                Some((t.id, good, avail, same_land))
+            })
+            .max_by_key(|&(_, _, avail, same_land)| (same_land, avail));
+
+        let Some((src_id, good, avail, same_land)) = donor else {
+            continue;
+        };
+        let qty = (avail / 4).clamp(6, 24);
+        if same_land {
+            // Avoid stacking multiple simultaneous relief caravans to the exact same town
+            let already_en_route = world.caravans.iter().any(|c| {
+                c.active && !c.returning && c.origin_town == src_id && c.target_town == dst_id
+            });
+            if !already_en_route {
+                let _ = dispatch_caravan_internal(world, src_id, dst_id, true);
+            }
+        } else {
+            // Physical cross-island sea relief (`S-3`): load onto an idle unblockaded TradeCog!
+            let ship_start = world.first_active_ship.min(world.ships.len());
+            let already_sailing = world.ships[ship_start..].iter().any(|s| {
+                s.active
+                    && s.kind == ShipKind::TradeCog
+                    && !s.returning
+                    && s.owner_town == Some(src_id)
+                    && s.target_town == Some(dst_id)
+            });
+            if already_sailing {
+                continue;
+            }
+            let idle_cog = world.ships[ship_start..]
+                .iter()
+                .find(|s| {
+                    s.active
+                        && s.kind == ShipKind::TradeCog
+                        && s.owner_town == Some(src_id)
+                        && s.target_town.is_none()
+                        && s.cargo_good.is_none()
+                        && s.path.is_empty()
+                })
+                .map(|s| (s.id, s.tile));
+            if let Some((cog_id, cur_tile)) = idle_cog {
+                if let Some(sea_path) = crate::topology::find_town_sea_route(world, src_id, dst_id) {
+                    let moved = world
+                        .town_mut(src_id)
+                        .map(|s| {
+                            let take = qty.min(s.stockpiles[good as usize]);
+                            s.stockpiles[good as usize] -= take;
+                            take
+                        })
+                        .unwrap_or(0);
+                    if moved > 0 {
+                        if let Some(ship) = world.ships.get_mut(cog_id.index()) {
+                            ship.cargo_good = Some(good);
+                            ship.cargo_amount = moved as u16;
+                            ship.target_town = Some(dst_id);
+                            ship.target_tile = *sea_path.last().unwrap_or(&cur_tile);
+                            ship.path = sea_path;
+                            ship.returning = false;
+                        }
+                        world.counters.intra_realm_relief_shipments =
+                            world.counters.intra_realm_relief_shipments.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Public helper to dispatch a physical land caravan between two known same-landmass towns.
@@ -98,6 +232,10 @@ fn dispatch_caravan_internal(
     if crate::war::are_realms_at_war(world, realm_o, realm_t) {
         return None;
     }
+    let year_now = world.clock.year;
+    let is_embargoed = world.town_locks.is_embargoed(realm_t, realm_o, year_now)
+        || world.town_locks.is_embargoed(realm_o, realm_t, year_now);
+    let is_blockaded = t_town.blockaded_by.is_some();
 
     let target_has_scaffolds = !t_town.scaffolds.is_empty();
     let target_at_war = crate::war::is_realm_at_war(world, realm_t);
@@ -112,6 +250,20 @@ fn dispatch_caravan_internal(
             target_at_war,
         )?
     };
+    let scarce_contraband = matches!(
+        good,
+        GoodKind::IronOre
+            | GoodKind::Arms
+            | GoodKind::Salt
+            | GoodKind::Spice
+            | GoodKind::Horses
+            | GoodKind::Grain
+            | GoodKind::Bread
+    );
+    let is_smuggler = (is_embargoed || is_blockaded) && scarce_contraband;
+    if is_embargoed && !is_smuggler {
+        return None;
+    }
     if amount < 4 {
         return None;
     }
@@ -177,16 +329,14 @@ fn dispatch_caravan_internal(
     let merchant_id = merchant_id?;
 
     // Deduct real cargo from origin town stockpile (strictly >= 4 units!)
-    let actual_amount = match world.town_mut(origin) {
-        Some(o) => {
-            let take = (amount as u32).min(o.stockpiles[good as usize]);
-            if take < 4 {
-                return None;
-            }
-            o.stockpiles[good as usize] -= take;
-            take as u16
+    let actual_amount = {
+        let o = world.town_mut(origin)?;
+        let take = (amount as u32).min(o.stockpiles[good as usize]);
+        if take < 4 {
+            return None;
         }
-        None => return None,
+        o.stockpiles[good as usize] -= take;
+        take as u16
     };
 
     // Advance a tiny toll purse (conserved from origin treasury -> caravan -> bridge/pass owners -> origin)
@@ -198,6 +348,65 @@ fn dispatch_caravan_internal(
             p
         })
         .unwrap_or(0);
+
+    // Outfit caravan with real town Horse if available (moves much faster across Vast/Colossal maps!)
+    let mounted = world
+        .town_mut(origin)
+        .is_some_and(|t| {
+            if t.stockpiles[GoodKind::Horses as usize] >= 1 {
+                t.stockpiles[GoodKind::Horses as usize] -= 1;
+                true
+            } else {
+                false
+            }
+        });
+
+    // Hire armed mercenary/watch escort (2 guards for 6g conserved) for high-value or wealthy-town caravans!
+    let high_value_cargo = matches!(
+        good,
+        GoodKind::IronOre
+            | GoodKind::Arms
+            | GoodKind::Spice
+            | GoodKind::Luxuries
+            | GoodKind::Horses
+            | GoodKind::Tools
+    );
+    let mut escort_guards = 0u8;
+    let can_hire_escort = world
+        .town(origin)
+        .is_some_and(|t| t.treasury >= 24 && (high_value_cargo || t.treasury >= 120));
+    if can_hire_escort {
+        let merc_camp = world
+            .camps
+            .iter()
+            .find(|c| c.active && c.kind == CampKind::MercenaryCompany)
+            .map(|c| c.id);
+        let paid = if let Some(cid) = merc_camp {
+            crate::economy::transfer_town_camp_gold(world, origin, cid, 6, true)
+        } else {
+            let watch_id = world.town(origin).and_then(|t| {
+                t.residents.iter().copied().find(|&pid| {
+                    world.person(pid).is_some_and(|p| {
+                        p.alive
+                            && matches!(
+                                p.role,
+                                SocialRole::Commoner {
+                                    work: CommonerWork::Watchman
+                                }
+                            )
+                    })
+                })
+            });
+            if let Some(wid) = watch_id {
+                crate::economy::transfer_person_town_gold(world, wid, origin, 6, false)
+            } else {
+                0
+            }
+        };
+        if paid >= 4 {
+            escort_guards = 2;
+        }
+    }
 
     let start_tile = path[0];
     let target_tile = *path.last().unwrap_or(&start_tile);
@@ -220,6 +429,7 @@ fn dispatch_caravan_internal(
                 sponsor_id: None,
                 returning_home: false,
                 path: Vec::new(),
+                discovered_towns: Vec::new(),
             },
         };
     }
@@ -242,6 +452,15 @@ fn dispatch_caravan_internal(
         path,
         good,
         amount: actual_amount,
+        sold_good: None,
+        sold_amount: 0,
+        profit_earned: 0,
+        starting_purse: purse,
+        return_cargo_cost: 0,
+        tolls_and_losses: 0,
+        mounted,
+        escort_guards,
+        is_smuggler,
         gold_carried: purse,
         returning: false,
         active: true,
@@ -337,6 +556,11 @@ fn pick_best_land_trade_target(world: &SimWorld, origin: TownId) -> Option<(Town
         if crate::war::are_realms_at_war(world, realm_o, realm_t) {
             continue;
         }
+        let embargoed = world.town_locks.is_embargoed(realm_t, realm_o, world.clock.year)
+            || world.town_locks.is_embargoed(realm_o, realm_t, world.clock.year);
+        if embargoed && !(world.clock.total_days + origin.0 + other.0).is_multiple_of(3) {
+            continue;
+        }
 
         let same_realm = realm_o == realm_t;
         let t_pop = t_town.residents.len() as u32;
@@ -346,15 +570,14 @@ fn pick_best_land_trade_target(world: &SimWorld, origin: TownId) -> Option<(Town
             + t_town.stockpiles[GoodKind::Fish as usize];
 
         // Priority 1: Intra-realm famine relief shipment!
-        if same_realm && can_send_relief && t_food < t_pop.saturating_mul(3).max(20) {
-            if pick_famine_relief_cargo(o_town).is_some() {
+        if same_realm && can_send_relief && t_food < t_pop.saturating_mul(3).max(20)
+            && pick_famine_relief_cargo(o_town).is_some() {
                 let score = 200;
                 if best.is_none_or(|(bs, _, _)| score > bs) {
                     best = Some((score, other, true));
                 }
                 continue;
             }
-        }
 
         // Priority 2: Need-driven surplus arbitrage with +35 intra-realm priority!
         let target_scaffolds = !t_town.scaffolds.is_empty();
@@ -377,6 +600,13 @@ fn pick_best_land_trade_target(world: &SimWorld, origin: TownId) -> Option<(Town
             }
             if same_realm {
                 score += 35; // Explicit +35 intra-realm trade priority!
+            }
+            if crate::titles::realm_capital_town(world, realm_t) == Some(other)
+                && world
+                    .title(realm_t)
+                    .is_some_and(|ti| ti.tier >= TitleTier::Kingdom)
+            {
+                score += 25; // Kingdom & Empire capitals act as major regional trade magnets!
             }
             if is_new_world_colony_pair(world, origin, other) {
                 score += 20; // Encourage intra-colony New World trade!
@@ -438,13 +668,28 @@ fn pick_best_surplus_good(
         if (qty as u32) > stock || qty < 4 {
             continue;
         }
-        let spread = target.market_prices[g as usize] as i32 - origin.market_prices[g as usize] as i32;
+        let origin_p = origin.market_prices[g as usize].max(1) as i32;
+        let target_p = target.market_prices[g as usize].max(1) as i32;
+        let spread = target_p - origin_p;
         let mut need_bonus = 0i32;
+        // Speculative price-arbitrage bonus (`E-2`): merchants chase >= +50% regional price spikes!
+        if spread >= (origin_p / 2).max(2) {
+            need_bonus += (spread * 6).min(55);
+        }
         if target_hungry && matches!(g, GoodKind::Bread | GoodKind::Grain | GoodKind::Fish) {
             need_bonus += 45;
         }
-        if target_cold && g == GoodKind::Firewood {
-            need_bonus += 40;
+        if target_cold && matches!(g, GoodKind::Firewood | GoodKind::Cloth | GoodKind::Wool) {
+            need_bonus += if g == GoodKind::Firewood { 40 } else { 26 };
+        }
+        if matches!(season, Season::Autumn | Season::Winter)
+            && g == GoodKind::Salt
+            && target.stockpiles[GoodKind::Salt as usize] < 6
+        {
+            need_bonus += 24;
+        }
+        if target.plague_id.is_some() && g == GoodKind::Herbs {
+            need_bonus += 50;
         }
         if target_has_scaffolds
             && matches!(g, GoodKind::Timber | GoodKind::Stone)
@@ -453,12 +698,31 @@ fn pick_best_surplus_good(
             need_bonus += 32;
         }
         if (target_at_war || target.stockpiles[GoodKind::Arms as usize] < 6)
-            && matches!(g, GoodKind::IronOre | GoodKind::Tools | GoodKind::Arms)
+            && matches!(g, GoodKind::IronOre | GoodKind::Tools | GoodKind::Arms | GoodKind::Horses)
         {
-            need_bonus += 26;
+            need_bonus += 32;
+        }
+        // Regional specialty & scarcity export priority: iron/salt/spice/horses/herbs/cloth/tools flow to towns lacking them!
+        let origin_specialty = origin.regional_goods.contains(&g);
+        let target_produces = target.regional_goods.contains(&g);
+        if origin_specialty && !target_produces && target.stockpiles[g as usize] < 12 {
+            need_bonus += 45;
+        } else if matches!(
+            g,
+            GoodKind::IronOre
+                | GoodKind::Salt
+                | GoodKind::Spice
+                | GoodKind::Horses
+                | GoodKind::Herbs
+                | GoodKind::Tools
+                | GoodKind::Cloth
+                | GoodKind::Luxuries
+        ) && target.stockpiles[g as usize] < 4
+        {
+            need_bonus += 28;
         }
         if spread >= 1 || need_bonus > 0 || (stock >= min_surplus * 2 && target.stockpiles[g as usize] < 6) {
-            let score = spread * 4 + need_bonus + (stock as i32 / 10);
+            let score = spread * 4 + need_bonus + (stock as i32 / 14);
             if best.is_none_or(|(bs, _, _)| score > bs) {
                 best = Some((score, g, qty));
             }
@@ -528,6 +792,29 @@ fn step_caravan_one_tile(world: &mut SimWorld, i: usize) -> bool {
         return false;
     }
     let next_tile = world.caravans[i].path[0];
+    // Turn back outside walls if destination town fell under siege or quarantine mid-route (`B-11`)!
+    let dest_tid = if world.caravans[i].returning {
+        world.caravans[i].origin_town
+    } else {
+        world.caravans[i].target_town
+    };
+    let dest_locked = world
+        .town(dest_tid)
+        .is_some_and(|t| t.under_siege.is_some() || t.gates_quarantined);
+    if dest_locked && crate::travel::is_inside_town_perimeter(world, dest_tid, next_tile) {
+        if !world.caravans[i].returning {
+            let orig = world.caravans[i].origin_town;
+            let cur = world.caravans[i].tile;
+            let orig_center = world.town(orig).map(|t| t.center).unwrap_or(cur);
+            if let Some(ret_path) = crate::topology::find_land_route(world, cur, orig_center) {
+                world.caravans[i].returning = true;
+                world.caravans[i].path = ret_path;
+                return true;
+            }
+        }
+        refund_and_close_caravan(world, i);
+        return false;
+    }
     // Strictly enforce zero water-walking (e.g., if a timber bridge burned mid-route!)
     if !crate::topology::is_passable_on_foot(world, next_tile.0, next_tile.1) {
         if !world.caravans[i].returning {
@@ -549,26 +836,32 @@ fn step_caravan_one_tile(world: &mut SimWorld, i: usize) -> bool {
     world.caravans[i].path.remove(0);
     world.caravans[i].tile = next_tile;
 
-    // Keep Trader person synced tile-for-tile with their caravan & record visited towns
+    // Keep Trader person synced tile-for-tile with their caravan & record visited towns (every 3 steps or arrival)
     if let Some(mid) = world.caravans[i].merchant_id {
         let carry = carry_for_good(world.caravans[i].good);
-        let nearby_towns: Vec<TownId> = world
-            .towns
-            .iter()
-            .filter(|t| {
-                t.alive
+        let mut near_buf = [TownId(0); 8];
+        let mut near_len = 0usize;
+        if world.caravans[i].path.is_empty() || world.caravans[i].path.len().is_multiple_of(3) {
+            for t in &world.towns {
+                if t.alive
                     && t.center.0.abs_diff(next_tile.0) <= 4
                     && t.center.1.abs_diff(next_tile.1) <= 4
-            })
-            .map(|t| t.id)
-            .collect();
+                    && near_len < 8
+                {
+                    near_buf[near_len] = t.id;
+                    near_len += 1;
+                }
+            }
+        }
         if let Some(p) = world.person_mut(mid) {
             if p.alive {
                 p.prev_tile = prev;
                 p.tile = next_tile;
                 p.carrying = carry;
-                for tid in nearby_towns {
-                    p.visited_towns.insert(tid);
+                for &tid in &near_buf[..near_len] {
+                    if !p.visited_towns.contains(&tid) {
+                        p.visited_towns.insert(tid);
+                    }
                 }
             }
         }
@@ -608,11 +901,27 @@ fn step_caravan_one_tile(world: &mut SimWorld, i: usize) -> bool {
 }
 
 fn maybe_route_bandit_ambush(world: &mut SimWorld, cidx: usize, pos: (u16, u16)) {
-    let (gold_avail, origin, target) = {
+    let (gold_avail, origin, target, guards) = {
         let c = &world.caravans[cidx];
-        (c.gold_carried, c.origin_town, c.target_town)
+        (c.gold_carried, c.origin_town, c.target_town, c.escort_guards)
     };
     if gold_avail < 20 || !world.rng.chance_bp(45) {
+        return;
+    }
+    // Hired armed escort guards visibly fight off road bandits (80% repel rate)!
+    if guards > 0 && world.rng.chance_pct(80) {
+        if world.rng.chance_pct(15) {
+            world.caravans[cidx].escort_guards = guards.saturating_sub(1);
+        }
+        world.push_visual_scene(VisualScene {
+            kind: VisualSceneKind::FieldClash,
+            tile: pos,
+            secondary_tile: None,
+            realm_color: 2,
+            participants: world.caravans[cidx].merchant_id.into_iter().collect(),
+            ttl_subticks: 6,
+            label: "Caravan escort repelled bandits".to_string(),
+        });
         return;
     }
     let far_from_towns = world
@@ -624,14 +933,20 @@ fn maybe_route_bandit_ambush(world: &mut SimWorld, cidx: usize, pos: (u16, u16))
     if !far_from_towns {
         return;
     }
-    let nearby_camp = world.camps.iter().position(|c| {
-        c.active
-            && c.kind == CampKind::OutlawBand
-            && c.tile.0.abs_diff(pos.0).max(c.tile.1.abs_diff(pos.1)) <= 14
-    });
+    let camp_start = world.first_active_camp.min(world.camps.len());
+    let nearby_camp = world.camps[camp_start..]
+        .iter()
+        .position(|c| {
+            c.active
+                && c.kind == CampKind::OutlawBand
+                && c.tile.0.abs_diff(pos.0).max(c.tile.1.abs_diff(pos.1)) <= 14
+        })
+        .map(|off| camp_start + off);
     let loot = (gold_avail / 4).clamp(3, 18);
     if let Some(ci) = nearby_camp {
         world.caravans[cidx].gold_carried -= loot;
+        world.caravans[cidx].tolls_and_losses =
+            world.caravans[cidx].tolls_and_losses.saturating_add(loot);
         world.camps[ci].treasury = world.camps[ci].treasury.saturating_add(loot);
         world.counters.route_linked_bandits_and_pirates =
             world.counters.route_linked_bandits_and_pirates.saturating_add(1);
@@ -665,29 +980,31 @@ fn maybe_route_bandit_ambush(world: &mut SimWorld, cidx: usize, pos: (u16, u16))
                 {
                     continue;
                 }
-                let far_all = world.towns.iter().filter(|t| t.alive).all(|t| {
-                    t.center.0.abs_diff(cand.0).max(t.center.1.abs_diff(cand.1)) >= 6
-                });
-                if far_all {
+                if crate::politics::is_valid_wilderness_camp_tile(world, cand.0, cand.1) {
                     camp_tile_opt = Some(cand);
                     break 'find_offroad;
                 }
             }
         }
         // Require >= 2 free living Outcasts (`one_member_camps == 0`) before spawning a new OutlawBand!
+        let p_start = world.first_alive_person.min(world.people.len());
         let outcasts: Vec<PersonId> = world
-            .people
+            .people[p_start..]
             .iter()
             .filter(|p| {
                 p.alive
                     && matches!(p.role, SocialRole::Outcast { .. })
-                    && !world.camps.iter().any(|c| c.active && c.members.contains(&p.id))
+                    && !world.camps[camp_start..]
+                        .iter()
+                        .any(|c| c.active && c.members.contains(&p.id))
             })
             .map(|p| p.id)
             .take(4)
             .collect();
-        world.caravans[cidx].gold_carried -= loot;
         if let (Some(camp_tile), true) = (camp_tile_opt, outcasts.len() >= 2) {
+            world.caravans[cidx].gold_carried -= loot;
+            world.caravans[cidx].tolls_and_losses =
+                world.caravans[cidx].tolls_and_losses.saturating_add(loot);
             let leader_id = outcasts[0];
             let cid = crate::id::CampId(world.camps.len() as u32);
             world.camps.push(LandlessCamp {
@@ -705,9 +1022,9 @@ fn maybe_route_bandit_ambush(world: &mut SimWorld, cidx: usize, pos: (u16, u16))
                 active_contract: None,
                 active: true,
             });
+            world.counters.route_linked_bandits_and_pirates =
+                world.counters.route_linked_bandits_and_pirates.saturating_add(1);
         }
-        world.counters.route_linked_bandits_and_pirates =
-            world.counters.route_linked_bandits_and_pirates.saturating_add(1);
     }
 }
 
@@ -717,13 +1034,18 @@ fn advance_caravans(world: &mut SimWorld) {
         if !world.caravans[i].active {
             continue;
         }
-        // Cobblestone & Paved Highways grant +20-33% faster caravan travel speed!
+        // Mounted caravans & Cobblestone/Paved Highways move much faster (vital on Vast/Colossal maps!)
         let cur = world.caravans[i].tile;
-        let steps = if world.in_bounds(cur.0 as i32, cur.1 as i32)
+        let on_good_road = world.in_bounds(cur.0 as i32, cur.1 as i32)
             && matches!(
                 world.tile(cur.0, cur.1).road,
                 RoadTier::Cobble | RoadTier::PavedHighway
-            ) {
+            );
+        let is_mounted = world.caravans[i].mounted;
+        let large_map_bonus = if world.width >= 512 { 1 } else { 0 };
+        let steps = if is_mounted {
+            (if on_good_road { 7 } else { 6 }) + large_map_bonus
+        } else if on_good_road {
             4
         } else {
             3
@@ -743,6 +1065,89 @@ fn collect_transit_tolls(world: &mut SimWorld, cidx: usize, pos: (u16, u16)) {
         return;
     }
     let tile = *world.tile(pos.0, pos.1);
+    let is_chokepoint = matches!(tile.bridge, BridgeMaterial::Timber | BridgeMaterial::StoneArch)
+        || tile.terrain == TerrainKind::MountainPass
+        || matches!(tile.wall, WallKind::Gatehouse | WallKind::TimberGate);
+    if is_chokepoint {
+        let holder_town = world
+            .bridges
+            .iter()
+            .find(|b| b.tiles.contains(&pos))
+            .map(|b| b.town_id)
+            .or(tile.owner_town);
+        if let Some(ht) = holder_town {
+            let orig_t = world.caravans[cidx].origin_town;
+            if ht != orig_t {
+                let holder_realm = world
+                    .town(ht)
+                    .map(|t| crate::titles::top_liege(world, t.barony_title));
+                let orig_realm = world
+                    .town(orig_t)
+                    .map(|t| crate::titles::top_liege(world, t.barony_title));
+                if let (Some(hr), Some(or)) = (holder_realm, orig_realm) {
+                    if world.town_locks.is_embargoed(hr, or, world.clock.year) {
+                        if world.caravans[cidx].is_smuggler {
+                            // High-risk smuggling: 22% chance watchmen seize contraband at the chokepoint!
+                            if !world.caravans[cidx].returning
+                                && world.caravans[cidx].amount > 0
+                                && world.rng.chance_pct(22)
+                            {
+                                let seized_good = world.caravans[cidx].good;
+                                let seized_amt = world.caravans[cidx].amount;
+                                let fine = world.caravans[cidx].gold_carried.min(12);
+                                world.caravans[cidx].amount = 0;
+                                world.caravans[cidx].gold_carried -= fine;
+                                world.caravans[cidx].tolls_and_losses =
+                                    world.caravans[cidx].tolls_and_losses.saturating_add(fine);
+                                world.caravans[cidx].returning = true;
+                                if let Some(htown) = world.town_mut(ht) {
+                                    htown.stockpiles[seized_good as usize] = htown.stockpiles
+                                        [seized_good as usize]
+                                        .saturating_add(seized_amt as u32);
+                                    htown.treasury = htown.treasury.saturating_add(fine);
+                                }
+                                let hname = world.town(ht).map(|t| t.name.clone()).unwrap_or_default();
+                                crate::chronicle::log_chronicle(
+                                    world,
+                                    ChronicleCategory::Economy,
+                                    false,
+                                    format!(
+                                        "Watchmen in {} seized {} smuggled {}",
+                                        hname,
+                                        seized_amt,
+                                        seized_good.label()
+                                    ),
+                                    "Chokepoint patrols intercepted a smuggler dodging the trade embargo.".to_string(),
+                                    Some(ht),
+                                    Some(pos),
+                                    world.caravans[cidx].merchant_id.into_iter().collect(),
+                                    None,
+                                );
+                                let orig_c = world.town(orig_t).map(|t| t.center).unwrap_or(pos);
+                                if let Some(rp) = crate::topology::find_land_route(world, pos, orig_c) {
+                                    world.caravans[cidx].path = rp;
+                                } else {
+                                    refund_and_close_caravan(world, cidx);
+                                }
+                            }
+                            return; // Smugglers never pay normal tolls
+                        } else if !world.caravans[cidx].returning {
+                            // Lawful embargoed caravan turned back at the chokepoint!
+                            world.caravans[cidx].returning = true;
+                            let orig_c = world.town(orig_t).map(|t| t.center).unwrap_or(pos);
+                            if let Some(rp) = crate::topology::find_land_route(world, pos, orig_c) {
+                                world.caravans[cidx].path = rp;
+                            } else {
+                                refund_and_close_caravan(world, cidx);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let gold_avail = world.caravans[cidx].gold_carried;
     if gold_avail == 0 {
         return;
@@ -772,6 +1177,8 @@ fn collect_transit_tolls(world: &mut SimWorld, cidx: usize, pos: (u16, u16)) {
                 let toll = base_toll.min(gold_avail);
                 if toll > 0 {
                     world.caravans[cidx].gold_carried -= toll;
+                    world.caravans[cidx].tolls_and_losses =
+                        world.caravans[cidx].tolls_and_losses.saturating_add(toll);
                     if let Some(bt) = world.town_mut(b_town) {
                         bt.treasury = bt.treasury.saturating_add(toll);
                         bt.transit_tolls_this_year = bt.transit_tolls_this_year.saturating_add(toll);
@@ -796,6 +1203,8 @@ fn collect_transit_tolls(world: &mut SimWorld, cidx: usize, pos: (u16, u16)) {
                 let toll = base_toll.min(gold_avail);
                 if toll > 0 {
                     world.caravans[cidx].gold_carried -= toll;
+                    world.caravans[cidx].tolls_and_losses =
+                        world.caravans[cidx].tolls_and_losses.saturating_add(toll);
                     if let Some(ot) = world.town_mut(owner_tid) {
                         ot.treasury = ot.treasury.saturating_add(toll);
                         ot.transit_tolls_this_year = ot.transit_tolls_this_year.saturating_add(toll);
@@ -826,7 +1235,7 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
     };
 
     if !returning {
-        // Reached target town: deliver goods, receive conserved payment, exchange intel & rumors!
+        // Reached target town: deliver goods, receive real market payment, exchange intel & rumors!
         let dest_ok = world
             .town(target)
             .is_some_and(|t| t.alive && t.under_siege.is_none());
@@ -835,27 +1244,63 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
                 .town(target)
                 .map(|t| t.market_prices[good as usize])
                 .unwrap_or_else(|| good.base_price());
-            let mut gross = unit_price.saturating_mul(amount as u32);
+            let mut gross = unit_price.saturating_mul(amount as u32).clamp(8, 140);
             if world
                 .town(origin)
                 .is_some_and(|t| t.known_techs.contains(&TechId::Coinage))
             {
                 gross = (gross * 120) / 100;
             }
-            let paid = world
+            if world.caravans[cidx].is_smuggler {
+                gross = ((gross * 165) / 100).min(220); // Steep +65% black-market smuggling markup!
+            }
+            // Conserved town payment + local private market-stall coin (when town treasury is low,
+            // townsfolk still buy food/tools with local private coin, bounded cleanly!)
+            let (treasury_paid, market_paid) = world
                 .town_mut(target)
                 .map(|t| {
                     t.stockpiles[good as usize] =
                         t.stockpiles[good as usize].saturating_add(amount as u32);
                     t.trade_trips_this_year = t.trade_trips_this_year.saturating_add(1);
                     t.trade_partners.insert(origin);
-                    let pay = gross.min(t.treasury / 3);
-                    t.treasury -= pay;
-                    pay
+                    let from_t = gross.min((t.treasury * 45) / 100);
+                    t.treasury -= from_t;
+                    (from_t, gross.saturating_sub(from_t).min(18))
                 })
-                .unwrap_or(0);
+                .unwrap_or((0, 0));
+            // Pull private buyer coin from wealthiest local residents in target (conserved!)
+            let mut private_paid = 0u32;
+            if market_paid > 0 {
+                let buyers: Vec<PersonId> = world
+                    .town(target)
+                    .map(|t| {
+                        t.residents
+                            .iter()
+                            .copied()
+                            .filter(|&pid| world.person(pid).is_some_and(|p| p.alive && p.wealth >= 12))
+                            .take(6)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut rem = market_paid;
+                for bid in buyers {
+                    if rem == 0 {
+                        break;
+                    }
+                    if let Some(p) = world.person_mut(bid) {
+                        let pay = rem.min(p.wealth / 4).min(6);
+                        p.wealth -= pay;
+                        private_paid += pay;
+                        rem -= pay;
+                    }
+                }
+            }
+            let paid = treasury_paid.saturating_add(private_paid);
 
             world.caravans[cidx].gold_carried = world.caravans[cidx].gold_carried.saturating_add(paid);
+            world.caravans[cidx].sold_good = Some(good);
+            world.caravans[cidx].sold_amount = amount;
+            world.caravans[cidx].profit_earned = paid;
             world.caravans[cidx].amount = 0;
             world.economy_ledger.total_trade_volume_gold += paid as u64;
 
@@ -869,14 +1314,24 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
                     world.counters.new_world_intra_colony_trades.saturating_add(1);
             }
 
-            // Carrier intel & second-hand rumor propagation!
+            crate::travel::exchange_carrier_intel(world, origin, target);
             sync_carrier_intel_and_rumors(world, origin, target);
-            // Experiential trade tech boost (gentle drip so 6-Era pacing holds!)
             crate::tech::grant_experiential_tech_progress(world, origin, TechId::Coinage, 3);
             crate::tech::grant_experiential_tech_progress(world, target, TechId::Mathematics, 3);
         }
 
-        // Load return cargo (>= 4 units) if target has surplus needed by origin; else carry 0 cargo (gold profit only)
+        if !dest_ok {
+            world.caravans[cidx].returning = true;
+            world.caravans[cidx].vis_initialized = false;
+            if let Some(ret_path) = crate::topology::find_town_land_route(world, target, origin) {
+                world.caravans[cidx].path = ret_path;
+            } else {
+                refund_and_close_caravan(world, cidx);
+            }
+            return;
+        }
+
+        // Purchase return cargo (>= 4 units) with conserved gold if target has surplus needed by origin
         let orig_has_scaffolds = world.town(origin).is_some_and(|o| !o.scaffolds.is_empty());
         let orig_realm = world
             .town(origin)
@@ -894,12 +1349,29 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
         };
         world.caravans[cidx].amount = 0;
         if let Some((rg, rqty)) = ret_cargo {
-            if let Some(t) = world.town_mut(target) {
-                let take = (rqty as u32).min(t.stockpiles[rg as usize]);
-                if take >= 4 {
-                    t.stockpiles[rg as usize] -= take;
-                    world.caravans[cidx].good = rg;
-                    world.caravans[cidx].amount = take as u16;
+            let buy_price = world
+                .town(target)
+                .map(|t| t.market_prices[rg as usize])
+                .unwrap_or_else(|| rg.base_price());
+            let avail_gold = world.caravans[cidx].gold_carried;
+            let max_afford = (avail_gold / 2)
+                .checked_div(buy_price)
+                .unwrap_or(rqty as u32);
+            if max_afford >= 4 {
+                if let Some(t) = world.town_mut(target) {
+                    let take = (rqty as u32).min(t.stockpiles[rg as usize]).min(max_afford);
+                    if take >= 4 {
+                        let cost = (take * buy_price).min(avail_gold / 2);
+                        t.stockpiles[rg as usize] -= take;
+                        t.treasury = t.treasury.saturating_add(cost);
+                        t.seasonal_ledger.trade_profit =
+                            t.seasonal_ledger.trade_profit.saturating_add(cost as i32);
+                        world.caravans[cidx].gold_carried -= cost;
+                        world.caravans[cidx].return_cargo_cost = cost;
+                        world.caravans[cidx].good = rg;
+                        world.caravans[cidx].amount = take as u16;
+                        world.economy_ledger.total_trade_volume_gold += cost as u64;
+                    }
                 }
             }
         }
@@ -911,13 +1383,14 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
             refund_and_close_caravan(world, cidx);
         }
     } else {
-        // Returned home to origin: deposit conserved coin & return cargo!
-        // Profit split: 35% merchant, 15% guild chest (if town has chapter), 50% town treasury!
+        // Returned home to origin: repay toll advance first, then split net cash profit 35% merchant / 15% guild / 50% town!
+        let repay_advance = world.caravans[cidx].starting_purse.min(gold_carried);
+        let net_cash = gold_carried.saturating_sub(repay_advance);
         let mut merchant_cut = 0u32;
         let mut guild_cut = 0u32;
         if let Some(mid) = merchant_id {
-            if world.person(mid).is_some_and(|p| p.alive) && gold_carried >= 4 {
-                merchant_cut = ((gold_carried * 35) / 100).max(2);
+            if world.person(mid).is_some_and(|p| p.alive) && net_cash >= 2 {
+                merchant_cut = ((net_cash * 35) / 100).max(1).min(net_cash);
                 if let Some(p) = world.person_mut(mid) {
                     p.wealth = p.wealth.saturating_add(merchant_cut);
                 }
@@ -929,13 +1402,14 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
             .find(|g| g.chapters.contains(&origin))
             .map(|g| g.id);
         if let Some(gid) = guild_id {
-            let rem = gold_carried.saturating_sub(merchant_cut);
-            guild_cut = ((gold_carried * 15) / 100).min(rem);
+            let rem = net_cash.saturating_sub(merchant_cut);
+            guild_cut = ((net_cash * 15) / 100).min(rem);
             if let Some(g) = world.guilds.get_mut(gid.index()) {
                 g.treasury = g.treasury.saturating_add(guild_cut);
             }
         }
-        let to_treasury = gold_carried.saturating_sub(merchant_cut + guild_cut);
+        let to_treasury = repay_advance.saturating_add(net_cash.saturating_sub(merchant_cut + guild_cut));
+        let had_mount = world.caravans[cidx].mounted;
         if let Some(o) = world.town_mut(origin) {
             o.treasury = o.treasury.saturating_add(to_treasury);
             o.seasonal_ledger.trade_profit =
@@ -943,6 +1417,10 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
             if amount > 0 {
                 o.stockpiles[good as usize] =
                     o.stockpiles[good as usize].saturating_add(amount as u32);
+            }
+            if had_mount {
+                o.stockpiles[GoodKind::Horses as usize] =
+                    o.stockpiles[GoodKind::Horses as usize].saturating_add(1);
             }
         }
         sync_carrier_intel_and_rumors(world, target, origin);
@@ -958,10 +1436,15 @@ fn refund_and_close_caravan(world: &mut SimWorld, cidx: usize) {
         let c = &world.caravans[cidx];
         (c.origin_town, c.good, c.amount, c.gold_carried, c.merchant_id)
     };
+    let had_mount = world.caravans[cidx].mounted;
     if let Some(o) = world.town_mut(origin) {
         o.treasury = o.treasury.saturating_add(gold);
         if amount > 0 {
             o.stockpiles[good as usize] = o.stockpiles[good as usize].saturating_add(amount as u32);
+        }
+        if had_mount {
+            o.stockpiles[GoodKind::Horses as usize] =
+                o.stockpiles[GoodKind::Horses as usize].saturating_add(1);
         }
     }
     return_trader_to_town(world, merchant_id, origin);
@@ -976,7 +1459,8 @@ fn refund_and_close_caravan(world: &mut SimWorld, cidx: usize) {
 
 fn step_sea_trade_cogs(world: &mut SimWorld) {
     let ship_count = world.ships.len();
-    for s_idx in 0..ship_count {
+    let start_s = world.first_active_ship.min(ship_count);
+    for s_idx in start_s..ship_count {
         let (active, kind, owner_opt, target_opt, cargo_good, cargo_amt, path_empty, tile, sid) = {
             let s = &world.ships[s_idx];
             (
@@ -998,6 +1482,23 @@ fn step_sea_trade_cogs(world: &mut SimWorld) {
             continue;
         };
 
+        // If a returning Trade Cog brought unsold cargo back to home port, unload it cleanly!
+        if target_opt.is_none() {
+            if let Some(good) = cargo_good {
+                if cargo_amt > 0 {
+                    if let Some(o) = world.town_mut(origin) {
+                        o.stockpiles[good as usize] =
+                            o.stockpiles[good as usize].saturating_add(cargo_amt as u32);
+                    }
+                }
+                if let Some(ship) = world.ships.get_mut(sid.index()) {
+                    ship.cargo_good = None;
+                    ship.cargo_amount = 0;
+                    ship.returning = false;
+                }
+            }
+        }
+
         // If the Trade Cog has arrived at target town with cargo, settle trade (unless blockaded!)
         if let (Some(dest), Some(good)) = (target_opt, cargo_good) {
             if cargo_amt > 0 {
@@ -1011,8 +1512,11 @@ fn step_sea_trade_cogs(world: &mut SimWorld) {
             }
         }
 
-        // If idle at home port with no target & no cargo, dispatch on an unblockaded ocean trade run!
-        if target_opt.is_none() && cargo_good.is_none() {
+        // If idle at home port with no target & no cargo, dispatch on an unblockaded ocean trade run (amortized every 4 days)!
+        if target_opt.is_none()
+            && cargo_good.is_none()
+            && (s_idx + world.clock.total_days as usize).is_multiple_of(4)
+        {
             let origin_ok = world.town(origin).is_some_and(|t| {
                 t.alive
                     && t.has_ocean_access
@@ -1101,6 +1605,18 @@ fn pick_best_sea_trade_target(
                 continue;
             }
         }
+        if same_realm
+            && world.clock.season == Season::Winter
+            && t_town.stockpiles[GoodKind::Firewood as usize] < t_pop.max(10)
+            && o_town.stockpiles[GoodKind::Firewood as usize] >= (o_pop * 2).max(20)
+        {
+            let fw_qty = (o_town.stockpiles[GoodKind::Firewood as usize] / 4).clamp(6, 20) as u16;
+            let score = 205;
+            if best.is_none_or(|(bs, _, _, _, _)| score > bs) {
+                best = Some((score, other, GoodKind::Firewood, fw_qty, true));
+            }
+            continue;
+        }
 
         let target_scaffolds = !t_town.scaffolds.is_empty();
         let target_at_war = crate::war::is_realm_at_war(world, realm_t);
@@ -1182,11 +1698,45 @@ pub fn settle_sea_trade_arrival(
             world.counters.transit_tolls_collected =
                 world.counters.transit_tolls_collected.saturating_add(1);
         }
-        // Sea-lane pirate ambush check on high-value ocean trade routes
+        // Sea-lane pirate ambush ONLY when an active CorsairRaider actually patrols the seas (`E-9`)!
         let mut net_origin = paid.saturating_sub(port_toll);
-        if net_origin >= 28 && world.rng.chance_bp(35) {
+        let ship_start = world.first_active_ship.min(world.ships.len());
+        let corsair_owner_opt = world.ships[ship_start..]
+            .iter()
+            .find(|s| s.active && s.kind == ShipKind::CorsairRaider)
+            .map(|s| s.owner_town);
+        let escorted_near = world.ships.get(ship_id.index()).is_some_and(|me| {
+            world.ships[ship_start..].iter().any(|s| {
+                s.active
+                    && s.kind == ShipKind::WarGalley
+                    && s.realm_id == me.realm_id
+                    && crate::travel::chebyshev_dist(s.tile, me.tile) <= 10
+            })
+        });
+        if corsair_owner_opt.is_some() && !escorted_near && net_origin >= 28 && world.rng.chance_bp(35) {
             let pirate_skim = (net_origin / 5).clamp(3, 14);
             net_origin = net_origin.saturating_sub(pirate_skim);
+            if let Some(Some(priv_town)) = corsair_owner_opt {
+                if let Some(pt) = world.town_mut(priv_town) {
+                    pt.treasury = pt.treasury.saturating_add(pirate_skim);
+                }
+            } else {
+                world.economy_ledger.total_destroyed_gold = world
+                    .economy_ledger
+                    .total_destroyed_gold
+                    .saturating_add(pirate_skim as u64);
+            }
+            if let Some(s_tile) = world.ships.get(ship_id.index()).map(|s| s.tile) {
+                world.push_visual_scene(VisualScene {
+                    kind: VisualSceneKind::FieldClash,
+                    tile: s_tile,
+                    secondary_tile: None,
+                    realm_color: 1,
+                    participants: Vec::new(),
+                    ttl_subticks: 6,
+                    label: "Corsairs raided trade cog".to_string(),
+                });
+            }
             world.counters.route_linked_bandits_and_pirates =
                 world.counters.route_linked_bandits_and_pirates.saturating_add(1);
         }
@@ -1229,15 +1779,32 @@ pub fn settle_sea_trade_arrival(
                 world.counters.new_world_intra_colony_trades.saturating_add(1);
         }
 
+        // Calm unrest on intra-realm relief deliveries (`S-3`)
+        let same_realm = world.town(origin).zip(world.town(dest)).is_some_and(|(o, d)| {
+            crate::titles::top_liege(world, o.barony_title)
+                == crate::titles::top_liege(world, d.barony_title)
+        });
+        if same_realm && matches!(good, GoodKind::Grain | GoodKind::Bread | GoodKind::Fish | GoodKind::Firewood) {
+            if let Some(d) = world.town_mut(dest) {
+                d.unrest = d.unrest.saturating_sub(4);
+            }
+        }
+        if let Some(pid) = world.town(origin).and_then(|t| t.plague_id) {
+            crate::plague::expose_town_to_plague(world, dest, pid, "sea trade cogs");
+        }
+        crate::travel::exchange_carrier_intel(world, origin, dest);
+        crate::maritime::deliver_overseas_news(world, origin, dest);
         sync_carrier_intel_and_rumors(world, origin, dest);
         crate::tech::grant_experiential_tech_progress(world, origin, TechId::Cartography, 3);
         crate::tech::grant_experiential_tech_progress(world, dest, TechId::Shipbuilding, 3);
     }
 
-    // Clear cargo & send Trade Cog back to home port
+    // Clear sold cargo (or keep unsold cargo onboard if destination was blocked!) & send Trade Cog home
     if let Some(ship) = world.ships.get_mut(ship_id.index()) {
-        ship.cargo_good = None;
-        ship.cargo_amount = 0;
+        if dest_open {
+            ship.cargo_good = None;
+            ship.cargo_amount = 0;
+        }
         ship.target_town = None;
         ship.returning = true;
     }
@@ -1271,6 +1838,13 @@ pub fn sync_carrier_intel_and_rumors(world: &mut SimWorld, from_town: TownId, to
         return;
     }
     let year = world.clock.year;
+    if world.town(to_town).is_some_and(|dt| {
+        dt.intel
+            .get(&from_town)
+            .is_some_and(|rec| rec.last_updated_year == year && !rec.is_rumor_only)
+    }) {
+        return;
+    }
     let Some((from_barony, from_plague, from_known)) = world.town(from_town).map(|t| {
         (
             t.barony_title,

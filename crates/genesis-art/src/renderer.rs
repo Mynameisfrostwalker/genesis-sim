@@ -17,17 +17,23 @@ use genesis_sim::{
     Season, ShipKind, SimWorld, SiteKind, SocialRole, TerrainKind, TitleId, TownId, VisualScene,
     VisualSceneKind, WallKind, WeatherKind,
 };
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::Path;
 
 const ABYSS_OCEAN_RGBA: [u8; 4] = [22, 39, 71, 255];
 
+thread_local! {
+    static LIGHT_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Lightweight per-town lookup snapshot computed once per frame (O(towns) ~ 2us).
 #[derive(Clone, Copy)]
 struct TownVisInfo {
     top_realm: Option<TitleId>,
     realm_rgb: [u8; 3],
+    occupier_rgb: Option<[u8; 3]>,
     culture_rgb: [u8; 3],
     faith_rgb: Option<[u8; 3]>,
     econ_score: u8,
@@ -48,6 +54,7 @@ impl Default for TownVisInfo {
         Self {
             top_realm: None,
             realm_rgb: [156, 164, 178],
+            occupier_rgb: None,
             culture_rgb: [156, 164, 178],
             faith_rgb: None,
             econ_score: 50,
@@ -106,6 +113,18 @@ fn build_town_vis_table(world: &SimWorld) -> Vec<TownVisInfo> {
         }
     }
 
+    for war in &world.active_wars {
+        for (&occ_tid, &occ_realm) in &war.occupied_by {
+            if let Some(info) = table.get_mut(occ_tid.index()) {
+                let top_occ = resolve_top_realm(world, occ_realm);
+                info.occupier_rgb = world
+                    .title(top_occ)
+                    .map(|t| palette_color(t.color_idx))
+                    .or(Some([238, 84, 78]));
+            }
+        }
+    }
+
     for (idx, town) in world.towns.iter().enumerate() {
         if !town.alive {
             continue;
@@ -155,15 +174,41 @@ pub fn render_world(
     out_w: u32,
     out_h: u32,
 ) -> RgbaBuffer {
-    let mut buf = RgbaBuffer::filled(out_w, out_h, ABYSS_OCEAN_RGBA);
+    let mut buf = RgbaBuffer::new(0, 0);
+    render_world_into(tiles, sprites, world, cam, opts, out_w, out_h, &mut buf);
+    buf
+}
+
+/// Zero-allocation world renderer reusing `dst.pixels` across 60-FPS frames (`R-1`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_world_into(
+    tiles: &TileAtlas,
+    sprites: &SpriteAtlas,
+    world: &SimWorld,
+    cam: &CameraView,
+    opts: &RenderOptions,
+    out_w: u32,
+    out_h: u32,
+    dst: &mut RgbaBuffer,
+) {
+    let mut buf = std::mem::replace(dst, RgbaBuffer::new(0, 0));
+    buf.reset_filled(out_w, out_h, ABYSS_OCEAN_RGBA);
     if out_w == 0 || out_h == 0 || world.width == 0 || world.height == 0 {
-        return buf;
+        *dst = buf;
+        return;
     }
 
-    let zoom = cam.zoom.clamp(0.35, 4.5);
+    let zoom = cam.zoom.clamp(0.02, 4.5);
     let tile_px = 16.0 * zoom;
     let half_w = out_w as f32 * 0.5;
     let half_h = out_h as f32 * 0.5;
+
+    // Fast O(screen pixels) Planetary Atlas LOD whenever zoomed far out on Vast/Colossal/Titanic maps!
+    if tile_px < 4.0 {
+        render_world_planetary_atlas_into(world, cam, opts, out_w, out_h, tile_px, &mut buf);
+        *dst = buf;
+        return;
+    }
 
     let is_atlas = zoom < 1.0;
     let is_intimate = zoom >= 2.5;
@@ -381,6 +426,25 @@ pub fn render_world(
                 };
                 if let Some(rgba) = tint {
                     buf.fill_rect_blend(sx0, sy0, sw, sh, rgba);
+                }
+                // Occupied Territory Crisscross Stripes on Realms Map Mode!
+                if opts.map_mode == MapMode::Realms {
+                    if let Some(occ_rgb) = vis.occupier_rgb {
+                        let stripe_rgba = rgb_to_rgba(lighten(occ_rgb, 0.14), 195);
+                        let x0 = sx0.max(0);
+                        let y0 = sy0.max(0);
+                        let x1 = (sx0 + sw).min(out_w as i32);
+                        let y1 = (sy0 + sh).min(out_h as i32);
+                        for py in y0..y1 {
+                            for px in x0..x1 {
+                                let m1 = (px + py).rem_euclid(7);
+                                let m2 = (px - py).rem_euclid(7);
+                                if m1 < 2 || m2 < 2 {
+                                    buf.blend_pixel_i32(px, py, stripe_rgba);
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Bold Outer Realm Borders & Thin Internal Vassal Borders
@@ -644,7 +708,7 @@ pub fn render_world(
                 // Subtle war-scar soot/scorch tinting on battered walls when town has active war scars
                 if wall_vis.is_some_and(|v| v.war_scar_seasons > 0) {
                     buf.fill_rect_blend(sx0, sy0, sw, sh, [38, 28, 26, 62]);
-                    if !is_atlas && tile_hash(tx as u32, ty as u32, 888) % 3 == 0 {
+                    if !is_atlas && tile_hash(tx as u32, ty as u32, 888).is_multiple_of(3) {
                         let ex = sx0 + (sw / 3);
                         let ey = sy0 + (sh / 2);
                         buf.fill_rect_blend(ex, ey, (2.0 * zoom).round().max(1.0) as i32, (2.0 * zoom).round().max(1.0) as i32, [238, 118, 42, 165]);
@@ -797,13 +861,31 @@ pub fn render_world(
         buf.fill_rect_blend(bx, by, fill_w.max(1), bar_h, [86, 224, 110, 255]);
     }
 
-    // 3d2. Active un-founded Year-1 Wanderer Band Campfires & glowing hearths!
+    // 3d2. Active un-founded Year-1 Wanderer Band Campfires & Nomadic Hide Tents!
     for band in &world.wanderer_bands {
-        if band.founded_town.is_some() || !band.campfire_lit {
+        if band.founded_town.is_some() {
+            continue;
+        }
+        if band.is_nomadic {
+            let (nx, ny) = (band.tile.0 as i32, band.tile.1 as i32);
+            if nx >= min_tx - 1 && nx < max_tx + 1 && ny >= min_ty - 1 && ny < max_ty + 1 {
+                let sx0 = tile_screen_x(nx);
+                let sy0 = tile_screen_y(ny);
+                let sw = (tile_screen_x(nx + 1) - sx0).max(1);
+                let sh = (tile_screen_y(ny + 1) - sy0).max(1);
+                buf.blit_sprite_exact(&sprites.tent_adventurer, sx0, sy0, sw, sh);
+                // Amber nomad banner pip so roaming bands read unmistakably on the frontier
+                let bx = sx0 + sw / 2;
+                let by = sy0 - (3.0 * zoom).round().max(2.0) as i32;
+                buf.fill_rect_blend(bx - 3, by - 2, 7, 5, [27, 32, 45, 225]);
+                buf.fill_rect_blend(bx - 2, by - 1, 5, 3, [246, 178, 66, 255]);
+            }
+        }
+        if !band.campfire_lit {
             continue;
         }
         let (tx, ty) = (band.target_site.0 as i32, band.target_site.1 as i32);
-        if tx < min_tx - 1 || tx >= max_tx + 1 || ty < min_ty - 1 || ty >= max_ty + 1 {
+        if tx < min_tx - 1 || tx > max_tx || ty < min_ty - 1 || ty > max_ty {
             continue;
         }
         let sx0 = tile_screen_x(tx);
@@ -861,7 +943,7 @@ pub fn render_world(
     let lerp_pos = |prev: (u16, u16), cur: (u16, u16)| -> (f32, f32, bool) {
         let dx = (cur.0 as i32 - prev.0 as i32).abs();
         let dy = (cur.1 as i32 - prev.1 as i32).abs();
-        if prev != (0, 0) && (dx > 0 || dy > 0) && dx <= 3 && dy <= 3 {
+        if prev != (0, 0) && (dx > 0 || dy > 0) && dx <= 8 && dy <= 8 {
             (
                 prev.0 as f32 + (cur.0 as f32 - prev.0 as f32) * alpha,
                 prev.1 as f32 + (cur.1 as f32 - prev.1 as f32) * alpha,
@@ -886,18 +968,15 @@ pub fn render_world(
             }
         }
 
-        // Grazing livestock (sheep & cattle) wandering inside Pasture tiles
+        // Grazing livestock (baked 10x8 sheep & 12x9 cow sprites, `R-3`) wandering inside Pasture tiles
         for an in &world.ambient_life.livestock {
             let ax = ((an.x - cam.center_x) * tile_px + half_w).round() as i32;
             let ay = ((an.y - cam.center_y) * tile_px + half_h).round() as i32;
-            if ax >= -16 && ax < out_w as i32 + 16 && ay >= -16 && ay < out_h as i32 + 16 {
-                let aw = ((if an.is_cow { 4.2 } else { 3.0 }) * zoom).round().max(2.0) as i32;
-                let ah = ((if an.is_cow { 2.8 } else { 2.2 }) * zoom).round().max(2.0) as i32;
-                let body = if an.is_cow { [138, 92, 62, 255] } else { [242, 238, 224, 255] };
-                let head_x = if an.facing_left { ax - aw / 2 - 1 } else { ax + aw / 2 - 1 };
-                buf.fill_rect_blend(ax - aw / 2 - 1, ay - ah / 2 - 1, aw + 2, ah + 2, OUTLINE_DARK);
-                buf.fill_rect_blend(ax - aw / 2, ay - ah / 2, aw, ah, body);
-                buf.fill_rect_blend(head_x, ay - ah / 2, 2.max(zoom.round() as i32), 2.max(zoom.round() as i32), if an.is_cow { [232, 222, 206, 255] } else { [62, 54, 48, 255] });
+            if ax >= -20 && ax < out_w as i32 + 20 && ay >= -20 && ay < out_h as i32 + 20 {
+                let sp = if an.is_cow { &sprites.cow } else { &sprites.sheep };
+                let aw = (sp.w as f32 * zoom * 0.72).round().max(6.0) as i32;
+                let ah = (sp.h as f32 * zoom * 0.72).round().max(5.0) as i32;
+                buf.blit_sprite_exact_flip(sp, ax - aw / 2, ay - ah / 2, aw, ah, an.facing_left);
             }
         }
 
@@ -963,6 +1042,11 @@ pub fn render_world(
             let sw = tile_px.round().max(1.0) as i32;
             let sh = tile_px.round().max(1.0) as i32;
             buf.blit_sprite_exact(&sprites.caravan_wagon, sx0, sy0, sw, sh);
+            if caravan.is_smuggler && !is_atlas {
+                // Dark indigo canopy tint + crimson contraband lantern pip so smugglers stand out!
+                buf.fill_rect_blend(sx0 + (sw / 5), sy0 + (sh / 4), (sw * 3 / 5).max(3), (sh / 3).max(2), [46, 36, 68, 175]);
+                buf.fill_rect_blend(sx0 + sw / 2 - 1, sy0 - 2, 3, 3, [224, 72, 138, 245]);
+            }
 
             // Visible tiny Merchant driver walking smoothly beside/leading the wagon
             let tr_w = (sw / 2).max(4);
@@ -980,11 +1064,33 @@ pub fn render_world(
             buf.fill_rect_blend(tx_d, ty_d + tr_h / 2, tr_w, tr_h - tr_h / 2, rgb_to_rgba(trader_tunic, 255));
             buf.fill_rect_blend(tx_d, ty_d + 1, tr_w, (tr_h / 2).max(2), [232, 188, 152, 255]);
             buf.fill_rect_blend(tx_d - 1, ty_d, tr_w + 2, (tr_h / 4).max(1), [154, 102, 54, 255]);
+
+            // Visible mounted outrider horse for horse-drawn fast caravans
+            if caravan.mounted && !is_atlas {
+                let h_bob = ((opts.anim_time_secs * 6.5 + caravan.id.0 as f32).sin().abs() * zoom * 1.1).round() as i32;
+                let hx = sx0 + sw - (sw / 5);
+                let hy = sy0 + (sh / 3) - h_bob;
+                let hw = (sw * 3 / 5).max(5);
+                let hh = (sh * 2 / 5).max(3);
+                buf.fill_rect_blend(hx - 1, hy - 1, hw + 2, hh + 2, OUTLINE_DARK);
+                buf.fill_rect_blend(hx, hy, hw, hh, [154, 96, 54, 255]);
+                buf.fill_rect_blend(hx + hw - 2, hy - 2, 2, 3, [122, 74, 42, 255]);
+            }
+            // Visible armed mercenary/watch escort guard beside high-value caravans
+            if caravan.escort_guards > 0 && !is_atlas {
+                let gx = sx0 + sw + (1.0 * zoom).round() as i32;
+                let gy = sy0 + sh - tr_h - bob;
+                buf.fill_rect_blend(gx - 1, gy - 1, tr_w + 2, tr_h + 2, OUTLINE_DARK);
+                buf.fill_rect_blend(gx, gy + tr_h / 2, tr_w, tr_h - tr_h / 2, [158, 170, 188, 255]);
+                buf.fill_rect_blend(gx, gy, tr_w, (tr_h / 2).max(2), [204, 212, 224, 255]);
+                buf.fill_rect_blend(gx + tr_w, gy - 2, 1, tr_h + 2, [224, 232, 244, 255]); // spear
+            }
         }
     }
 
     // 4c. Landless Camps (Mercenary, Adventurer, Outlaw) + warm night campfires
-    for camp in &world.camps {
+    let camp_start = world.first_active_camp.min(world.camps.len());
+    for camp in &world.camps[camp_start..] {
         if !camp.active {
             continue;
         }
@@ -1016,7 +1122,8 @@ pub fn render_world(
     }
 
     // 4d. Persistent Ships (all 6 classes, smoothly interpolated + gentle wave bob)
-    for ship in &world.ships {
+    let ship_start = world.first_active_ship.min(world.ships.len());
+    for ship in &world.ships[ship_start..] {
         if !ship.active {
             continue;
         }
@@ -1123,7 +1230,8 @@ pub fn render_world(
     }
 
     // 4f. Field Armies (smoothly interpolated; banner tokens at Atlas zoom, camp tents/banners at Regional/Intimate)
-    for army in &world.armies {
+    let army_start = world.first_active_army.min(world.armies.len());
+    for army in &world.armies[army_start..] {
         if !army.active || army.embarked_ship.is_some() {
             continue;
         }
@@ -1153,17 +1261,73 @@ pub fn render_world(
             if is_atlas {
                 draw_strategic_army_token(&mut buf, sx0 + sw / 2, sy0 + sh / 2, realm_rgb);
             } else {
-                // Crisp heraldic war banner beside marching host
-                let bx = sx0 + sw - (3.0 * zoom).round().max(2.0) as i32;
-                let by = sy0 - (3.0 * zoom).round() as i32;
-                let pole_h = (10.0 * zoom).round().max(4.0) as i32;
+                // Visible Lockstep Multi-Soldier Formation (actual marching soldiers + flanking mounted cavalry!)
+                let base_phase = opts.anim_time_secs * 5.6 + army.id.0 as f32;
+                let bob = (base_phase.sin().abs() * zoom * 1.1).round() as i32;
+                let unit_w = ((sw as f32) * 0.78).round().max(6.0) as i32;
+                let unit_h = ((sh as f32) * 0.78).round().max(6.0) as i32;
+
+                // Up to 5 individual armored foot soldiers arranged in a clean 2-row lockstep formation
+                let foot_total = (army.composition.infantry + army.composition.archers_marines) as usize;
+                let foot_slots = foot_total.div_ceil(3).clamp(1, 5);
+                const FORM_OFFSETS: [(f32, f32); 5] = [
+                    (0.0, 0.0),
+                    (-0.42, 0.22),
+                    (0.42, 0.22),
+                    (-0.24, -0.34),
+                    (0.28, -0.34),
+                ];
+                let mut drawn_foot = 0usize;
+                for &spid in &army.soldiers {
+                    if drawn_foot >= foot_slots {
+                        break;
+                    }
+                    if let Some(sp) = world.person(spid) {
+                        if sp.alive {
+                            let (ox, oy) = FORM_OFFSETS[drawn_foot];
+                            let row_bob = ((base_phase + (drawn_foot as f32) * 0.7).sin().abs() * zoom * 1.1).round() as i32;
+                            let fx = sx0 + (sw - unit_w) / 2 + (ox * tile_px).round() as i32;
+                            let fy = sy0 + (sh - unit_h) / 2 + (oy * tile_px).round() as i32 - row_bob;
+                            let atom = render_villager_atomic(sp, realm_rgb, row_bob.min(1), false);
+                            buf.blit_atomic16_exact(&atom.pixels, fx, fy, unit_w, unit_h);
+                            drawn_foot += 1;
+                        }
+                    }
+                }
+                if drawn_foot == 0 {
+                    buf.blit_sprite_exact(&sprites.army_formation, sx0, sy0 - bob, sw, sh);
+                }
+
+                // Flanking Mounted Cavalry Riders moving in lockstep on the wings!
+                let cav_slots = if army.composition.cavalry == 0 {
+                    0
+                } else {
+                    (army.composition.cavalry as usize).div_ceil(3).clamp(1, 3)
+                };
+                const CAV_OFFSETS: [(f32, f32); 3] = [(-0.72, 0.08), (0.68, 0.08), (0.0, -0.68)];
+                let cav_w = ((sw as f32) * 0.88).round().max(7.0) as i32;
+                let cav_h = ((sh as f32) * 0.88).round().max(7.0) as i32;
+                for (ci, &(ox, oy)) in CAV_OFFSETS.iter().enumerate().take(cav_slots) {
+                    let cav_bob = ((base_phase * 1.15 + ci as f32 * 0.9).sin().abs() * zoom * 1.4).round() as i32;
+                    let cx = sx0 + (sw - cav_w) / 2 + (ox * tile_px).round() as i32;
+                    let cy = sy0 + (sh - cav_h) / 2 + (oy * tile_px).round() as i32 - cav_bob;
+                    buf.blit_sprite_exact(&sprites.cavalry_rider, cx, cy, cav_w, cav_h);
+                }
+
+                // Waving Realm Battle Standard (outlined in crimson while actively engaged in combat!)
+                let bx = sx0 + sw - (2.0 * zoom).round().max(2.0) as i32;
+                let by = sy0 - (6.0 * zoom).round() as i32 - bob;
+                let pole_h = (13.0 * zoom).round().max(6.0) as i32;
+                let bw = (7.0 * zoom).round().max(4.0) as i32;
+                let bh = (4.5 * zoom).round().max(3.0) as i32;
                 buf.fill_rect_blend(bx, by, 1, pole_h, OUTLINE_DARK);
-                buf.fill_rect_blend(
+                buf.fill_rect_blend(bx + 1, by, bw, bh, rgb_to_rgba(realm_rgb, 255));
+                buf.stroke_rect_blend(
                     bx + 1,
                     by,
-                    (5.0 * zoom).round().max(3.0) as i32,
-                    (3.0 * zoom).round().max(2.0) as i32,
-                    rgb_to_rgba(realm_rgb, 255),
+                    bw,
+                    bh,
+                    if army.engaged_with.is_some() { [248, 72, 68, 255] } else { OUTLINE_DARK },
                 );
             }
         }
@@ -1171,7 +1335,8 @@ pub fn render_world(
 
     // 4g. Atomic Single-Pass 16x16 Villagers!
     // At Atlas zoom (< 1.0x), fade out tiny crowd villagers (keeping selected/inhabited person visible!).
-    for person in &world.people {
+    let person_start = world.first_alive_person.min(world.people.len());
+    for person in &world.people[person_start..] {
         if !person.alive {
             continue;
         }
@@ -1183,7 +1348,7 @@ pub fn render_world(
         }
         let is_featured =
             opts.selected_person == Some(person.id) || opts.inhabited_person == Some(person.id);
-        if is_atlas && !is_featured {
+        if (is_atlas || matches!(person.activity, ActivityMode::InArmy { .. })) && !is_featured {
             continue;
         }
         let (tx, ty) = (person.tile.0 as i32, person.tile.1 as i32);
@@ -1205,7 +1370,7 @@ pub fn render_world(
             let step_dx = (tx - px_prev).abs();
             let step_dy = (ty - py_prev).abs();
             let is_lerping =
-                (step_dx > 0 || step_dy > 0) && step_dx <= 2 && step_dy <= 2 && person.prev_tile != (0, 0);
+                (step_dx > 0 || step_dy > 0) && step_dx <= 8 && step_dy <= 8 && person.prev_tile != (0, 0);
             let alpha = opts.subtick_alpha.clamp(0.0, 1.0);
             let (lx, ly) = if is_lerping {
                 (
@@ -1242,8 +1407,26 @@ pub fn render_world(
             .map(|v| v.realm_rgb)
             .unwrap_or(HUD_GOLD_RGB);
 
+        let is_mounted_traveler = !is_atlas
+            && matches!(person.activity, ActivityMode::InFieldMission { .. })
+            && person.cooldowns.contains_key("mounted_steed");
+        if is_mounted_traveler {
+            // Crisp chestnut mount beneath mounted scout/envoy/settler
+            let hy = sy0 + (sh * 5 / 9);
+            let hw = (sw * 7 / 8).max(6);
+            let hh = (sh * 2 / 5).max(4);
+            let hx = sx0 + (sw - hw) / 2;
+            buf.fill_rect_blend(hx - 1, hy - 1, hw + 2, hh + 2, OUTLINE_DARK);
+            buf.fill_rect_blend(hx, hy, hw, hh, [148, 92, 52, 255]);
+            buf.fill_rect_blend(hx + hw - 2, hy - 2, 3, 3, [122, 74, 42, 255]);
+        }
+        let rider_y = if is_mounted_traveler {
+            sy0 - (sh / 4).max(2)
+        } else {
+            sy0
+        };
         let atomic = render_villager_atomic(person, realm_rgb, step_bob, is_intimate);
-        buf.blit_atomic16_exact(&atomic.pixels, sx0, sy0, sw, sh);
+        buf.blit_atomic16_exact(&atomic.pixels, sx0, rider_y, sw, sh);
 
         // Subtle warm chat pip above villagers pausing to talk
         if person.vis.chat_timer > 0.0 && zoom >= 1.2 {
@@ -1307,10 +1490,18 @@ pub fn render_world(
                         buf.fill_rect_blend(bx - 2, by, 5, 1, [255, 236, 132, 255]);
                     }
                     genesis_sim::FieldMissionKind::DiplomaticEnvoy => {
-                        // Ivory wax-sealed envoy scroll badge
-                        buf.fill_rect_blend(bx - 4, by - 3, 9, 7, [27, 32, 45, 235]);
-                        buf.fill_rect_blend(bx - 3, by - 2, 7, 5, [244, 234, 202, 255]);
-                        buf.fill_rect_blend(bx - 1, by, 2, 2, [216, 62, 62, 255]);
+                        if world.economy_ledger.scholar_manuscripts.contains_key(&person.id) {
+                            // Glowing cyan open-manuscript badge for Physical Traveling Scholars!
+                            buf.fill_rect_blend(bx - 5, by - 3, 11, 7, [20, 32, 48, 240]);
+                            buf.stroke_rect_blend(bx - 5, by - 3, 11, 7, [98, 224, 248, 255]);
+                            buf.fill_rect_blend(bx - 3, by - 2, 3, 5, [238, 246, 255, 255]);
+                            buf.fill_rect_blend(bx + 1, by - 2, 3, 5, [238, 246, 255, 255]);
+                        } else {
+                            // Ivory wax-sealed envoy scroll badge
+                            buf.fill_rect_blend(bx - 4, by - 3, 9, 7, [27, 32, 45, 235]);
+                            buf.fill_rect_blend(bx - 3, by - 2, 7, 5, [244, 234, 202, 255]);
+                            buf.fill_rect_blend(bx - 1, by, 2, 2, [216, 62, 62, 255]);
+                        }
                     }
                     genesis_sim::FieldMissionKind::CampMarch(_) => {
                         if matches!(
@@ -1565,7 +1756,7 @@ pub fn render_world(
             let base_y = tile_screen_y(tcy) + (tile_px * 0.5).round() as i32;
             for k in 0..5 {
                 let ang = opts.anim_time_secs * 0.7 + k as f32 * 1.256;
-                let drift_r = (tile_px * (1.2 + (k % 2) as f32 * 0.9)) as f32;
+                let drift_r = tile_px * (1.2 + (k % 2) as f32 * 0.9);
                 let mx = base_x + (ang.cos() * drift_r).round() as i32;
                 let my = base_y + (ang.sin() * drift_r * 0.7).round() as i32
                     - (((opts.anim_time_secs * 8.0 + k as f32 * 9.0) as i32) % (12.0 * zoom).round().max(4.0) as i32);
@@ -1615,7 +1806,193 @@ pub fn render_world(
         }
     }
 
-    buf
+    *dst = buf;
+}
+
+/// 60-FPS screen-pixel-space renderer for wide planetary zoom (`tile_px < 4.0`, e.g. 2000x2000 full view).
+fn render_world_planetary_atlas_into(
+    world: &SimWorld,
+    cam: &CameraView,
+    opts: &RenderOptions,
+    out_w: u32,
+    out_h: u32,
+    tile_px: f32,
+    buf: &mut RgbaBuffer,
+) {
+    let pal = SeasonPalette::for_season(world.clock.season);
+    let town_vis = build_town_vis_table(world);
+    let has_territory_grid = world.territory_owner.len() == world.tiles.len();
+    let half_w = out_w as f32 * 0.5;
+    let half_h = out_h as f32 * 0.5;
+    let inv_tile_px = 1.0 / tile_px.max(0.001);
+
+    let fog_centers: Vec<(i32, i32)> = if opts.show_fog_of_war {
+        let fog_tid = opts.selected_town.or_else(|| {
+            opts.inhabited_person
+                .and_then(|pid| world.person(pid))
+                .map(|p| p.home_town)
+        });
+        fog_tid
+            .and_then(|tid| world.town(tid))
+            .map(|t| {
+                let mut v = Vec::with_capacity(t.known_towns.len() + 1);
+                v.push((t.center.0 as i32, t.center.1 as i32));
+                for &kid in &t.known_towns {
+                    if let Some(kt) = world.town(kid) {
+                        if kt.alive {
+                            v.push((kt.center.0 as i32, kt.center.1 as i32));
+                        }
+                    }
+                }
+                v
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let sample_owner = |tx: u16, ty: u16| -> Option<TownId> {
+        if has_territory_grid {
+            world.territory_owner[world.tile_idx(tx, ty)]
+        } else {
+            world.tile(tx, ty).owner_town
+        }
+    };
+    let owner_group_key = |o: Option<TownId>| -> Option<u32> {
+        let tid = o?;
+        let vis = town_vis.get(tid.index())?;
+        Some(match opts.map_mode {
+            MapMode::Peoples => {
+                (vis.culture_rgb[0] as u32) << 16
+                    | (vis.culture_rgb[1] as u32) << 8
+                    | vis.culture_rgb[2] as u32
+            }
+            MapMode::Faiths => {
+                let c = vis.faith_rgb.unwrap_or([132, 138, 150]);
+                (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32
+            }
+            _ => vis.top_realm.map(|r| r.0).unwrap_or(tid.0),
+        })
+    };
+
+    let cols = (out_w as usize).div_ceil(2);
+    let mut prev_row_group: Vec<Option<u32>> = vec![None; cols];
+    let mut py = 0u32;
+    while py < out_h {
+        let wy = cam.center_y + ((py as f32 + 0.5) - half_h) * inv_tile_px;
+        let iy = wy.floor() as i32;
+        if iy >= 0 && iy < world.height as i32 {
+            let ty = iy as u16;
+            let mut left_group: Option<u32> = None;
+            let mut px = 0u32;
+            while px < out_w {
+                let col_idx = (px / 2) as usize;
+                let wx = cam.center_x + ((px as f32 + 0.5) - half_w) * inv_tile_px;
+                let ix = wx.floor() as i32;
+                let mut cur_group: Option<u32> = None;
+                if ix >= 0 && ix < world.width as i32 {
+                    let tx = ix as u16;
+                    let tile = world.tile(tx, ty);
+                    let mut rgb = minimap_terrain_rgb(tile.terrain, &pal);
+                    if world.clock.season == Season::Winter
+                        && !tile.terrain.is_water()
+                        && tile.terrain != TerrainKind::Desert
+                        && tile.terrain != TerrainKind::SaltFlat
+                    {
+                        rgb = lerp_rgb(rgb, [226, 236, 246], 0.44);
+                    }
+                    let owner = sample_owner(tx, ty);
+                    cur_group = owner_group_key(owner);
+                    if let Some(tid) = owner {
+                        if let Some(vis) = town_vis.get(tid.index()) {
+                            let overlay = match opts.map_mode {
+                                MapMode::Terrain => Some((vis.realm_rgb, 0.22)),
+                                MapMode::Realms => Some((vis.realm_rgb, 0.58)),
+                                MapMode::Peoples => Some((vis.culture_rgb, 0.62)),
+                                MapMode::Faiths => {
+                                    Some((vis.faith_rgb.unwrap_or([132, 138, 150]), 0.62))
+                                }
+                                MapMode::Trade => Some((economy_heat_rgb(vis.econ_score), 0.62)),
+                                MapMode::Unrest => Some((
+                                    unrest_heat_rgb_ext(vis.unrest, vis.in_crisis, vis.has_plague),
+                                    if vis.in_crisis { 0.72 } else { 0.55 },
+                                )),
+                            };
+                            if let Some((oc, t)) = overlay {
+                                rgb = lerp_rgb(rgb, oc, t);
+                            }
+                            // Occupied territory diagonal stripes on Realms mode
+                            if opts.map_mode == MapMode::Realms {
+                                if let Some(occ_rgb) = vis.occupier_rgb {
+                                    if ((px + py) / 2).is_multiple_of(3) {
+                                        rgb = lerp_rgb(rgb, lighten(occ_rgb, 0.14), 0.78);
+                                    }
+                                }
+                            }
+                            // Crisp outer border highlight on Planetary Atlas LOD (`R-3`)
+                            let is_border = (px > 0 && cur_group != left_group)
+                                || (py > 0 && cur_group != prev_row_group[col_idx]);
+                            if is_border {
+                                let bcol = match opts.map_mode {
+                                    MapMode::Peoples => vis.culture_rgb,
+                                    MapMode::Faiths => vis.faith_rgb.unwrap_or([166, 172, 184]),
+                                    _ => vis.realm_rgb,
+                                };
+                                rgb = lighten(bcol, 0.22);
+                            }
+                        }
+                    }
+                    // Fog of war dimming on Planetary Atlas LOD (`R-3`)
+                    if !fog_centers.is_empty() {
+                        let visible = fog_centers.iter().any(|&(cx, cy)| {
+                            let dx = ix - cx;
+                            let dy = iy - cy;
+                            dx * dx + dy * dy <= 22 * 22
+                        });
+                        if !visible {
+                            rgb = lerp_rgb(rgb, [18, 22, 34], 0.55);
+                        }
+                    }
+                    buf.fill_rect_blend(px as i32, py as i32, 2, 2, rgb_to_rgba(rgb, 255));
+                }
+                left_group = cur_group;
+                prev_row_group[col_idx] = cur_group;
+                px += 2;
+            }
+        }
+        py += 2;
+    }
+
+    if opts.map_mode == MapMode::Trade {
+        draw_trade_routes_overlay(buf, world, cam, out_w, out_h, opts.anim_time_secs);
+    }
+
+    for town in &world.towns {
+        if !town.alive {
+            continue;
+        }
+        let cx = ((town.center.0 as f32 + 0.5 - cam.center_x) * tile_px + half_w).round() as i32;
+        let cy = ((town.center.1 as f32 + 0.5 - cam.center_y) * tile_px + half_h).round() as i32;
+        if cx >= -8 && cx < out_w as i32 + 8 && cy >= -8 && cy < out_h as i32 + 8 {
+            let vis = &town_vis[town.id.index()];
+            draw_strategic_town_shield(buf, cx, cy, vis.realm_rgb, vis.besieged || vis.in_crisis);
+        }
+    }
+    let army_start = world.first_active_army.min(world.armies.len());
+    for army in &world.armies[army_start..] {
+        if !army.active || army.embarked_ship.is_some() {
+            continue;
+        }
+        let cx = ((army.tile.0 as f32 + 0.5 - cam.center_x) * tile_px + half_w).round() as i32;
+        let cy = ((army.tile.1 as f32 + 0.5 - cam.center_y) * tile_px + half_h).round() as i32;
+        if cx >= -8 && cx < out_w as i32 + 8 && cy >= -8 && cy < out_h as i32 + 8 {
+            let rgb = world
+                .title(army.realm_id)
+                .map(|t| palette_color(t.color_idx))
+                .unwrap_or([238, 102, 92]);
+            draw_strategic_army_token(buf, cx, cy, rgb);
+        }
+    }
 }
 
 /// Renders the static minimap base (terrain, territory overlay, mythic sites, towns)
@@ -1797,6 +2174,110 @@ pub fn render_minimap_base(
     buf
 }
 
+/// Renders a cropped/zoomed window `(view_x0..view_x1, view_y0..view_y1)` of the world into the minimap!
+#[allow(clippy::too_many_arguments)]
+pub fn render_minimap_base_region(
+    world: &SimWorld,
+    map_mode: MapMode,
+    view_x0: f32,
+    view_y0: f32,
+    view_w_tiles: f32,
+    view_h_tiles: f32,
+    out_w: u32,
+    out_h: u32,
+) -> RgbaBuffer {
+    let mut buf = RgbaBuffer::filled(out_w, out_h, [20, 34, 62, 255]);
+    if out_w == 0 || out_h == 0 || world.width == 0 || world.height == 0 {
+        return buf;
+    }
+
+    let pal = SeasonPalette::for_season(world.clock.season);
+    let town_vis = build_town_vis_table(world);
+    let has_territory_grid = world.territory_owner.len() == world.tiles.len();
+    let vw = view_w_tiles.max(1.0);
+    let vh = view_h_tiles.max(1.0);
+    let max_x = world.width - 1;
+    let max_y = world.height - 1;
+
+    for py in 0..out_h {
+        let wy = view_y0 + (py as f32 + 0.5) * (vh / out_h as f32);
+        let ty = (wy.floor() as i32).clamp(0, max_y as i32) as u16;
+        for px in 0..out_w {
+            let wx = view_x0 + (px as f32 + 0.5) * (vw / out_w as f32);
+            let tx = (wx.floor() as i32).clamp(0, max_x as i32) as u16;
+            let tile = world.tile(tx, ty);
+            let mut rgb = minimap_terrain_rgb(tile.terrain, &pal);
+
+            if world.clock.season == Season::Winter
+                && !tile.terrain.is_water()
+                && tile.terrain != TerrainKind::Desert
+                && tile.terrain != TerrainKind::SaltFlat
+            {
+                rgb = lerp_rgb(rgb, [228, 238, 248], 0.45);
+            }
+
+            let owner = if has_territory_grid {
+                world.territory_owner[world.tile_idx(tx, ty)]
+            } else {
+                tile.owner_town
+            };
+            if let Some(owner_tid) = owner {
+                if let Some(vis) = town_vis.get(owner_tid.index()) {
+                    let overlay = match map_mode {
+                        MapMode::Terrain => None,
+                        MapMode::Realms => Some((vis.realm_rgb, 0.58)),
+                        MapMode::Peoples => Some((vis.culture_rgb, 0.62)),
+                        MapMode::Faiths => Some((vis.faith_rgb.unwrap_or([132, 138, 150]), 0.62)),
+                        MapMode::Trade => Some((economy_heat_rgb(vis.econ_score), 0.62)),
+                        MapMode::Unrest => Some((
+                            unrest_heat_rgb_ext(vis.unrest, vis.in_crisis, vis.has_plague),
+                            if vis.in_crisis { 0.72 } else { 0.55 },
+                        )),
+                    };
+                    if let Some((oc, t)) = overlay {
+                        rgb = lerp_rgb(rgb, oc, t);
+                    }
+                }
+            }
+            buf.set_pixel_rgb(px, py, rgb);
+        }
+    }
+
+    let to_mm = |tx: u16, ty: u16| -> Option<(i32, i32)> {
+        let nx = (tx as f32 + 0.5 - view_x0) / vw;
+        let ny = (ty as f32 + 0.5 - view_y0) / vh;
+        if (-0.05..=1.05).contains(&nx) && (-0.05..=1.05).contains(&ny) {
+            Some(((nx * out_w as f32).round() as i32, (ny * out_h as f32).round() as i32))
+        } else {
+            None
+        }
+    };
+
+    for site in &world.mythic_sites {
+        if let Some((mx, my)) = to_mm(site.tile.0, site.tile.1) {
+            let (glow_rgb, _, _) = mythic_site_glow(site.kind);
+            buf.fill_rect_blend(mx - 1, my - 1, 2, 2, rgb_to_rgba(glow_rgb, 240));
+        }
+    }
+
+    for town in &world.towns {
+        if !town.alive {
+            continue;
+        }
+        if let Some((mx, my)) = to_mm(town.center.0, town.center.1) {
+            let vis = &town_vis[town.id.index()];
+            let dot_rgb = if vis.besieged || vis.in_crisis {
+                [246, 72, 68]
+            } else {
+                vis.realm_rgb
+            };
+            buf.fill_rect_blend(mx - 2, my - 2, 4, 4, OUTLINE_DARK);
+            buf.fill_rect_blend(mx - 1, my - 1, 2, 2, rgb_to_rgba(dot_rgb, 255));
+        }
+    }
+    buf
+}
+
 /// Renders the full world minimap with the crisp yellow camera viewport rectangle.
 pub fn render_minimap(
     world: &SimWorld,
@@ -1813,7 +2294,7 @@ pub fn render_minimap(
     }
 
     // Crisp Yellow Camera Viewport Rectangle!
-    let tile_px = 16.0 * cam.zoom.clamp(0.35, 4.5);
+    let tile_px = 16.0 * cam.zoom.clamp(0.02, 4.5);
     let span_x = (view_w as f32 / tile_px).max(1.0);
     let span_y = (view_h as f32 / tile_px).max(1.0);
     let left_t = (cam.center_x - span_x * 0.5).clamp(0.0, world.width as f32);
@@ -2135,7 +2616,7 @@ fn make_preview_person(
         id: genesis_sim::PersonId::new(id),
         first_name: "Preview".to_string(),
         house_id: genesis_sim::HouseId::new(0),
-        gender: if id % 2 == 0 { Gender::Male } else { Gender::Female },
+        gender: if id.is_multiple_of(2) { Gender::Male } else { Gender::Female },
         birth_year: 1,
         age,
         alive: true,
@@ -2324,7 +2805,7 @@ fn draw_trade_routes_overlay(
     out_h: u32,
     anim_time: f32,
 ) {
-    let tile_px = 16.0 * cam.zoom.clamp(0.35, 4.5);
+    let tile_px = 16.0 * cam.zoom.clamp(0.02, 4.5);
     let half_w = out_w as f32 * 0.5;
     let half_h = out_h as f32 * 0.5;
     let to_screen = |tx: u16, ty: u16| -> (i32, i32) {
@@ -2515,7 +2996,7 @@ fn resolve_tile_owner(
             let dx = tx as i32 - cx;
             let dy = ty as i32 - cy;
             let d2 = dx * dx + dy * dy;
-            if d2 <= 14 * 14 && best.map_or(true, |(_, bd)| d2 < bd) {
+            if d2 <= 14 * 14 && best.is_none_or(|(_, bd)| d2 < bd) {
                 best = Some((tid, d2));
             }
         }
@@ -2537,6 +3018,7 @@ fn draw_prayer_beacon(buf: &mut RgbaBuffer, cx: i32, cy: i32, zoom: f32, anim_ti
 }
 
 /// Renders all 10 live street-level `VisualScene` FX cleanly in world space!
+#[allow(clippy::too_many_arguments)]
 fn draw_visual_scene_fx(
     buf: &mut RgbaBuffer,
     sprites: &SpriteAtlas,
@@ -2745,6 +3227,7 @@ fn draw_corner_brackets(buf: &mut RgbaBuffer, x: i32, y: i32, w: i32, h: i32, rg
     buf.fill_rect_blend(x + w - 2, y + h - arm, 2, arm, rgba);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_fog_of_war(
     buf: &mut RgbaBuffer,
     world: &SimWorld,
@@ -2800,7 +3283,7 @@ fn apply_ambient_tint(buf: &mut RgbaBuffer, ambient: [f32; 3]) {
     let mr = (ambient[0] * 256.0).round() as u32;
     let mg = (ambient[1] * 256.0).round() as u32;
     let mb = (ambient[2] * 256.0).round() as u32;
-    for px in buf.pixels.chunks_exact_mut(4) {
+    for px in buf.pixels.as_chunks_mut::<4>().0 {
         px[0] = ((px[0] as u32 * mr) >> 8).min(255) as u8;
         px[1] = ((px[1] as u32 * mg) >> 8).min(255) as u8;
         px[2] = ((px[2] as u32 * mb) >> 8).min(255) as u8;
@@ -2816,7 +3299,15 @@ fn apply_lights_capped(buf: &mut RgbaBuffer, lights: &[LightEmitter], phase_scal
     if w == 0 || h == 0 || phase_scale <= 0.01 {
         return;
     }
-    let mut light_buf = vec![0u8; w * h * 3];
+    let needed = w * h * 3;
+    LIGHT_SCRATCH.with(|cell| {
+        let mut light_buf = cell.borrow_mut();
+        if light_buf.len() < needed {
+            light_buf.resize(needed, 0);
+        } else {
+            light_buf[..needed].fill(0);
+        }
+        let light_buf = &mut light_buf[..needed];
     for light in lights {
         let r = light.radius_px.ceil() as i32;
         if r <= 1 {
@@ -2864,7 +3355,12 @@ fn apply_lights_capped(buf: &mut RgbaBuffer, lights: &[LightEmitter], phase_scal
         }
     }
 
-    for (lpx, px) in light_buf.chunks_exact(3).zip(buf.pixels.chunks_exact_mut(4)) {
+    for (lpx, px) in light_buf
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(buf.pixels.as_chunks_mut::<4>().0.iter_mut())
+    {
         if (lpx[0] | lpx[1] | lpx[2]) == 0 {
             continue;
         }
@@ -2873,6 +3369,7 @@ fn apply_lights_capped(buf: &mut RgbaBuffer, lights: &[LightEmitter], phase_scal
         px[1] = (px[1] as u32 + ((255 - px[1] as u32) * lpx[1] as u32) / 255).min(255) as u8;
         px[2] = (px[2] as u32 + ((255 - px[2] as u32) * lpx[2] as u32) / 255).min(255) as u8;
     }
+    });
 }
 
 fn apply_additive_light(buf: &mut RgbaBuffer, light: &LightEmitter) {
@@ -3012,15 +3509,19 @@ impl RgbaBuffer {
     }
 
     pub fn filled(width: u32, height: u32, rgba: [u8; 4]) -> Self {
-        let count = (width as usize) * (height as usize);
-        let mut pixels = Vec::with_capacity(count * 4);
-        for _ in 0..count {
-            pixels.extend_from_slice(&rgba);
-        }
-        Self {
-            width,
-            height,
-            pixels,
+        let mut buf = Self::new(0, 0);
+        buf.reset_filled(width, height, rgba);
+        buf
+    }
+
+    /// Reuses the underlying pixel buffer across frames without reallocating when dimensions match (`R-1`).
+    pub fn reset_filled(&mut self, width: u32, height: u32, rgba: [u8; 4]) {
+        self.width = width;
+        self.height = height;
+        let bytes = (width as usize) * (height as usize) * 4;
+        self.pixels.resize(bytes, 0);
+        for px in self.pixels.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&rgba);
         }
     }
 
@@ -3174,6 +3675,7 @@ impl RgbaBuffer {
         self.blit_raw_nearest(pixels, 16, 16, dx, dy, dw, dh);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn blit_raw_nearest(&mut self, src: &[u8], sw: i32, sh: i32, dx: i32, dy: i32, dw: i32, dh: i32) {
         if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 {
             return;

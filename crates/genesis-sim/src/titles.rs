@@ -258,12 +258,16 @@ pub fn domain_limit(world: &SimWorld, person_id: PersonId) -> usize {
 pub fn realm_capital_town(world: &SimWorld, realm_id: TitleId) -> Option<TownId> {
     if let Some(t) = world.title(realm_id) {
         if let Some(cap) = t.capital_town {
-            if world.town(cap).is_some_and(|town| town.alive) {
+            if world.town(cap).is_some_and(|town| {
+                town.alive && title_is_under_or_eq(world, town.barony_title, realm_id)
+            }) {
                 return Some(cap);
             }
         }
         if let Some(tid) = t.town_id {
-            if world.town(tid).is_some_and(|town| town.alive) {
+            if world.town(tid).is_some_and(|town| {
+                town.alive && title_is_under_or_eq(world, town.barony_title, realm_id)
+            }) {
                 return Some(tid);
             }
         }
@@ -718,10 +722,17 @@ pub fn grant_title(
     // Demote former holder if they no longer hold any title or regency
     if let Some(oh) = old_holder {
         if oh != new_holder && !is_sitting_ruler(world, oh) {
+            let has_estate = world.person(oh).is_some_and(|p| {
+                p.owned_properties.iter().any(|&prid| {
+                    world
+                        .properties
+                        .get(prid.index())
+                        .is_some_and(|pr| pr.is_noble_estate)
+                })
+            });
             if let Some(p) = world.person_mut(oh) {
                 if p.alive && matches!(p.role, SocialRole::Ruler { .. }) {
                     let house = p.house_id;
-                    let has_estate = !p.owned_properties.is_empty();
                     p.role = if has_estate {
                         SocialRole::LandedNoble { house }
                     } else {
@@ -933,15 +944,18 @@ pub fn create_and_grant_duchy(
         .town(lead_town)
         .map(|t| t.name.clone())
         .unwrap_or_else(|| "Highmarch".to_string());
-    let duchy_name = format_title_name(TitleTier::Duchy, gov, &lead_name);
+    let raw_duchy_name = format_title_name(TitleTier::Duchy, gov, &lead_name);
+    let duchy_name = ensure_unique_realm_name(world, &raw_duchy_name, None);
     let duchy_id = TitleId(world.titles.len() as u32);
     let is_vassal_duchy = recipient != grantor;
+    let distinct_duchy_color =
+        pick_distinct_realm_color(world, ((color_idx as usize + world.titles.len()) % 24) as u8);
 
     world.titles.push(Title {
         id: duchy_id,
         tier: TitleTier::Duchy,
         name: duchy_name.clone(),
-        color_idx: ((color_idx as usize + world.titles.len()) % 24) as u8,
+        color_idx: distinct_duchy_color,
         holder: Some(recipient),
         de_facto_liege: Some(top_id),
         de_jure_liege: Some(top_id),
@@ -1099,14 +1113,17 @@ pub fn create_and_grant_vassal_kingdom(
         .title(top_id)
         .map(|t| t.government)
         .unwrap_or(GovernmentForm::FeudalMonarchy);
-    let vk_name = format_title_name(TitleTier::Kingdom, gov, &base_name);
+    let raw_vk_name = format_title_name(TitleTier::Kingdom, gov, &base_name);
+    let vk_name = ensure_unique_realm_name(world, &raw_vk_name, None);
     let vk_id = TitleId(world.titles.len() as u32);
+    let distinct_vk_color =
+        pick_distinct_realm_color(world, ((world.titles.len() * 3 + 5) % 24) as u8);
 
     world.titles.push(Title {
         id: vk_id,
         tier: TitleTier::Kingdom,
         name: vk_name.clone(),
-        color_idx: ((world.titles.len() * 3 + 5) % 24) as u8,
+        color_idx: distinct_vk_color,
         holder: Some(recipient),
         de_facto_liege: Some(top_id),
         de_jure_liege: Some(top_id),
@@ -1193,6 +1210,26 @@ pub fn create_and_grant_vassal_kingdom(
     Ok(vk_id)
 }
 
+/// Picks an unused palette color index (`0..24`) for a newly promoted or created independent realm.
+pub fn pick_distinct_realm_color(world: &SimWorld, preferred: u8) -> u8 {
+    let mut used = [false; 24];
+    for t in &world.titles {
+        if t.dissolved_year.is_none() && t.de_facto_liege.is_none() {
+            used[(t.color_idx as usize) % 24] = true;
+        }
+    }
+    if !used[(preferred as usize) % 24] {
+        return preferred % 24;
+    }
+    for step in 1..24usize {
+        let cand = (preferred as usize + step * 5) % 24;
+        if !used[cand] {
+            return cand as u8;
+        }
+    }
+    preferred % 24
+}
+
 /// Promotes an independent title to `target_tier` (wrapping a Barony in a new Duchy/Kingdom
 /// so Barony always remains 1:1 with `town_id`!). Returns the new independent top TitleId.
 pub fn promote_realm_to_tier(
@@ -1217,11 +1254,12 @@ pub fn promote_realm_to_tier(
         let new_id = TitleId(world.titles.len() as u32);
         let raw_name = format_title_name(target_tier, t.government, &base_name);
         let new_name = ensure_unique_realm_name(world, &raw_name, None);
+        let distinct_color = pick_distinct_realm_color(world, t.color_idx);
         world.titles.push(Title {
             id: new_id,
             tier: target_tier,
             name: new_name,
-            color_idx: t.color_idx,
+            color_idx: distinct_color,
             holder: t.holder,
             de_facto_liege: None,
             de_jure_liege: None,
@@ -1303,6 +1341,31 @@ fn remap_top_realm_references(world: &mut SimWorld, old_top: TitleId, new_top: T
                 *r = new_top;
             }
         }
+        for r in &mut war.allies_atk {
+            if *r == old_top {
+                *r = new_top;
+            }
+        }
+        for r in &mut war.allies_def {
+            if *r == old_top {
+                *r = new_top;
+            }
+        }
+        for occ in war.occupied_by.values_mut() {
+            if *occ == old_top {
+                *occ = new_top;
+            }
+        }
+    }
+    for siege in &mut world.sieges {
+        if siege.attacker_realm == old_top {
+            siege.attacker_realm = new_top;
+        }
+    }
+    for town in &mut world.towns {
+        if town.blockaded_by == Some(old_top) {
+            town.blockaded_by = Some(new_top);
+        }
     }
     for truce in &mut world.truces {
         if truce.realm_a == old_top {
@@ -1334,6 +1397,36 @@ fn remap_top_realm_references(world: &mut SimWorld, old_top: TitleId, new_top: T
         if ship.realm_id == Some(old_top) {
             ship.realm_id = Some(new_top);
         }
+    }
+    let old_fealty: Vec<(TownId, u32)> = world
+        .town_locks
+        .town_fealty_lock_until
+        .iter()
+        .filter_map(|(&(tid, lid), &u)| if lid == old_top { Some((tid, u)) } else { None })
+        .collect();
+    for (tid, until) in old_fealty {
+        world.town_locks.town_fealty_lock_until.remove(&(tid, old_top));
+        world
+            .town_locks
+            .town_fealty_lock_until
+            .entry((tid, new_top))
+            .and_modify(|e| *e = (*e).max(until))
+            .or_insert(until);
+    }
+    let old_truces: Vec<(TownId, u32)> = world
+        .town_locks
+        .town_truce_until
+        .iter()
+        .filter_map(|(&(tid, lid), &u)| if lid == old_top { Some((tid, u)) } else { None })
+        .collect();
+    for (tid, until) in old_truces {
+        world.town_locks.town_truce_until.remove(&(tid, old_top));
+        world
+            .town_locks
+            .town_truce_until
+            .entry((tid, new_top))
+            .and_modify(|e| *e = (*e).max(until))
+            .or_insert(until);
     }
 }
 
@@ -1898,15 +1991,13 @@ pub fn ensure_regent_for_title(world: &mut SimWorld, title_id: TitleId) {
     // Pick best adult Regent: surviving parent -> councillor -> adult relative -> capital notable
     let mut candidate: Option<PersonId> = None;
     if let Some(hp) = world.person(hid) {
-        for parent_opt in [hp.mother, hp.father] {
-            if let Some(pid) = parent_opt {
-                if world
-                    .person(pid)
-                    .is_some_and(|p| p.alive && p.age >= 16 && !crate::people::is_imprisoned(world, pid))
-                {
-                    candidate = Some(pid);
-                    break;
-                }
+        for pid in [hp.mother, hp.father].into_iter().flatten() {
+            if world
+                .person(pid)
+                .is_some_and(|p| p.alive && p.age >= 16 && !crate::people::is_imprisoned(world, pid))
+            {
+                candidate = Some(pid);
+                break;
             }
         }
     }
@@ -1991,9 +2082,15 @@ fn sync_title_contract_and_parent(world: &mut SimWorld, title_id: TitleId) {
     }
 
     if title_id == top_id {
+        let had_stale_liege = liege.is_some();
         if let Some(t) = world.title_mut(title_id) {
             t.de_facto_liege = None;
             t.vassal_contract = None;
+        }
+        if had_stale_liege {
+            for tid in subordinate_towns(world, title_id) {
+                world.town_locks.crushed_rebellion_until.remove(&tid);
+            }
         }
         return;
     }
@@ -2103,8 +2200,51 @@ pub fn reconcile_all_titles(world: &mut SimWorld) {
                 }
             }
             if invalid {
-                world.titles[idx].de_facto_liege = None;
-                world.titles[idx].vassal_contract = None;
+                // If an intermediate liege dissolved, reparent upward to its nearest living higher-tier liege
+                // (or an active fealty-locked crown) instead of accidentally making a locked vassal independent!
+                let mut reparent: Option<TitleId> = None;
+                let mut cur = world.title(liege_id).and_then(|lt| lt.de_facto_liege);
+                for _ in 0..6 {
+                    let Some(cid) = cur else { break };
+                    if cid != tid
+                        && world
+                            .title(cid)
+                            .is_some_and(|t| t.dissolved_year.is_none() && t.tier > my_tier)
+                    {
+                        reparent = Some(cid);
+                        break;
+                    }
+                    cur = world.title(cid).and_then(|t| t.de_facto_liege);
+                }
+                if reparent.is_none() {
+                    if let Some(town_id) = world.titles[idx].town_id {
+                        reparent = world
+                            .town_locks
+                            .town_fealty_lock_until
+                            .iter()
+                            .find_map(|(&(lt, lid), &until)| {
+                                if lt == town_id
+                                    && until > year
+                                    && lid != tid
+                                    && world.title(lid).is_some_and(|t| {
+                                        t.dissolved_year.is_none() && t.tier > my_tier
+                                    })
+                                {
+                                    Some(lid)
+                                } else {
+                                    None
+                                }
+                            });
+                    }
+                }
+                world.titles[idx].de_facto_liege = reparent;
+                if reparent.is_none() {
+                    world.titles[idx].vassal_contract = None;
+                    // Former liege dissolved with no living superior: clear obsolete rebellion lockdown on all subordinate towns!
+                    for town_id in subordinate_towns(world, tid) {
+                        world.town_locks.crushed_rebellion_until.remove(&town_id);
+                    }
+                }
             }
         }
     }
@@ -2167,11 +2307,14 @@ pub fn reconcile_all_titles(world: &mut SimWorld) {
         }
     }
 
-    // 6. Enforce Crown Domain vs Vassal mutual exclusivity & update peak_towns/regencies
+    // 6. Enforce Crown Domain vs Vassal mutual exclusivity & update capital_town/peak_towns/regencies
     for idx in 0..world.titles.len() {
         let tid = TitleId(idx as u32);
         sync_title_contract_and_parent(world, tid);
         if world.titles[idx].dissolved_year.is_none() {
+            if world.titles[idx].tier > TitleTier::Barony {
+                world.titles[idx].capital_town = realm_capital_town(world, tid);
+            }
             ensure_regent_for_title(world, tid);
             let sub_count = subordinate_towns(world, tid).len() as u16;
             if sub_count > world.titles[idx].peak_towns {
@@ -2235,8 +2378,13 @@ pub fn reconcile_all_titles(world: &mut SimWorld) {
                 crate::people::promote_to_ruler_or_noble(world, pid, desired);
             }
         } else if matches!(cur_role, SocialRole::Ruler { .. }) {
-            let has_prop = !world.people[idx].owned_properties.is_empty();
-            world.people[idx].role = if has_prop {
+            let has_estate = world.people[idx].owned_properties.iter().any(|&prid| {
+                world
+                    .properties
+                    .get(prid.index())
+                    .is_some_and(|pr| pr.is_noble_estate)
+            });
+            world.people[idx].role = if has_estate {
                 SocialRole::LandedNoble { house }
             } else {
                 SocialRole::ImpoverishedGentry { house }
@@ -2603,6 +2751,196 @@ pub fn step_year_titles(world: &mut SimWorld) {
         // Skip AI structural grants if inhabited player is ruling this realm
         let is_player = world.inhabited_person == Some(holder_id);
 
+        // Capital Gravity: Kingdom & Empire capitals grow in development, empower resident Scholars,
+        // and visibly attract skilled Scholars & Master Traders from subordinate realm towns!
+        let active_tier = world
+            .title(active_realm)
+            .map(|t| t.tier)
+            .unwrap_or(TitleTier::Barony);
+        if active_tier >= TitleTier::Kingdom && town_count >= 2 {
+            if let Some(cap_id) = cap_opt {
+                let (cap_alive, cap_treasury, cap_under_siege, cap_lm, cap_center, cap_scholars, cap_merchants) =
+                    world
+                        .town(cap_id)
+                        .map(|t| {
+                            let mut sch = 0usize;
+                            let mut mer = 0usize;
+                            for &pid in &t.residents {
+                                if let Some(p) = world.person(pid) {
+                                    if p.alive && p.age >= 16 {
+                                        if matches!(
+                                            p.role,
+                                            SocialRole::Burgher {
+                                                craft: crate::types::CraftKind::Scholar,
+                                                ..
+                                            }
+                                        ) {
+                                            sch += 1;
+                                        } else if matches!(
+                                            p.role,
+                                            SocialRole::Burgher {
+                                                craft: crate::types::CraftKind::Merchant,
+                                                ..
+                                            }
+                                        ) {
+                                            mer += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            (t.alive, t.treasury, t.under_siege.is_some(), t.landmass_id, t.center, sch, mer)
+                        })
+                        .unwrap_or((false, 0, true, 0, (1, 1), 0, 0));
+
+                if cap_alive && !cap_under_siege {
+                    // 1. Capital development boost while solvent & peaceful + Scholar court research!
+                    if let Some(ct) = world.town_mut(cap_id) {
+                        if !at_war && cap_solvent && ct.development < 100 {
+                            let boost = if active_tier == TitleTier::Empire { 2 } else { 1 };
+                            ct.development = ct.development.saturating_add(boost).min(100);
+                        }
+                        if cap_scholars > 0 {
+                            let target_tech = ct.active_research_focus.or_else(|| {
+                                TechId::ALL
+                                    .iter()
+                                    .copied()
+                                    .find(|tech| !ct.known_techs.contains(tech) && tech.era() <= ct.era)
+                            });
+                            if let Some(tech) = target_tech {
+                                let gain = ((cap_scholars as u16) * 40).min(160);
+                                let entry = ct.tech_progress.entry(tech).or_insert(0);
+                                *entry = (*entry).saturating_add(gain).min(tech.cost());
+                            }
+                        }
+                    }
+
+                    // 2. Attract a skilled Scholar or Master Trader from a subordinate town (with 15g patronage!)
+                    if cap_treasury >= 120 && (cap_scholars < 3 || cap_merchants < 4) {
+                        let want_scholar = cap_scholars < 3;
+                        let candidate = towns.iter().copied().filter(|&tid| tid != cap_id).find_map(|src_tid| {
+                            let src_t = world.town(src_tid)?;
+                            if !src_t.alive || src_t.under_siege.is_some() || src_t.residents.len() < 12 {
+                                return None;
+                            }
+                            let pick = src_t.residents.iter().copied().find(|&pid| {
+                                Some(pid) != world.inhabited_person
+                                    && !is_sitting_ruler(world, pid)
+                                    && world.person(pid).is_some_and(|p| {
+                                        p.alive
+                                            && (18..=52).contains(&p.age)
+                                            && !p.occupation_locked
+                                            && p.exiled_from != Some(cap_id)
+                                            && matches!(p.activity, ActivityMode::InTown { .. })
+                                            && !matches!(p.role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. })
+                                            && if want_scholar {
+                                                p.skills.scholarship >= 38
+                                                    || matches!(
+                                                        p.role,
+                                                        SocialRole::Burgher {
+                                                            craft: crate::types::CraftKind::Scholar,
+                                                            ..
+                                                        }
+                                                    )
+                                            } else {
+                                                p.skills.trading >= 42
+                                                    || matches!(
+                                                        p.role,
+                                                        SocialRole::Burgher {
+                                                            craft: crate::types::CraftKind::Merchant,
+                                                            ..
+                                                        }
+                                                    )
+                                            }
+                                    })
+                            })?;
+                            Some((src_tid, src_t.landmass_id, src_t.center, src_t.name.clone(), pick))
+                        });
+
+                        if let Some((src_tid, src_lm, src_center, src_name, migrant)) = candidate {
+                            let stipend = crate::economy::transfer_person_town_gold(world, migrant, cap_id, 15, false);
+                            if let Some(st) = world.town_mut(src_tid) {
+                                st.residents.retain(|&id| id != migrant);
+                            }
+                            for prop in &mut world.properties {
+                                if prop.town_id == src_tid {
+                                    prop.tenants.retain(|&id| id != migrant);
+                                    prop.apprentices.retain(|&id| id != migrant);
+                                }
+                            }
+                            if let Some(mp) = world.person_mut(migrant) {
+                                mp.home_property = None;
+                            }
+                            if let Some(ct) = world.town_mut(cap_id) {
+                                if !ct.residents.contains(&migrant) {
+                                    ct.residents.push(migrant);
+                                }
+                            }
+                            let same_lm = cap_lm != 0 && cap_lm == src_lm;
+                            let walk_path = if same_lm {
+                                crate::topology::find_land_route(world, src_center, cap_center)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            if let Some(mp) = world.person_mut(migrant) {
+                                mp.home_town = cap_id;
+                                mp.role = SocialRole::Burgher {
+                                    craft: if want_scholar {
+                                        crate::types::CraftKind::Scholar
+                                    } else {
+                                        crate::types::CraftKind::Merchant
+                                    },
+                                    rank: crate::types::BurgherRank::Master,
+                                };
+                                if same_lm && !walk_path.is_empty() {
+                                    mp.carrying = crate::types::CarryKind::Scroll;
+                                    mp.activity = ActivityMode::InFieldMission {
+                                        mission: crate::types::FieldMission {
+                                            kind: crate::types::FieldMissionKind::DiplomaticEnvoy,
+                                            origin_town: cap_id,
+                                            target_tile: cap_center,
+                                            rations_days: 30,
+                                            camped_tonight: false,
+                                            sponsor_id: Some(holder_id),
+                                            returning_home: true,
+                                            path: walk_path,
+                                            discovered_towns: Vec::new(),
+                                        },
+                                    };
+                                    world.field_cache_synced_day = None;
+                                } else {
+                                    mp.prev_tile = mp.tile;
+                                    mp.tile = cap_center;
+                                }
+                            }
+                            let cap_name = world.town(cap_id).map(|t| t.name.clone()).unwrap_or_default();
+                            let role_word = if want_scholar { "Scholar" } else { "Master Trader" };
+                            crate::chronicle::log_chronicle(
+                                world,
+                                ChronicleCategory::Economy,
+                                false,
+                                format!(
+                                    "{} {} moved from {} to the court of {}",
+                                    role_word,
+                                    world.full_name(migrant),
+                                    src_name,
+                                    cap_name
+                                ),
+                                format!(
+                                    "Royal patronage ({}g) drew talent to the realm capital.",
+                                    stipend
+                                ),
+                                Some(cap_id),
+                                Some(cap_center),
+                                vec![migrant, holder_id],
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         // AI Organic Domain Limit management & `Grant Title`
         if !is_player && world.person(holder_id).is_some_and(|p| p.age >= 16) {
             ai_manage_domain_and_feudal_tiers(world, active_realm, holder_id);
@@ -2638,7 +2976,8 @@ pub fn step_year_titles(world: &mut SimWorld) {
                         .unwrap_or_else(|| {
                             world.title(emp_id).map(|t| t.name.clone()).unwrap_or_default()
                         });
-                    let emp_name = format_title_name(TitleTier::Empire, rt.government, &base);
+                    let raw_emp_name = format_title_name(TitleTier::Empire, rt.government, &base);
+                    let emp_name = ensure_unique_realm_name(world, &raw_emp_name, Some(emp_id));
                     if let Some(et) = world.title_mut(emp_id) {
                         et.name = emp_name.clone();
                         et.de_jure_cemented = true;
@@ -2695,6 +3034,73 @@ pub fn step_year_titles(world: &mut SimWorld) {
         } else if !already_cemented && latest_town_count < EMPIRE_CEMENT_MIN_TOWNS {
             if let Some(mt) = world.title_mut(active_realm) {
                 mt.golden_age_years = mt.golden_age_years.saturating_sub(2);
+            }
+        }
+    }
+
+    // 4. Multi-tier Vassal Chain Delegation: AI Vassal Dukes & Vassal Kings over Domain Limit
+    //    grant surplus non-capital Baronies to loyal sub-vassals beneath their Duchy/Kingdom!
+    let sub_lieges: Vec<(TitleId, PersonId)> = world
+        .titles
+        .iter()
+        .filter_map(|t| {
+            if t.dissolved_year.is_some()
+                || t.de_facto_liege.is_none()
+                || !matches!(t.tier, TitleTier::Duchy | TitleTier::Kingdom)
+            {
+                return None;
+            }
+            let holder = t.holder?;
+            if world.inhabited_person == Some(holder) {
+                return None;
+            }
+            let top = top_liege(world, t.id);
+            if world.title(top).and_then(|tt| tt.holder) == Some(holder) {
+                return None;
+            }
+            Some((t.id, holder))
+        })
+        .collect();
+    for (vassal_realm, v_holder) in sub_lieges {
+        if !world.person(v_holder).is_some_and(|p| p.alive && p.age >= 16) {
+            continue;
+        }
+        let limit = domain_limit(world, v_holder);
+        let mut held_here: Vec<TitleId> = domain_baronies(world, v_holder)
+            .into_iter()
+            .filter(|&bid| world.title(bid).and_then(|b| b.de_facto_liege) == Some(vassal_realm))
+            .collect();
+        if held_here.len() <= limit {
+            continue;
+        }
+        let v_cap = realm_capital_town(world, vassal_realm);
+        held_here.retain(|&bid| world.title(bid).and_then(|b| b.town_id) != v_cap);
+        let top_realm = top_liege(world, vassal_realm);
+        let excess = held_here.len().min(domain_baronies(world, v_holder).len().saturating_sub(limit));
+        for bid in held_here.into_iter().take(excess) {
+            let town_id = world.title(bid).and_then(|b| b.town_id);
+            if let Some(recipient) = pick_loyal_recipient(world, v_holder, top_realm, town_id) {
+                if grant_title(world, bid, recipient).is_ok() {
+                    if let Some(bt) = world.title_mut(bid) {
+                        bt.fealty_sworn_year = Some(year);
+                    }
+                    if let Some(tid) = town_id {
+                        world.town_locks.stamp_fealty_lock(
+                            tid,
+                            top_realm,
+                            year,
+                            crate::types::TOWN_FEALTY_LOCK_YEARS,
+                        );
+                    }
+                    crate::people::add_opinion_modifier(
+                        world,
+                        recipient,
+                        v_holder,
+                        "Granted me a vassal holding".to_string(),
+                        35,
+                        Some(20),
+                    );
+                }
             }
         }
     }

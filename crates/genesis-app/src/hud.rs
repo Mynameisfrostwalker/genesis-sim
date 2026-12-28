@@ -218,8 +218,8 @@ pub fn draw_top_bar(app: &mut GenesisApp, ctx: &egui::Context) {
             });
         });
 
-    // Auto-slow filter popover cleanly anchored below Top Bar
-    if app.show_auto_slow_popover {
+    // Auto-slow filter popover cleanly anchored below Top Bar (auto-hidden when modals open!)
+    if app.show_auto_slow_popover && !app.is_modal_blocking_overlays() {
         egui::Area::new(egui::Id::new("auto_slow_popover"))
             .order(Order::Foreground)
             .fixed_pos(Pos2::new((screen_w * 0.42).max(160.0), 38.0))
@@ -475,7 +475,8 @@ fn draw_chronicle_ticker(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rect
 
     let line_count = if app.ticker_expanded { 10 } else { 3 };
     let recent: Vec<_> = app.world.chronicle.iter().rev().take(line_count).cloned().collect();
-    let mut jump_target: Option<(Option<genesis_sim::TownId>, Option<(u16, u16)>, String)> = None;
+    type JumpTarget = (Option<genesis_sim::TownId>, Option<(u16, u16)>, String);
+    let mut jump_target: Option<JumpTarget> = None;
     let mut toggle_expand = false;
     let mut open_full_log = false;
 
@@ -779,7 +780,7 @@ fn draw_bottom_left_panel(app: &mut GenesisApp, ctx: &egui::Context, _canvas: Re
                                         let target = f.holy_site_town.or_else(|| {
                                             app.world.towns.iter().find(|t| t.alive && t.faith_id == Some(f.id)).map(|t| t.id)
                                         });
-                                        if legend_swatch_clickable(ui, theme::palette_color32(f.color_idx), &f.name) {
+                                        if legend_swatch_clickable(ui, theme::faith_color32(f.color_idx), &f.name) {
                                             jump_town = target;
                                         }
                                     }
@@ -794,7 +795,7 @@ fn draw_bottom_left_panel(app: &mut GenesisApp, ctx: &egui::Context, _canvas: Re
                                 legend_swatch(ui, theme::GOLD, "Gold line: land route (caravans)");
                                 legend_swatch(ui, theme::MYTHIC_CYAN, "Cyan line: sea route (merchant ships)");
                                 let mut hubs: Vec<_> = app.world.towns.iter().filter(|t| t.alive).collect();
-                                hubs.sort_by(|a, b| b.economy.score.cmp(&a.economy.score));
+                                hubs.sort_by_key(|a| std::cmp::Reverse(a.economy.score));
                                 for t in hubs.into_iter().take(2) {
                                     if legend_swatch_clickable(ui, rgb(genesis_art::economy_heat_rgb(t.economy.score)), &format!("Hub: {} ({})", t.name, t.economy.score)) {
                                         jump_town = Some(t.id);
@@ -813,7 +814,7 @@ fn draw_bottom_left_panel(app: &mut GenesisApp, ctx: &egui::Context, _canvas: Re
                                     .iter()
                                     .filter(|t| t.alive && (t.unrest >= 30 || t.in_riot || t.in_revolt || t.under_siege.is_some() || t.plague_id.is_some()))
                                     .collect();
-                                crisis.sort_by(|a, b| b.unrest.cmp(&a.unrest));
+                                crisis.sort_by_key(|a| std::cmp::Reverse(a.unrest));
                                 for t in crisis.into_iter().take(2) {
                                     let display_unrest = if t.in_riot || t.in_revolt || t.under_siege.is_some() { t.unrest.max(70) } else { t.unrest };
                                     let col = rgb(genesis_art::unrest_heat_rgb(display_unrest, t.plague_id.is_some()));
@@ -859,22 +860,72 @@ fn draw_bottom_left_panel(app: &mut GenesisApp, ctx: &egui::Context, _canvas: Re
                     });
 
                 if app.show_minimap {
-                    ui.add_space(4.0);
-                    // Re-render & re-upload base minimap ONLY when map data actually changes (zero 60 FPS flicker!)
+                    ui.add_space(3.0);
+                    let world_w = app.world.width.max(1) as f32;
+                    let world_h = app.world.height.max(1) as f32;
+                    let max_mm_zoom = (world_w / 140.0).clamp(1.0, 14.0);
+                    app.minimap_zoom = app.minimap_zoom.clamp(1.0, max_mm_zoom);
+
+                    // Minimap Zoom controls (- / + / Fit World)
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let span_pct = (100.0 / app.minimap_zoom).round() as u32;
+                        ui.label(
+                            RichText::new(if app.minimap_zoom <= 1.02 {
+                                "Map: Full World".to_string()
+                            } else {
+                                format!("Map: {:.1}x ({}%)", app.minimap_zoom, span_pct)
+                            })
+                            .color(theme::TEXT_MUTED)
+                            .size(10.0),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Fit").on_hover_text("Zoom minimap out to full world").clicked() {
+                                app.minimap_zoom = 1.0;
+                            }
+                            if ui.small_button("+").on_hover_text("Zoom minimap in").clicked() {
+                                app.minimap_zoom = (app.minimap_zoom * 1.45).clamp(1.0, max_mm_zoom);
+                            }
+                            if ui.small_button("-").on_hover_text("Zoom minimap out").clicked() {
+                                app.minimap_zoom = (app.minimap_zoom / 1.45).clamp(1.0, max_mm_zoom);
+                            }
+                        });
+                    });
+
+                    // Compute minimap viewing window in world tiles (centered on camera, clamped inside world!)
+                    let mm_view_w = (world_w / app.minimap_zoom).clamp(1.0, world_w);
+                    let mm_view_h = (world_h / app.minimap_zoom).clamp(1.0, world_h);
+                    let mm_x0 = (app.cam.center_x - mm_view_w * 0.5).clamp(0.0, (world_w - mm_view_w).max(0.0));
+                    let mm_y0 = (app.cam.center_y - mm_view_h * 0.5).clamp(0.0, (world_h - mm_view_h).max(0.0));
+
+                    let qx = (mm_x0 * 0.5).round() as i32;
+                    let qy = (mm_y0 * 0.5).round() as i32;
+                    let qz = (app.minimap_zoom * 20.0).round() as u16;
                     let cache_key = (
                         app.opts.map_mode,
                         app.world.clock.season as u8,
                         app.world.clock.total_days,
                         app.world.topology.topology_version,
                         app.world.living_town_count(),
+                        qx,
+                        qy,
+                        qz,
                     );
                     if app.minimap_tex.is_none() || app.minimap_cache_key != Some(cache_key) {
-                        let mm_buf = app.art.render_minimap_base(
-                            &app.world,
-                            app.opts.map_mode,
-                            minimap_w,
-                            minimap_h,
-                        );
+                        let mm_buf = if app.minimap_zoom <= 1.02 {
+                            app.art.render_minimap_base(&app.world, app.opts.map_mode, minimap_w, minimap_h)
+                        } else {
+                            app.art.render_minimap_base_region(
+                                &app.world,
+                                app.opts.map_mode,
+                                mm_x0,
+                                mm_y0,
+                                mm_view_w,
+                                mm_view_h,
+                                minimap_w,
+                                minimap_h,
+                            )
+                        };
                         let mm_img = rgba_to_color_image(&mm_buf);
                         match &mut app.minimap_tex {
                             Some(handle) => handle.set(mm_img, TextureOptions::NEAREST),
@@ -893,6 +944,13 @@ fn draw_bottom_left_panel(app: &mut GenesisApp, ctx: &egui::Context, _canvas: Re
                         Vec2::new(minimap_w as f32, minimap_h as f32),
                         Sense::click_and_drag(),
                     );
+                    if resp.hovered() {
+                        let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                        if scroll_y.abs() > 0.1 {
+                            let factor = (1.0 + scroll_y * 0.002).clamp(0.75, 1.35);
+                            app.minimap_zoom = (app.minimap_zoom * factor).clamp(1.0, max_mm_zoom);
+                        }
+                    }
                     if let Some(tex) = &app.minimap_tex {
                         ui.painter().image(
                             tex.id(),
@@ -902,17 +960,15 @@ fn draw_bottom_left_panel(app: &mut GenesisApp, ctx: &egui::Context, _canvas: Re
                         );
                     }
 
-                    // Crisp 60 FPS camera viewport rectangle painted directly over cached minimap!
+                    // Crisp 60 FPS camera viewport rectangle inside zoomed minimap window!
                     let (vw, vh) = app.last_world_buf_size;
                     let tile_px = (crate::app::TILE_BASE_PX * app.cam.zoom).max(0.001);
                     let half_tiles_w = (vw as f32 * 0.5) / tile_px;
                     let half_tiles_h = (vh as f32 * 0.5) / tile_px;
-                    let world_w = app.world.width.max(1) as f32;
-                    let world_h = app.world.height.max(1) as f32;
-                    let x0 = ((app.cam.center_x - half_tiles_w) / world_w).clamp(0.0, 1.0);
-                    let y0 = ((app.cam.center_y - half_tiles_h) / world_h).clamp(0.0, 1.0);
-                    let x1 = ((app.cam.center_x + half_tiles_w) / world_w).clamp(0.0, 1.0);
-                    let y1 = ((app.cam.center_y + half_tiles_h) / world_h).clamp(0.0, 1.0);
+                    let x0 = ((app.cam.center_x - half_tiles_w - mm_x0) / mm_view_w).clamp(0.0, 1.0);
+                    let y0 = ((app.cam.center_y - half_tiles_h - mm_y0) / mm_view_h).clamp(0.0, 1.0);
+                    let x1 = ((app.cam.center_x + half_tiles_w - mm_x0) / mm_view_w).clamp(0.0, 1.0);
+                    let y1 = ((app.cam.center_y + half_tiles_h - mm_y0) / mm_view_h).clamp(0.0, 1.0);
                     let cam_rect = Rect::from_min_max(
                         Pos2::new(rect.min.x + x0 * rect.width(), rect.min.y + y0 * rect.height()),
                         Pos2::new(rect.min.x + x1 * rect.width(), rect.min.y + y1 * rect.height()),
@@ -931,33 +987,35 @@ fn draw_bottom_left_panel(app: &mut GenesisApp, ctx: &egui::Context, _canvas: Re
                         StrokeKind::Inside,
                     );
 
-                    // Pulsing gold pin overlay on the Minimap matching Chronicle jump!
+                    // Pulsing gold pin overlay inside the current minimap window
                     if let Some(pin) = &app.map_pin {
-                        let nx = (pin.tile.0 as f32 + 0.5) / world_w;
-                        let ny = (pin.tile.1 as f32 + 0.5) / world_h;
-                        let p_pos = Pos2::new(
-                            rect.min.x + nx * rect.width(),
-                            rect.min.y + ny * rect.height(),
-                        );
-                        let pulse = ((app.elapsed_secs() - pin.created_at) as f32 * 2.4).fract();
-                        let ring_r = 3.0 + pulse * 10.0;
-                        let alpha = ((1.0 - pulse) * 240.0) as u8;
-                        ui.painter().circle_stroke(
-                            p_pos,
-                            ring_r,
-                            Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(240, 202, 108, alpha)),
-                        );
-                        ui.painter().circle_filled(p_pos, 2.8, theme::GOLD_BRIGHT);
+                        let nx = (pin.tile.0 as f32 + 0.5 - mm_x0) / mm_view_w;
+                        let ny = (pin.tile.1 as f32 + 0.5 - mm_y0) / mm_view_h;
+                        if (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) {
+                            let p_pos = Pos2::new(
+                                rect.min.x + nx * rect.width(),
+                                rect.min.y + ny * rect.height(),
+                            );
+                            let pulse = ((app.elapsed_secs() - pin.created_at) as f32 * 2.4).fract();
+                            let ring_r = 3.0 + pulse * 10.0;
+                            let alpha = ((1.0 - pulse) * 240.0) as u8;
+                            ui.painter().circle_stroke(
+                                p_pos,
+                                ring_r,
+                                Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(240, 202, 108, alpha)),
+                            );
+                            ui.painter().circle_filled(p_pos, 2.8, theme::GOLD_BRIGHT);
+                        }
                     }
 
-                    // Click or drag inside minimap to pan world camera directly
+                    // Click or drag inside minimap to pan world camera within the active minimap window
                     if resp.clicked() || resp.dragged() {
                         if let Some(pos) = resp.interact_pointer_pos() {
                             let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
                             let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
                             app.follow_person = None;
-                            app.cam.center_x = nx * app.world.width as f32;
-                            app.cam.center_y = ny * app.world.height as f32;
+                            app.cam.center_x = mm_x0 + nx * mm_view_w;
+                            app.cam.center_y = mm_y0 + ny * mm_view_h;
                             app.clamp_camera();
                         }
                     }
@@ -1086,6 +1144,7 @@ fn draw_bottom_action_bar(app: &mut GenesisApp, ctx: &egui::Context, canvas: Rec
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::WarAndPeace);
                                 }
                                 if role_btn(ui, "Taxes & Laws", false, "Adjust Realm Taxation, Levies, Crown Authority, Succession Law, and Quarantine.", &mut hovered_tooltip) {
+                                    app.target_picker_state.synced_laws_realm = None;
                                     app.active_modal = ActiveModal::TargetPicker(TargetPickerKind::RealmLaws);
                                 }
                                 if role_btn_gated(ui, "Vassal Charter", false, "Grant Duchies or Vassal Kingdoms and manage feudal obligations.", gate(genesis_sim::InhabitGateAction::VassalCharter), &mut hovered_tooltip) {
@@ -1423,7 +1482,10 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
     let (Some((tx, ty)), Some(cursor)) = (app.opts.hovered_tile, app.hovered_screen_pos) else {
         return;
     };
-    if app.legend_rect.is_some_and(|r| r.contains(cursor)) {
+    if app.legend_rect.is_some_and(|r| r.contains(cursor))
+        || app.hud_exclusion_rects().iter().any(|r| r.contains(cursor))
+        || cursor.y >= canvas.max.y - 58.0
+    {
         return;
     }
     if !app.world.in_bounds(tx as i32, ty as i32) {
@@ -1446,16 +1508,46 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
             if let Some(c) = active_caravan {
                 let origin = app.world.town(c.origin_town).map(|t| t.name.as_str()).unwrap_or("Origin");
                 let target = app.world.town(c.target_town).map(|t| t.name.as_str()).unwrap_or("Destination");
-                heading = format!("{} - Merchant Caravan", app.world.full_name(pid));
-                lines.push((format!("Route: {} -> {}", origin, target), theme::GOLD));
-                if c.returning && c.amount == 0 {
+                let leg = if c.returning { "Returning Home" } else { "Outbound" };
+                let mount_tag = if c.mounted { " [Mounted]" } else { "" };
+                let escort_tag = if c.escort_guards > 0 {
+                    format!(" [Escort: {}]", c.escort_guards)
+                } else {
+                    String::new()
+                };
+                let smug_tag = if c.is_smuggler { " [SMUGGLER +65%]" } else { "" };
+                heading = format!("{} - Caravan ({}){}{}{}", app.world.full_name(pid), leg, mount_tag, escort_tag, smug_tag);
+                if c.returning {
+                    lines.push((format!("Returning: {} -> {}", target, origin), theme::GOLD));
+                    let sold_txt = match c.sold_good {
+                        Some(sg) if c.sold_amount > 0 => {
+                            if c.return_cargo_cost > 0 {
+                                format!(
+                                    "Sold {} {} (+{}g) | Bought {} {} (-{}g)",
+                                    c.sold_amount, sg.label(), c.profit_earned,
+                                    c.amount, c.good.label(), c.return_cargo_cost
+                                )
+                            } else {
+                                format!("Sold {} {} (+{}g)", c.sold_amount, sg.label(), c.profit_earned)
+                            }
+                        }
+                        _ => format!("Carrying {}g trade earnings", c.gold_carried),
+                    };
+                    lines.push((sold_txt, theme::GOOD_GREEN));
                     lines.push((
-                        format!("Returning home with {}g trade profit", c.gold_carried),
+                        format!(
+                            "Purse: {}g ({}g adv, -{}g tolls/losses) | Splits on arrival",
+                            c.gold_carried, c.starting_purse, c.tolls_and_losses
+                        ),
                         theme::TEXT_PRIMARY,
                     ));
                 } else {
+                    lines.push((format!("Route: {} -> {}", origin, target), theme::GOLD));
                     lines.push((
-                        format!("Cargo: {} {} | Purse: {}g", c.amount, c.good.label(), c.gold_carried),
+                        format!(
+                            "Cargo: {} {} | Purse: {}g ({}g adv, -{}g tolls)",
+                            c.amount, c.good.label(), c.gold_carried, c.starting_purse, c.tolls_and_losses
+                        ),
                         theme::TEXT_PRIMARY,
                     ));
                 }
@@ -1483,8 +1575,54 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                     genesis_sim::CarryKind::Scroll => " | Carrying dispatch",
                     genesis_sim::CarryKind::Torch => " | Torch",
                 };
-                heading = format!("{} | {} (Age {})", app.world.full_name(pid), role, p.age);
-                lines.push((format!("{}{}", act, carry_str), theme::TEXT_PRIMARY));
+                let nomad_band = app
+                    .world
+                    .wanderer_bands
+                    .iter()
+                    .find(|b| b.is_nomadic && b.founded_town.is_none() && b.members.contains(&pid));
+                let mounted_tag = if p.cooldowns.contains_key("mounted_steed") {
+                    " [Mounted]"
+                } else {
+                    ""
+                };
+                let escort_tag = if p.cooldowns.contains_key("hired_escort") {
+                    " [Escorted]"
+                } else {
+                    ""
+                };
+                heading = format!(
+                    "{} | {} (Age {}){}{}",
+                    app.world.full_name(pid),
+                    role,
+                    p.age,
+                    mounted_tag,
+                    escort_tag
+                );
+                if nomad_band.is_some() {
+                    lines.push((
+                        "Nomadic Band (tracking wild game & frontier raids)".to_string(),
+                        theme::WARN_AMBER,
+                    ));
+                } else {
+                    lines.push((format!("{}{}", act, carry_str), theme::TEXT_PRIMARY));
+                }
+                if let Some(&(m_tech, m_dest)) = app.world.economy_ledger.scholar_manuscripts.get(&pid) {
+                    let dname = app.world.town(m_dest).map(|t| t.name.as_str()).unwrap_or("destination");
+                    lines.push((
+                        format!("Carrying {} manuscript -> {}", m_tech.label(), dname),
+                        theme::MYTHIC_CYAN,
+                    ));
+                }
+                if let genesis_sim::ActivityMode::InFieldMission { mission } = &p.activity {
+                    let (r_txt, r_col) = if mission.rations_days == 0 {
+                        ("Rations: 0d (Starving / Exposure risk!)".to_string(), theme::BAD_RED)
+                    } else if mission.rations_days <= 4 {
+                        (format!("Rations: {}d (Low — foraging/seeking town)", mission.rations_days), theme::WARN_AMBER)
+                    } else {
+                        (format!("Rations: {}d{}", mission.rations_days, if mission.camped_tonight { " | Camped" } else { "" }), theme::GOOD_GREEN)
+                    };
+                    lines.push((r_txt, r_col));
+                }
                 lines.push((
                     format!(
                         "Needs: Food {}% Water {}% Rest {}% Company {}% Health {} | {}g",
@@ -1507,17 +1645,46 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                 .unwrap_or_else(|| "Merchant".to_string());
             let origin = app.world.town(c.origin_town).map(|t| t.name.as_str()).unwrap_or("Origin");
             let target = app.world.town(c.target_town).map(|t| t.name.as_str()).unwrap_or("Destination");
-            let leg = if c.returning { "Returning home" } else { "Outbound" };
-            heading = format!("{} - Caravan ({})", trader, leg);
-            lines.push((format!("Route: {} -> {}", origin, target), theme::GOLD));
-            if c.returning && c.amount == 0 {
+            let leg = if c.returning { "Returning Home" } else { "Outbound" };
+            let mount_tag = if c.mounted { " [Mounted]" } else { "" };
+            let escort_tag = if c.escort_guards > 0 {
+                format!(" [Escort: {}]", c.escort_guards)
+            } else {
+                String::new()
+            };
+            let smug_tag = if c.is_smuggler { " [SMUGGLER +65%]" } else { "" };
+            heading = format!("{} - Caravan ({}){}{}{}", trader, leg, mount_tag, escort_tag, smug_tag);
+            if c.returning {
+                lines.push((format!("Returning: {} -> {}", target, origin), theme::GOLD));
+                let sold_txt = match c.sold_good {
+                    Some(sg) if c.sold_amount > 0 => {
+                        if c.return_cargo_cost > 0 {
+                            format!(
+                                "Sold {} {} (+{}g) | Bought {} {} (-{}g)",
+                                c.sold_amount, sg.label(), c.profit_earned,
+                                c.amount, c.good.label(), c.return_cargo_cost
+                            )
+                        } else {
+                            format!("Sold {} {} (+{}g)", c.sold_amount, sg.label(), c.profit_earned)
+                        }
+                    }
+                    _ => format!("Carrying {}g trade earnings", c.gold_carried),
+                };
+                lines.push((sold_txt, theme::GOOD_GREEN));
                 lines.push((
-                    format!("Returning home with {}g trade profit", c.gold_carried),
+                    format!(
+                        "Purse: {}g ({}g adv, -{}g tolls/losses) | Splits on arrival",
+                        c.gold_carried, c.starting_purse, c.tolls_and_losses
+                    ),
                     theme::TEXT_PRIMARY,
                 ));
             } else {
+                lines.push((format!("Route: {} -> {}", origin, target), theme::GOLD));
                 lines.push((
-                    format!("Cargo: {} {} | Purse: {}g", c.amount, c.good.label(), c.gold_carried),
+                    format!(
+                        "Cargo: {} {} | Purse: {}g ({}g adv, -{}g tolls)",
+                        c.amount, c.good.label(), c.gold_carried, c.starting_purse, c.tolls_and_losses
+                    ),
                     theme::TEXT_PRIMARY,
                 ));
             }
@@ -1536,9 +1703,24 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                 .unwrap_or_else(|| "Captain".to_string());
             heading = format!("{} Host ({} soldiers)", rname, a.soldiers.len());
             lines.push((
-                format!("Commander: {} | Gear: {}", cmdr, a.gear_tier.short_label()),
+                format!(
+                    "Commander: {} | Gear: {} | Inf {} / Cav {} / Arch {}",
+                    cmdr,
+                    a.gear_tier.short_label(),
+                    a.composition.infantry,
+                    a.composition.cavalry,
+                    a.composition.archers_marines
+                ),
                 theme::TEXT_PRIMARY,
             ));
+            if a.engaged_with.is_some() {
+                let ph_lbl = match a.battle_phase {
+                    1 => "Phase 1/3: Skirmish",
+                    2 => "Phase 2/3: Main Clash",
+                    _ => "Phase 3/3: Rout & Pursuit",
+                };
+                lines.push((format!("IN BATTLE ({})", ph_lbl), theme::BAD_RED));
+            }
             lines.push((
                 format!("Morale: {}% | Rations: {}d", a.morale, a.rations_days),
                 theme::TEXT_MUTED,
@@ -1683,6 +1865,16 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                             Some(format!("Freehold: {}", app.world.full_name(oid)))
                         })
                         .unwrap_or_else(|| "Town Commons".to_string());
+                    let is_freehold_owner = prop
+                        .and_then(|p| p.owner_id)
+                        .and_then(|oid| app.world.person(oid))
+                        .is_some_and(|o| {
+                            !matches!(
+                                o.role,
+                                genesis_sim::SocialRole::LandedNoble { .. }
+                                    | genesis_sim::SocialRole::Ruler { .. }
+                            )
+                        });
                     let tenant = prop
                         .filter(|p| !p.tenants.is_empty())
                         .map(|p| {
@@ -1693,7 +1885,13 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         })
-                        .unwrap_or_else(|| "Unworked".to_string());
+                        .unwrap_or_else(|| {
+                            if is_freehold_owner {
+                                "Owner-Worked".to_string()
+                            } else {
+                                "Unworked".to_string()
+                            }
+                        });
                     lines.push((format!("Landlord: {} | Tenant: {}", landlord, tenant), theme::TEXT_MUTED));
                     accent = theme::GOOD_GREEN;
                 } else if b.kind == genesis_sim::BuildingKind::Dwelling {
@@ -1725,6 +1923,154 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                         lines.push((format!("Condition {}% | Dwelling in {}", b.condition, town_name), theme::TEXT_MUTED));
                     }
                     accent = theme::GOLD;
+                } else if b.kind == genesis_sim::BuildingKind::TownHall {
+                    if let Some(tw) = app.world.town(b.town_id) {
+                        let top = titles::top_liege(&app.world, tw.barony_title);
+                        let cap_tag = if titles::realm_capital_town(&app.world, top) == Some(tw.id) {
+                            match app.world.title(top).map(|t| t.tier) {
+                                Some(genesis_sim::TitleTier::Empire) => " [Imperial Capital]",
+                                Some(genesis_sim::TitleTier::Kingdom) => " [Royal Capital]",
+                                Some(genesis_sim::TitleTier::Duchy) => " [Ducal Seat]",
+                                _ => "",
+                            }
+                        } else {
+                            ""
+                        };
+                        let river_tag = if tw.port_tile.is_some_and(|(px, py)| {
+                            app.world.tile(px, py).terrain == genesis_sim::TerrainKind::River
+                        }) {
+                            " [River Port]"
+                        } else {
+                            ""
+                        };
+                        heading = format!("{} of {}{}{}", b.kind.tier_label(b.tier), town_name, cap_tag, river_tag);
+                        let mut nobles = 0usize;
+                        let mut burghers = 0usize;
+                        let mut workers = 0usize;
+                        let mut clergy = 0usize;
+                        for &pid in &tw.residents {
+                            if let Some(rp) = app.world.person(pid) {
+                                if rp.alive && rp.age >= 16 {
+                                    match rp.role {
+                                        genesis_sim::SocialRole::Ruler { .. }
+                                        | genesis_sim::SocialRole::LandedNoble { .. } => nobles += 1,
+                                        genesis_sim::SocialRole::Burgher { .. } => burghers += 1,
+                                        genesis_sim::SocialRole::Clergy { .. } => clergy += 1,
+                                        _ => workers += 1,
+                                    }
+                                }
+                            }
+                        }
+                        lines.push((
+                            format!(
+                                "Classes: {} Nobles | {} Burghers | {} Workers | {} Clergy",
+                                nobles, burghers, workers, clergy
+                            ),
+                            theme::TEXT_PRIMARY,
+                        ));
+                        let trib = tw.seasonal_ledger.vassal_tribute;
+                        let trib_note = if trib != 0 {
+                            format!(" | Tribute {:+}g", trib)
+                        } else {
+                            String::new()
+                        };
+                        lines.push((
+                            format!(
+                                "Dev {} | Treasury {}g{} | Econ {} ({})",
+                                tw.development,
+                                tw.treasury,
+                                trib_note,
+                                tw.economy.score,
+                                tw.economy.tier.label()
+                            ),
+                            theme::GOLD,
+                        ));
+                        for fac in app
+                            .world
+                            .factions
+                            .iter()
+                            .filter(|f| f.active && f.target_realm == top)
+                            .take(2)
+                        {
+                            lines.push((
+                                format!(
+                                    "Faction: {} ({}% pwr, {}% discontent)",
+                                    fac.name, fac.power_pct_of_crown, fac.discontent
+                                ),
+                                theme::WARN_AMBER,
+                            ));
+                        }
+                    } else {
+                        heading = format!("{} of {}", b.kind.tier_label(b.tier), town_name);
+                    }
+                    accent = theme::GOLD_BRIGHT;
+                } else if b.kind == genesis_sim::BuildingKind::Library {
+                    heading = format!("{} of {}", b.kind.tier_label(b.tier), town_name);
+                    if let Some(tw) = app.world.town(b.town_id) {
+                        let scholars: Vec<String> = tw
+                            .residents
+                            .iter()
+                            .copied()
+                            .filter(|&pid| {
+                                app.world.person(pid).is_some_and(|p| {
+                                    p.alive
+                                        && matches!(
+                                            p.role,
+                                            genesis_sim::SocialRole::Burgher {
+                                                craft: genesis_sim::CraftKind::Scholar,
+                                                ..
+                                            }
+                                        )
+                                })
+                            })
+                            .take(4)
+                            .map(|pid| app.world.full_name(pid))
+                            .collect();
+                        let study_tech = tw.active_research_focus.or_else(|| {
+                            genesis_sim::TechId::ALL
+                                .iter()
+                                .copied()
+                                .find(|tech| !tw.known_techs.contains(tech) && tech.era() <= tw.era)
+                        });
+                        if let Some(tech) = study_tech {
+                            let prog = tw.tech_progress.get(&tech).copied().unwrap_or(0);
+                            let pct = ((prog as u32 * 100) / tech.cost().max(1) as u32).min(99);
+                            lines.push((
+                                format!("Researching: {} ({}%)", tech.label(), pct),
+                                theme::MYTHIC_CYAN,
+                            ));
+                        }
+                        let sch_str = if scholars.is_empty() {
+                            "No resident scholars yet".to_string()
+                        } else {
+                            format!("Scholars ({}): {}", scholars.len(), scholars.join(", "))
+                        };
+                        lines.push((sch_str, theme::TEXT_PRIMARY));
+                    }
+                    accent = theme::MYTHIC_CYAN;
+                } else if b.kind == genesis_sim::BuildingKind::Temple {
+                    heading = format!("{} of {}", b.kind.tier_label(b.tier), town_name);
+                    if let Some(fid) = app.world.town(b.town_id).and_then(|t| t.faith_id) {
+                        if let Some(f) = app.world.faith(fid) {
+                            let c_gold = app
+                                .world
+                                .economy_ledger
+                                .faith_treasuries
+                                .get(&fid)
+                                .copied()
+                                .unwrap_or(0);
+                            lines.push((
+                                format!("Faith: {} | Church Treasury: {}g | Fervor {}%", f.name, c_gold, f.fervor),
+                                theme::FAITH_VIOLET,
+                            ));
+                            if let Some(act) = app.world.economy_ledger.faith_last_spend.get(&fid) {
+                                lines.push((format!("Church Action: {}", act), theme::TEXT_PRIMARY));
+                            }
+                        }
+                    } else {
+                        lines.push(("Local folk shrine (no organized faith yet)".to_string(), theme::TEXT_MUTED));
+                    }
+                    accent = theme::FAITH_VIOLET;
                 } else {
                     heading = format!("{} of {}", b.kind.tier_label(b.tier), town_name);
                     if let Some(pr) = prop {
@@ -1808,6 +2154,24 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                 format!("Tolls: {}g this yr ({}g last yr)", br.tolls_this_year, br.tolls_last_year),
                 theme::GOLD,
             ));
+            if let Some(owner_t) = app.world.town(br.town_id) {
+                let top_r = titles::top_liege(&app.world, owner_t.barony_title);
+                let embargoes: Vec<&str> = app
+                    .world
+                    .town_locks
+                    .trade_embargo_until
+                    .iter()
+                    .filter(|(&(by, _), &u)| by == top_r && u > app.world.clock.year)
+                    .filter_map(|(&(_, tgt), _)| app.world.title(tgt).map(|t| t.name.as_str()))
+                    .take(3)
+                    .collect();
+                if !embargoes.is_empty() {
+                    lines.push((
+                        format!("Embargoing: {}", embargoes.join(", ")),
+                        theme::BAD_RED,
+                    ));
+                }
+            }
         } else {
             lines.push(("Water crossing connecting nearby roads.".to_string(), theme::TEXT_PRIMARY));
         }

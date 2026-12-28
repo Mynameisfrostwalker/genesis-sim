@@ -7,7 +7,7 @@ use crate::id::{ChronicleId, GatheringId, PersonId, TitleId, TownId};
 use crate::types::{
     text, ActivityMode, AutoSlowAlert, AutoSlowFilter, BuildingKind, ChronicleCategory,
     ChronicleEntry, ClimateCycle, DeathCause, Era, FoundingOrigin, GatheringKind, GreatWorkKind,
-    NamedAge, PeacetimeGathering, SettlementStage, TechId, TitleTier, TownTask, WarType,
+    NamedAge, PeacetimeGathering, SettlementStage, TechId, TitleTier, WarType,
 };
 use crate::world::SimWorld;
 
@@ -44,36 +44,43 @@ pub fn step_year_history(world: &mut SimWorld) {
 /// - 5: First Grand Cathedral or Grand Monument
 /// - 6: First Empire or Era IV Dawn
 pub fn update_milestones(world: &mut SimWorld) {
-    // O(towns) check — avoids scanning all map tiles every day!
-    let m0 = world.towns.iter().any(|t| t.alive && t.wall_tier >= 2);
-    let m1 = world
-        .titles
-        .iter()
-        .any(|t| t.dissolved_year.is_none() && t.tier >= TitleTier::Kingdom);
-    let m2 = world.counters.overseas_colonies_founded > 0
-        || world
-            .towns
+    if world.milestones.iter().all(|&b| b) {
+        return; // O(1) fast path once all 7 milestones are unlocked!
+    }
+    let m0 = !world.milestones[0] && world.towns.iter().any(|t| t.alive && t.wall_tier >= 2);
+    let m1 = !world.milestones[1]
+        && world
+            .titles
             .iter()
-            .any(|t| t.founding_origin == FoundingOrigin::OverseasColony);
-    let m3 = world.artifacts.iter().any(|a| a.is_mythic);
-    let m4 = world.towns.iter().any(|t| {
-        t.alive
-            && t.era >= Era::Era3
-            && (t.stage >= SettlementStage::City || t.development >= 65)
-    });
-    let m5 = world.towns.iter().any(|t| {
-        t.completed_great_works.contains(&GreatWorkKind::GreatCathedral)
-            || t.completed_great_works
-                .contains(&GreatWorkKind::GrandMonument)
-    }) || world
-        .buildings
-        .iter()
-        .any(|b| b.kind == BuildingKind::Temple && b.tier >= 4);
-    let m6 = world
-        .titles
-        .iter()
-        .any(|t| t.dissolved_year.is_none() && t.tier == TitleTier::Empire)
-        || world.towns.iter().any(|t| t.alive && t.era >= Era::Era4);
+            .any(|t| t.dissolved_year.is_none() && t.tier >= TitleTier::Kingdom);
+    let m2 = !world.milestones[2]
+        && (world.counters.overseas_colonies_founded > 0
+            || world
+                .towns
+                .iter()
+                .any(|t| t.founding_origin == FoundingOrigin::OverseasColony));
+    let m3 = !world.milestones[3] && world.artifacts.iter().any(|a| a.is_mythic);
+    let m4 = !world.milestones[4]
+        && world.towns.iter().any(|t| {
+            t.alive
+                && t.era >= Era::Era3
+                && (t.stage >= SettlementStage::City || t.development >= 65)
+        });
+    let m5 = !world.milestones[5]
+        && (world.towns.iter().any(|t| {
+            t.completed_great_works.contains(&GreatWorkKind::GreatCathedral)
+                || t.completed_great_works
+                    .contains(&GreatWorkKind::GrandMonument)
+        }) || world
+            .buildings
+            .iter()
+            .any(|b| b.kind == BuildingKind::Temple && b.tier >= 4));
+    let m6 = !world.milestones[6]
+        && (world
+            .titles
+            .iter()
+            .any(|t| t.dissolved_year.is_none() && t.tier == TitleTier::Empire)
+            || world.towns.iter().any(|t| t.alive && t.era >= Era::Era4));
 
     let checks: [(usize, bool, &str, &str); 7] = [
         (
@@ -115,8 +122,16 @@ pub fn update_milestones(world: &mut SimWorld) {
         (
             6,
             m6,
-            "Milestone: Dawn of Empires and Era IV",
-            "Civilisation stepped into the Late Imperial age of grand realms and engineering.",
+            if world.highest_era() >= Era::Era4 {
+                "Milestone: Dawn of Era IV"
+            } else {
+                "Milestone: First Empire Crowned"
+            },
+            if world.highest_era() >= Era::Era4 {
+                "Civilisation stepped into the Renaissance and Exploration age of grand engineering."
+            } else {
+                "A sovereign crown united kingdoms and duchies beneath the world's first Empire."
+            },
         ),
     ];
 
@@ -165,16 +180,35 @@ pub fn log_chronicle(
         return last_id;
     }
 
+    // Deduplicate identical same-season headlines on the same town (prevents double riot/war logs).
+    let cur_year = world.clock.year;
+    let cur_season = world.clock.season;
+    if let Some(dup) = world.chronicle.iter().rev().take(24).find(|e| {
+        e.year == cur_year
+            && e.season == cur_season
+            && e.town_id == town_id
+            && e.headline == headline
+    }) {
+        return dup.id;
+    }
+
+    // Strip any accidental baked-in "Why: " prefix so the UI never prints "Why: Why: ...".
+    let clean_why = why
+        .strip_prefix("Why: ")
+        .or_else(|| why.strip_prefix("why: "))
+        .unwrap_or(&why)
+        .to_string();
+
     let id = ChronicleId(world.chronicle.len() as u32);
     let resolved_tile = tile.or_else(|| town_id.and_then(|tid| world.town(tid).map(|t| t.center)));
     let entry = ChronicleEntry {
         id,
-        year: world.clock.year,
-        season: world.clock.season,
+        year: cur_year,
+        season: cur_season,
         category,
         major,
         headline: headline.clone(),
-        why,
+        why: clean_why,
         town_id,
         tile: resolved_tile,
         actors: actors.clone(),
@@ -348,7 +382,8 @@ pub fn generate_war_name(
     }
 }
 
-/// Generates a concise 2-line historical character epitaph stored upon death.
+/// Automatically compiles a rich 2-3 sentence Named Historical Biography & Epitaph (`E-11`)
+/// summarizing titles, wars won, settlements founded, great works, artifacts held, and lineage.
 pub fn generate_epitaph(world: &SimWorld, person_id: PersonId, cause: DeathCause) -> String {
     let Some(p) = world.person(person_id) else {
         return "Remembered only in fading ink.".to_string();
@@ -364,7 +399,8 @@ pub fn generate_epitaph(world: &SimWorld, person_id: PersonId, cause: DeathCause
         .map(|t| t.label())
         .unwrap_or("steadfast");
 
-    let role_phrase = if let Some(tid) = crate::titles::primary_title(world, person_id) {
+    let primary_tid = crate::titles::primary_title(world, person_id);
+    let role_phrase = if let Some(tid) = primary_tid {
         let title_label = crate::titles::displayed_ruler_title(world, tid);
         let realm_name = world
             .title(tid)
@@ -387,27 +423,78 @@ pub fn generate_epitaph(world: &SimWorld, person_id: PersonId, cause: DeathCause
         }
     };
 
-    let legacy = if p.child_of_prophecy {
-        "Spoken of in prophecy and remembered across the age."
-    } else if !p.artifacts.is_empty() {
-        "Keeper of prized relics whose deeds echoed beyond their hearth."
+    // Compile concrete lifetime deeds (wars won, titles/towns founded, great works, relics held)
+    let mut deeds: Vec<String> = Vec::new();
+    let adult_year = p.birth_year.saturating_add(16);
+    if let Some(tid) = primary_tid {
+        let top = crate::titles::top_liege(world, tid);
+        let wars_won = world
+            .past_wars
+            .iter()
+            .filter(|w| {
+                w.end_year.is_some_and(|ey| ey >= adult_year && ey <= world.clock.year)
+                    && ((w.outcome == Some(crate::types::WarOutcome::AttackerVictory)
+                        && (w.is_attacker_side(top) || w.is_attacker_side(tid)))
+                        || (w.outcome == Some(crate::types::WarOutcome::DefenderVictory)
+                            && (w.is_defender_side(top) || w.is_defender_side(tid))))
+            })
+            .count();
+        if wars_won > 0 {
+            deeds.push(format!("triumphed in {}", text::plural(wars_won, "war", "wars")));
+        }
+    }
+    let founded_cnt = world
+        .titles
+        .iter()
+        .filter(|t| t.founder_name == name && t.created_year >= p.birth_year)
+        .count();
+    if founded_cnt > 0 {
+        deeds.push(format!("founded {}", text::plural(founded_cnt, "realm", "realms")));
+    }
+    if let Some(gw) = world
+        .town(p.home_town)
+        .and_then(|t| t.completed_great_works.last().copied())
+    {
+        if primary_tid.is_some() {
+            deeds.push(format!("oversaw the {}", gw.label()));
+        }
+    }
+    if !p.artifacts.is_empty() {
+        let art_names: Vec<String> = p
+            .artifacts
+            .iter()
+            .take(2)
+            .filter_map(|aid| world.artifacts.get(aid.index()).map(|a| a.name.clone()))
+            .collect();
+        if !art_names.is_empty() {
+            deeds.push(format!("bore {}", art_names.join(" and ")));
+        }
+    }
+
+    let deed_sentence = if !deeds.is_empty() {
+        format!("In life they {}.", deeds.join(", "))
+    } else if p.child_of_prophecy {
+        "Spoken of in prophecy and remembered across the age.".to_string()
     } else if p.prestige >= 120 {
-        "Honoured in song and chronicle for a formidable legacy."
+        "Honoured in song and chronicle for a formidable legacy.".to_string()
     } else if p.children.len() >= 3 {
-        "Left behind a flourishing lineage to carry their house forward."
+        format!(
+            "Left behind {} to carry their house forward.",
+            text::plural(p.children.len(), "child", "children")
+        )
     } else {
-        "Known to neighbours as a steadfast pillar of their times."
+        "Known to neighbours as a steadfast pillar of their times.".to_string()
     };
 
     format!(
-        "{}, {} ({} years), {} — {}.\nA {} soul. {}",
+        "{}, {} ({} years), {} in Year {}.\nRemembered as a {} soul. {}",
         name,
         role_phrase,
         p.age,
         cause.label(),
         world.clock.year,
         primary_trait.to_ascii_lowercase(),
-        legacy
+        deed_sentence
     )
 }
 
@@ -440,8 +527,11 @@ fn maybe_host_peacetime_gathering(world: &mut SimWorld) {
         .towns
         .iter()
         .filter(|t| {
+            let top = crate::titles::top_liege(world, t.barony_title);
             t.alive
                 && t.under_siege.is_none()
+                && !crate::war::is_realm_at_war(world, top)
+                && !crate::war::is_realm_at_war(world, t.barony_title)
                 && !t.in_riot
                 && !t.in_revolt
                 && t.plague_id.is_none()
@@ -471,7 +561,12 @@ fn maybe_host_peacetime_gathering(world: &mut SimWorld) {
 pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Option<GatheringId> {
     let (town_name, tile, has_faith, has_heraldry, nobles_pct, burghers_pct, clergy_pct) = {
         let t = world.town(host_town)?;
-        if !t.alive || t.under_siege.is_some() {
+        let top = crate::titles::top_liege(world, t.barony_title);
+        if !t.alive
+            || t.under_siege.is_some()
+            || crate::war::is_realm_at_war(world, top)
+            || crate::war::is_realm_at_war(world, t.barony_title)
+        {
             return None;
         }
         (
@@ -494,10 +589,10 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
     };
 
     let mut champion_or_guest: Option<PersonId> = None;
-    let headline;
-    let why;
+    
+    
 
-    match kind {
+    let (headline, why) = match kind {
         GatheringKind::GrandMarketFair => {
             let known_partners: Vec<TownId> = world
                 .town(host_town)
@@ -515,12 +610,21 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
                 .unwrap_or_default();
 
             let host_culture = world.town(host_town).map(|t| t.culture_id);
-            let fair_profit = 14 + (known_partners.len() as u32) * 6;
+            // Conserved fair revenue drawn from visiting partner towns' merchant purses (zero free money printing!)
+            let mut fair_profit = 0u32;
+            for &partner in &known_partners {
+                let fee = world
+                    .town(partner)
+                    .map(|pt| 6u32.min(pt.treasury / 10))
+                    .unwrap_or(0);
+                fair_profit += crate::economy::transfer_town_gold(world, partner, host_town, fee);
+            }
             if let Some(t) = world.town_mut(host_town) {
-                t.treasury = t.treasury.saturating_add(fair_profit);
                 t.development = t.development.saturating_add(1);
                 t.trade_trips_this_year = t.trade_trips_this_year.saturating_add(2);
                 t.unrest = t.unrest.saturating_sub(4);
+                t.seasonal_ledger.trade_profit =
+                    t.seasonal_ledger.trade_profit.saturating_add(fair_profit as i32);
             }
             world.economy_ledger.total_trade_volume_gold = world
                 .economy_ledger
@@ -568,12 +672,11 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
                 }
             }
 
-            headline = format!("Grand Market Fair held in {}", town_name);
-            why = format!(
+            (format!("Grand Market Fair held in {}", town_name), format!(
                 "Peace and brimming stalls drew merchants from {} ({}g fair revenue).",
                 text::plural(known_partners.len().max(1), "neighbouring town", "neighbouring towns"),
                 fair_profit
-            );
+            ))
         }
         GatheringKind::KnightlyTournament => {
             let residents = world
@@ -640,17 +743,79 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
             let champ_name = champion_or_guest
                 .map(|id| world.full_name(id))
                 .unwrap_or_else(|| "a local champion".to_string());
-            headline = format!("{} won the Knightly Tournament of {}", champ_name, town_name);
-            why = format!(
+            (format!("{} won the Knightly Tournament of {}", champ_name, town_name), format!(
                 "Warriors and nobles tested arms in peacetime lists for a {}g purse and glory.",
                 prize_paid
-            );
+            ))
         }
         GatheringKind::HolyPilgrimage => {
             let faith_id = world.town(host_town).and_then(|t| t.faith_id);
             if let Some(fid) = faith_id {
                 if let Some(f) = world.faiths.get_mut(fid.index()) {
                     f.fervor = f.fervor.saturating_add(3).min(100);
+                }
+                let cur_bal = world
+                    .economy_ledger
+                    .faith_treasuries
+                    .get(&fid)
+                    .copied()
+                    .unwrap_or(0);
+                let headroom = 4_000u32.saturating_sub(cur_bal);
+                let offering = world
+                    .town_mut(host_town)
+                    .map(|t| {
+                        let o = 10u32.min(t.treasury / 6).min(headroom);
+                        t.treasury -= o;
+                        o
+                    })
+                    .unwrap_or(0);
+                if offering > 0 {
+                    let e = world.economy_ledger.faith_treasuries.entry(fid).or_insert(0);
+                    *e = (*e).saturating_add(offering);
+                }
+
+                // Dispatch up to 2 real walking pilgrims from neighboring known same-landmass towns!
+                let host_lm = world.town(host_town).map(|t| t.landmass_id).unwrap_or(0);
+                let neighbor_towns: Vec<TownId> = world
+                    .towns
+                    .iter()
+                    .filter(|t| {
+                        t.alive
+                            && t.id != host_town
+                            && t.faith_id == Some(fid)
+                            && t.under_siege.is_none()
+                            && !t.gates_quarantined
+                            && t.residents.len() >= 10
+                            && (host_lm == 0 || t.landmass_id == host_lm)
+                            && t.known_towns.contains(&host_town)
+                    })
+                    .map(|t| t.id)
+                    .take(2)
+                    .collect();
+                for n_tid in neighbor_towns {
+                    let walker = world.town(n_tid).and_then(|t| {
+                        t.residents.iter().copied().find(|&pid| {
+                            Some(pid) != world.inhabited_person
+                                && !crate::titles::is_sitting_ruler(world, pid)
+                                && world.person(pid).is_some_and(|p| {
+                                    p.alive
+                                        && (18..=58).contains(&p.age)
+                                        && !p.occupation_locked
+                                        && p.faith_id == Some(fid)
+                                        && matches!(p.activity, ActivityMode::InTown { .. })
+                                })
+                        })
+                    });
+                    if let Some(wpid) = walker {
+                        let _ = crate::travel::start_field_mission(
+                            world,
+                            wpid,
+                            crate::types::FieldMissionKind::Pilgrimage(host_town),
+                            n_tid,
+                            tile,
+                            None,
+                        );
+                    }
                 }
             }
             let residents = world
@@ -687,11 +852,10 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
                 t.unrest = t.unrest.saturating_sub(6);
             }
 
-            headline = format!("Holy Pilgrimage gathered at {}", town_name);
-            why = "Devout pilgrims brought offerings, calmed restless hearts, and deepened faith."
-                .to_string();
+            (format!("Holy Pilgrimage gathered at {}", town_name), "Devout pilgrims brought offerings, calmed restless hearts, and deepened faith."
+                .to_string())
         }
-    }
+    };
 
     let id = GatheringId(world.gatherings.len() as u32);
     world.gatherings.push(PeacetimeGathering {
@@ -757,31 +921,108 @@ fn maybe_wandering_visitor(world: &mut SimWorld) {
     }
     let src = known_sources[world.rng.gen_range_usize(known_sources.len())];
 
-    // Check if source town knows a tech that dest town does not yet know (Wandering Scholar/Artisan).
+    // Dispatch a REAL physical Traveling Scholar carrying a specific Tech manuscript on the map!
     let shared_tech: Option<TechId> = {
         let (Some(ts), Some(td)) = (world.town(src), world.town(dest)) else {
             return;
         };
-        ts.known_techs
-            .iter()
-            .copied()
-            .find(|tech| !td.known_techs.contains(tech))
+        let same_lm = ts.landmass_id != 0 && ts.landmass_id == td.landmass_id;
+        let src_has_seat_of_learning = ts.founding_origin == FoundingOrigin::MonasticShrine
+            || ts.buildings.iter().any(|bid| {
+                world
+                    .buildings
+                    .get(bid.index())
+                    .is_some_and(|b| b.kind == BuildingKind::Library)
+            })
+            || crate::titles::realm_capital_town(
+                world,
+                crate::titles::top_liege(world, ts.barony_title),
+            ) == Some(src);
+        if !same_lm || !src_has_seat_of_learning {
+            None
+        } else {
+            ts.known_techs
+                .iter()
+                .copied()
+                .find(|tech| tech.era() <= td.era && !td.known_techs.contains(tech))
+        }
     };
 
     if let Some(tech) = shared_tech {
-        if let Some(td) = world.town_mut(dest) {
-            let entry = td.tech_progress.entry(tech).or_insert(0);
-            *entry = (*entry).saturating_add(120).min(1000);
-        }
-        // Boost a local scholar or craftsman in dest.
-        let resident = world
-            .town(dest)
-            .and_then(|t| t.residents.first().copied());
-        if let Some(pid) = resident {
-            if let Some(p) = world.person_mut(pid) {
-                if p.alive && matches!(p.activity, ActivityMode::InTown { task: TownTask::Studying | TownTask::Working(_) | TownTask::Idle }) {
-                    p.skills.scholarship = p.skills.scholarship.saturating_add(2).min(100);
-                    p.skills.crafting = p.skills.crafting.saturating_add(1).min(100);
+        let scholar_opt = world.town(src).and_then(|t| {
+            t.residents
+                .iter()
+                .copied()
+                .filter(|&pid| {
+                    Some(pid) != world.inhabited_person
+                        && !crate::titles::is_sitting_ruler(world, pid)
+                        && !world.economy_ledger.scholar_manuscripts.contains_key(&pid)
+                        && world.person(pid).is_some_and(|p| {
+                            p.alive
+                                && (18..=62).contains(&p.age)
+                                && !p.occupation_locked
+                                && matches!(p.activity, ActivityMode::InTown { .. })
+                                && (matches!(
+                                    p.role,
+                                    crate::types::SocialRole::Burgher {
+                                        craft: crate::types::CraftKind::Scholar,
+                                        ..
+                                    }
+                                ) || p.skills.scholarship >= 42)
+                        })
+                })
+                .max_by_key(|&pid| {
+                    world.person(pid).map(|p| {
+                        (
+                            matches!(
+                                p.role,
+                                crate::types::SocialRole::Burgher {
+                                    craft: crate::types::CraftKind::Scholar,
+                                    ..
+                                }
+                            ),
+                            p.skills.scholarship,
+                        )
+                    })
+                })
+        });
+        if let Some(scholar_id) = scholar_opt {
+            if let Some(dest_center) = world.town(dest).map(|t| t.center) {
+                if crate::travel::start_field_mission(
+                    world,
+                    scholar_id,
+                    crate::types::FieldMissionKind::DiplomaticEnvoy,
+                    src,
+                    dest_center,
+                    None,
+                ) {
+                    world
+                        .economy_ledger
+                        .scholar_manuscripts
+                        .insert(scholar_id, (tech, dest));
+                    if let Some(p) = world.person_mut(scholar_id) {
+                        p.carrying = crate::types::CarryKind::Scroll;
+                    }
+                    let sname = world.full_name(scholar_id);
+                    let src_nm = world.town(src).map(|t| t.name.clone()).unwrap_or_default();
+                    let dst_nm = world.town(dest).map(|t| t.name.clone()).unwrap_or_default();
+                    log_chronicle(
+                        world,
+                        ChronicleCategory::Tech,
+                        false,
+                        format!(
+                            "Scholar {} departed {} carrying a {} manuscript to {}",
+                            sname,
+                            src_nm,
+                            tech.label(),
+                            dst_nm
+                        ),
+                        "Scholars carry physical manuscripts between Libraries, Monasteries, and Capitals.".to_string(),
+                        Some(src),
+                        world.town(src).map(|t| t.center),
+                        vec![scholar_id],
+                        None,
+                    );
                 }
             }
         }
@@ -930,7 +1171,7 @@ fn evaluate_named_age_transition(world: &mut SimWorld) {
 /// Great Schism, Revolutionary / Coalition Wave) on multi-decade cooldowns!
 fn maybe_trigger_millennial_crisis(world: &mut SimWorld) {
     let year = world.clock.year;
-    if year < 60 || year % 15 != 0 || !world.rng.chance_pct(35) {
+    if year < 60 || !year.is_multiple_of(15) || !world.rng.chance_pct(35) {
         return;
     }
     // Enforce >= 45-year cooldown between major recurring global crises.

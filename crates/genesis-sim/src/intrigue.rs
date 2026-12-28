@@ -233,7 +233,8 @@ pub fn start_scheme(
         return Err("Target lies beyond known lands.".to_string());
     }
     // Limit 1 active hostile scheme (or 1 active scheme of same kind) per owner
-    if world.schemes.iter().any(|s| {
+    let scheme_start = world.first_active_scheme.min(world.schemes.len());
+    if world.schemes[scheme_start..].iter().any(|s| {
         s.active && s.owner_id == owner_id && (s.kind == kind || (kind.is_hostile() && s.kind.is_hostile()))
     }) {
         return Err("Already running an active scheme of this category.".to_string());
@@ -490,7 +491,8 @@ fn step_ai_scheme_starts_in_town(world: &mut SimWorld, town_id: TownId) {
     if world.clock.year < 5 {
         return;
     }
-    let active_total = world.schemes.iter().filter(|s| s.active).count();
+    let scheme_start = world.first_active_scheme.min(world.schemes.len());
+    let active_total = world.schemes[scheme_start..].iter().filter(|s| s.active).count();
     if active_total >= 14 {
         return;
     }
@@ -514,7 +516,7 @@ fn step_ai_scheme_starts_in_town(world: &mut SimWorld, town_id: TownId) {
                                 || p.mind.honest_vs_deceitful < -10
                                 || crate::titles::is_sitting_ruler(world, pid))
                     })
-                    && !world.schemes.iter().any(|s| s.active && s.owner_id == pid)
+                    && !world.schemes[scheme_start..].iter().any(|s| s.active && s.owner_id == pid)
             })
             .max_by_key(|&pid| {
                 let p = world.person(pid).unwrap();
@@ -531,8 +533,15 @@ fn step_ai_scheme_starts_in_town(world: &mut SimWorld, town_id: TownId) {
         return;
     };
 
-    // Priority 1: Target a known `[MYTHIC]` artifact holder with `StealArtifact`!
-    if world.rules.mysticism.allows_mythic() {
+    // Priority 1: Target a known `[MYTHIC]` artifact holder with `StealArtifact` (capped so Murder/Claim/Coup schemes stay vibrant!)
+    let active_steal_count = world.schemes[scheme_start..]
+        .iter()
+        .filter(|s| s.active && s.kind == SchemeKind::StealArtifact)
+        .count();
+    if world.rules.mysticism.allows_mythic()
+        && active_steal_count < 3
+        && world.rng.chance_pct(30)
+    {
         let mythic_target = world
             .artifacts
             .iter()
@@ -540,6 +549,9 @@ fn step_ai_scheme_starts_in_town(world: &mut SimWorld, town_id: TownId) {
             .filter_map(|a| a.owner_id)
             .find(|&tid| {
                 tid != owner_id
+                    && !world.schemes[scheme_start..].iter().any(|s| {
+                        s.active && s.kind == SchemeKind::StealArtifact && s.target_id == tid
+                    })
                     && world.person(tid).is_some_and(|tp| {
                         tp.alive
                             && crate::diplomacy::can_towns_interact(
@@ -563,8 +575,9 @@ fn step_ai_scheme_starts_in_town(world: &mut SimWorld, town_id: TownId) {
         && crate::titles::is_sitting_ruler(world, owner_id)
         && (owner.mind.ambitious_vs_content > 20 || owner.mind.compassionate_vs_cruel < -10)
     {
+        let p_start = world.first_alive_person.min(world.people.len());
         let prophecy_target = world
-            .people
+            .people[p_start..]
             .iter()
             .find(|p| {
                 p.alive
@@ -642,8 +655,9 @@ fn step_ai_scheme_starts_in_town(world: &mut SimWorld, town_id: TownId) {
 }
 
 fn step_active_schemes_in_town(world: &mut SimWorld, town_id: TownId) {
+    let scheme_start = world.first_active_scheme.min(world.schemes.len());
     let scheme_ids: Vec<SchemeId> = world
-        .schemes
+        .schemes[scheme_start..]
         .iter()
         .filter(|s| {
             s.active

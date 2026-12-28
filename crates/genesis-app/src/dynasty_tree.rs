@@ -9,7 +9,7 @@
 use crate::app::{ActiveModal, GenesisApp, Selection};
 use crate::theme;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Order, Pos2, Rect,
+    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Order, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 use genesis_sim::{titles, ActivityMode, HouseId, PersonId};
@@ -21,11 +21,20 @@ const NODE_H: f32 = 76.0;
 const HORIZ_SPACING: f32 = 24.0;
 const VERT_SPACING: f32 = 46.0;
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum DynastyFilter {
+    #[default]
+    FullHouse,
+    LivingOnly,
+    RulersOnly,
+}
+
 #[derive(Clone, Debug)]
 pub struct DynastyTreeState {
     pub house_id: Option<HouseId>,
     pub pan: Vec2,
     pub zoom: f32,
+    pub filter: DynastyFilter,
 }
 
 impl Default for DynastyTreeState {
@@ -34,6 +43,7 @@ impl Default for DynastyTreeState {
             house_id: None,
             pan: Vec2::ZERO,
             zoom: 1.0,
+            filter: DynastyFilter::FullHouse,
         }
     }
 }
@@ -43,6 +53,7 @@ impl DynastyTreeState {
         self.house_id = Some(house_id);
         self.pan = Vec2::ZERO;
         self.zoom = 1.0;
+        self.filter = DynastyFilter::FullHouse;
     }
 }
 
@@ -58,39 +69,71 @@ pub fn draw_dynasty_tree_modal(app: &mut GenesisApp, ctx: &egui::Context, house_
         return;
     };
 
-    // Dimmed backdrop
+    // Dimmed backdrop (strictly Middle layer so Foreground tree window never blacks out; click outside closes!)
     let screen = ctx.screen_rect();
+    let mut backdrop_clicked = false;
     egui::Area::new(egui::Id::new("dynasty_tree_backdrop"))
-        .order(Order::Foreground)
+        .order(Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let _ = ui.allocate_rect(screen, Sense::click());
+            let resp = ui.allocate_rect(screen, Sense::click());
+            if resp.clicked() {
+                backdrop_clicked = true;
+            }
             ui.painter().rect_filled(
                 screen,
                 CornerRadius::ZERO,
                 Color32::from_rgba_unmultiplied(10, 12, 18, 175),
             );
         });
+    if backdrop_clicked {
+        app.active_modal = ActiveModal::None;
+        return;
+    }
 
     let win_w = (screen.width() - 64.0).clamp(680.0, 1140.0);
     let win_h = (screen.height() - 68.0).clamp(480.0, 740.0);
 
     let mut close = false;
+    let mut toggle_pin_house = false;
     let mut jump_house: Option<HouseId> = None;
     let mut clicked_person: Option<PersonId> = None;
 
-    // Collect members belonging to this house (plus married spouses for clear family lines)
-    let members: Vec<PersonId> = app
+    // Collect house members (filtered by DynastyFilter) PLUS married cross-house spouses (`E-12`)
+    let all_house_members: Vec<PersonId> = app
         .world
         .people
         .iter()
         .filter(|p| p.house_id == house_id)
         .map(|p| p.id)
         .collect();
-    let living_count = members
+    let living_count = all_house_members
         .iter()
         .filter(|&&pid| app.world.person(pid).is_some_and(|p| p.alive))
         .count();
+
+    let mut members: Vec<PersonId> = all_house_members
+        .iter()
+        .copied()
+        .filter(|&pid| match app.dynasty_view.filter {
+            DynastyFilter::FullHouse => true,
+            DynastyFilter::LivingOnly => app.world.person(pid).is_some_and(|p| p.alive),
+            DynastyFilter::RulersOnly => {
+                pid == house.founder_id
+                    || titles::is_sitting_ruler(&app.world, pid)
+                    || app.world.titles.iter().any(|t| t.holder == Some(pid))
+            }
+        })
+        .collect();
+    let member_set_base: BTreeSet<PersonId> = members.iter().copied().collect();
+    let mut spouse_companions: BTreeSet<PersonId> = BTreeSet::new();
+    for &pid in &member_set_base {
+        if let Some(sp) = app.world.person(pid).and_then(|p| p.spouse) {
+            if !member_set_base.contains(&sp) && spouse_companions.insert(sp) {
+                members.push(sp);
+            }
+        }
+    }
 
     // Cadet branches spawned from this house
     let cadet_houses: Vec<(HouseId, String)> = app
@@ -206,6 +249,13 @@ pub fn draw_dynasty_tree_modal(app: &mut GenesisApp, ctx: &egui::Context, house_
                     {
                         close = true;
                     }
+                    let pinned = app.world.watch_pins.contains(&genesis_sim::WatchPin::House(house_id));
+                    if ui
+                        .add(theme::gold_button(if pinned { "★ Pinned" } else { "☆ Pin House" }, pinned))
+                        .clicked()
+                    {
+                        toggle_pin_house = true;
+                    }
                     if ui.small_button("Reset").clicked() {
                         app.dynasty_view.pan = Vec2::ZERO;
                         app.dynasty_view.zoom = 1.0;
@@ -215,6 +265,16 @@ pub fn draw_dynasty_tree_modal(app: &mut GenesisApp, ctx: &egui::Context, house_
                     }
                     if ui.small_button("-").clicked() {
                         app.dynasty_view.zoom = (app.dynasty_view.zoom / 1.15).clamp(0.45, 2.0);
+                    }
+                    ui.separator();
+                    for (flt, lbl) in [
+                        (DynastyFilter::RulersOnly, "Rulers"),
+                        (DynastyFilter::LivingOnly, "Living"),
+                        (DynastyFilter::FullHouse, "Full"),
+                    ] {
+                        if theme::tab_button(ui, lbl, app.dynasty_view.filter == flt) {
+                            app.dynasty_view.filter = flt;
+                        }
                     }
                 });
             });
@@ -242,7 +302,7 @@ pub fn draw_dynasty_tree_modal(app: &mut GenesisApp, ctx: &egui::Context, house_
             painter.rect_filled(canvas_rect, CornerRadius::same(4), theme::BG_DARK);
             painter.rect_stroke(canvas_rect, CornerRadius::same(4), Stroke::new(1.0_f32, theme::BORDER), StrokeKind::Inside);
 
-            let (nodes, node_map) = compute_dynasty_layout(&app.world, &members, house.founder_id);
+            let (nodes, node_map) = compute_dynasty_layout(&app.world, &members, house.founder_id, house_id);
 
             let zoom = app.dynasty_view.zoom;
             // Origin places top ancestor generation strictly 40px below header separator!
@@ -296,12 +356,14 @@ pub fn draw_dynasty_tree_modal(app: &mut GenesisApp, ctx: &egui::Context, house_
                 }
             }
 
-            // 3. Draw Person Cards with 32x32 Procedural Portraits, Crowns, Dates & Status Markers
+            // 3. Draw Person Cards with 32x32 Procedural Portraits, Crowns, Dates, Status & Epitaph Hover!
             let click_pos = if resp.clicked() {
                 resp.interact_pointer_pos()
             } else {
                 None
             };
+            let hover_pos = resp.hover_pos();
+            let mut hovered_epitaph: Option<(Pos2, String, String)> = None;
 
             for node in &nodes {
                 let top_left = to_screen(node.pos);
@@ -397,9 +459,19 @@ pub fn draw_dynasty_tree_modal(app: &mut GenesisApp, ctx: &egui::Context, house_
                     theme::TEXT_MUTED,
                 );
 
-                let role_lbl = titles::primary_title(&app.world, p.id)
-                    .map(|tid| titles::displayed_ruler_title(&app.world, tid).to_string())
-                    .unwrap_or_else(|| if p.alive { "Living".to_string() } else { "Deceased".to_string() });
+                let is_cross_spouse = p.house_id != house_id;
+                let role_lbl = if is_cross_spouse {
+                    let sh = app
+                        .world
+                        .house(p.house_id)
+                        .map(|h| h.name.as_str())
+                        .unwrap_or("Spouse");
+                    format!("Spouse ({})", sh)
+                } else {
+                    titles::primary_title(&app.world, p.id)
+                        .map(|tid| titles::displayed_ruler_title(&app.world, tid).to_string())
+                        .unwrap_or_else(|| if p.alive { "Living".to_string() } else { "Deceased".to_string() })
+                };
                 painter.text(
                     Pos2::new(text_x, rect.min.y + 44.0 * zoom),
                     Align2::LEFT_TOP,
@@ -413,6 +485,35 @@ pub fn draw_dynasty_tree_modal(app: &mut GenesisApp, ctx: &egui::Context, house_
                         clicked_person = Some(p.id);
                     }
                 }
+                if let Some(hp) = hover_pos {
+                    if rect.contains(hp) {
+                        if let Some(ep) = &p.epitaph {
+                            hovered_epitaph = Some((hp, app.world.full_name(p.id), ep.clone()));
+                        }
+                    }
+                }
+            }
+
+            if let Some((hp, nm, ep)) = hovered_epitaph {
+                egui::Area::new(egui::Id::new("dynasty_epitaph_tooltip"))
+                    .order(Order::Tooltip)
+                    .interactable(false)
+                    .fixed_pos(Pos2::new(
+                        (hp.x + 14.0).min(canvas_rect.max.x - 280.0),
+                        (hp.y + 14.0).min(canvas_rect.max.y - 90.0),
+                    ))
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(18, 22, 34, 248))
+                            .stroke(Stroke::new(1.1_f32, theme::GOLD))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_max_width(270.0);
+                                ui.label(RichText::new(nm).color(theme::GOLD_BRIGHT).strong().size(11.5));
+                                ui.label(RichText::new(ep).italics().color(theme::TEXT_PRIMARY).size(11.0));
+                            });
+                    });
             }
 
             // Subtle canvas hint at bottom-left
@@ -425,6 +526,11 @@ pub fn draw_dynasty_tree_modal(app: &mut GenesisApp, ctx: &egui::Context, house_
             );
         });
 
+    if toggle_pin_house {
+        app.execute_cmd(genesis_sim::PlayerCommand::ToggleWatchPin(
+            genesis_sim::WatchPin::House(house_id),
+        ));
+    }
     if let Some(pid) = clicked_person {
         app.select_person(pid, false);
         app.active_modal = ActiveModal::None;
@@ -439,12 +545,16 @@ fn compute_dynasty_layout(
     world: &genesis_sim::SimWorld,
     members: &[PersonId],
     founder_id: PersonId,
+    house_id: HouseId,
 ) -> (Vec<LayoutNode>, BTreeMap<PersonId, LayoutNode>) {
     let member_set: BTreeSet<PersonId> = members.iter().copied().collect();
     let mut gen_map: BTreeMap<PersonId, usize> = BTreeMap::new();
 
-    // Compute generation depth cleanly from oldest ancestor upward (cycle-safe!)
+    // 1. Compute generation depth for core house members from oldest ancestor upward (cycle-safe!)
     for &pid in members {
+        if world.person(pid).is_some_and(|p| p.house_id != house_id) {
+            continue;
+        }
         let mut depth = 0usize;
         let mut cur = pid;
         let mut visited = BTreeSet::new();
@@ -452,8 +562,12 @@ fn compute_dynasty_layout(
             let Some(p) = world.person(cur) else { break };
             let next_parent = p
                 .father
-                .filter(|f| member_set.contains(f))
-                .or_else(|| p.mother.filter(|m| member_set.contains(m)));
+                .filter(|f| member_set.contains(f) && world.person(*f).is_some_and(|fp| fp.house_id == house_id))
+                .or_else(|| {
+                    p.mother.filter(|m| {
+                        member_set.contains(m) && world.person(*m).is_some_and(|mp| mp.house_id == house_id)
+                    })
+                });
             match next_parent {
                 Some(par) => {
                     depth += 1;
@@ -465,32 +579,79 @@ fn compute_dynasty_layout(
         gen_map.insert(pid, depth);
     }
 
-    // Group by generation, sorting siblings beside their parents & founder first
+    // 2. Place cross-house spouses on the exact same generation row as their house partner!
+    for &pid in members {
+        if gen_map.contains_key(&pid) {
+            continue;
+        }
+        let partner_gen = world
+            .person(pid)
+            .and_then(|p| p.spouse)
+            .and_then(|sp| gen_map.get(&sp).copied())
+            .unwrap_or(0);
+        gen_map.insert(pid, partner_gen);
+    }
+
     let mut by_gen: BTreeMap<usize, Vec<PersonId>> = BTreeMap::new();
     for (&pid, &g) in &gen_map {
         by_gen.entry(g).or_default().push(pid);
     }
-    for row in by_gen.values_mut() {
-        row.sort_by_key(|&pid| {
-            let is_founder = if pid == founder_id { 0u8 } else { 1u8 };
-            let birth = world.person(pid).map(|p| p.birth_year).unwrap_or(9999);
-            let parent_key = world
-                .person(pid)
-                .and_then(|p| p.father.or(p.mother))
-                .map(|x| x.0)
-                .unwrap_or(0);
-            (is_founder, parent_key, birth, pid.0)
-        });
-    }
 
+    // 3. Top-down parent-X barycenter layout + adjacent spouse pairing (cuts connector crossings!)
     let mut nodes = Vec::with_capacity(members.len());
-    let mut map = BTreeMap::new();
-    for (gen_idx, row) in by_gen {
-        let count = row.len();
+    let mut map: BTreeMap<PersonId, LayoutNode> = BTreeMap::new();
+
+    for (gen_idx, mut row) in by_gen {
+        // Primary members sorted by parent X-position (barycenter) -> birth year
+        let mut primaries: Vec<PersonId> = row
+            .drain(..)
+            .filter(|&pid| world.person(pid).is_some_and(|p| p.house_id == house_id))
+            .collect();
+        let spouses: Vec<PersonId> = members
+            .iter()
+            .copied()
+            .filter(|&pid| {
+                gen_map.get(&pid) == Some(&gen_idx)
+                    && world.person(pid).is_some_and(|p| p.house_id != house_id)
+            })
+            .collect();
+
+        primaries.sort_by_key(|&pid| {
+            let is_founder = if pid == founder_id { 0u8 } else { 1u8 };
+            let parent_x = world
+                .person(pid)
+                .and_then(|p| {
+                    p.father
+                        .and_then(|f| map.get(&f))
+                        .or_else(|| p.mother.and_then(|m| map.get(&m)))
+                })
+                .map(|ln| (ln.pos.x * 10.0).round() as i32)
+                .unwrap_or(0);
+            let birth = world.person(pid).map(|p| p.birth_year).unwrap_or(9999);
+            (is_founder, parent_x, birth, pid.0)
+        });
+
+        let mut ordered: Vec<PersonId> = Vec::with_capacity(primaries.len() + spouses.len());
+        let mut placed_spouses: BTreeSet<PersonId> = BTreeSet::new();
+        for pid in primaries {
+            ordered.push(pid);
+            if let Some(sp) = world.person(pid).and_then(|p| p.spouse) {
+                if spouses.contains(&sp) && placed_spouses.insert(sp) {
+                    ordered.push(sp);
+                }
+            }
+        }
+        for sp in spouses {
+            if placed_spouses.insert(sp) {
+                ordered.push(sp);
+            }
+        }
+
+        let count = ordered.len();
         let row_w = (count as f32) * NODE_W + (count.saturating_sub(1) as f32) * HORIZ_SPACING;
         let start_x = -row_w * 0.5;
         let y = (gen_idx as f32) * (NODE_H + VERT_SPACING);
-        for (i, pid) in row.into_iter().enumerate() {
+        for (i, pid) in ordered.into_iter().enumerate() {
             let x = start_x + (i as f32) * (NODE_W + HORIZ_SPACING);
             let ln = LayoutNode {
                 person_id: pid,

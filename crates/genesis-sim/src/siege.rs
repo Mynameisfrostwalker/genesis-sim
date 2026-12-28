@@ -61,6 +61,36 @@ pub fn start_siege(
     if !alive {
         return false;
     }
+    // Unwalled settlements do not undergo multi-week sieges; they fall via immediate garrison clash!
+    if world.town(town_id).is_some_and(|t| t.wall_tier == 0) {
+        crate::war::resolve_unwalled_garrison_assault(world, besieger_army, town_id);
+        return false;
+    }
+    // Guarantee the besieging army camps strictly OUTSIDE the fortification ring!
+    if let Some(atile) = world.armies.get(besieger_army.index()).map(|a| a.tile) {
+        if crate::travel::is_inside_town_perimeter(world, town_id, atile) {
+            let outside = crate::travel::find_outside_town_walkable_tile(world, town_id, 1);
+            let soldiers = world
+                .armies
+                .get(besieger_army.index())
+                .map(|a| a.soldiers.clone())
+                .unwrap_or_default();
+            if let Some(a) = world.armies.get_mut(besieger_army.index()) {
+                a.prev_tile = a.tile;
+                a.tile = outside;
+                a.target_tile = outside;
+                a.path.clear();
+            }
+            for pid in soldiers {
+                if let Some(p) = world.person_mut(pid) {
+                    if p.alive {
+                        p.prev_tile = p.tile;
+                        p.tile = outside;
+                    }
+                }
+            }
+        }
+    }
 
     let granary_tier = world
         .buildings
@@ -277,13 +307,17 @@ pub fn step_day_sieges(world: &mut SimWorld) {
         // 2. Granary Siege Store Countdown (Open-Harbour Sea Food Runs vs Naval Blockade).
         let open_sea_supply = has_ocean_port && !port_blockaded;
         let burn_today = if open_sea_supply {
-            days_elapsed % 2 == 0
+            days_elapsed.is_multiple_of(2)
         } else {
             true
         };
         let stores_left = if let Some(t) = world.town_mut(town_id) {
             if burn_today && t.siege_stores_days > 0 {
                 t.siege_stores_days -= 1;
+            }
+            // Open unblockaded harbours receive sea food runs from fishing boats & friendly cogs!
+            if open_sea_supply && days_elapsed.is_multiple_of(4) && t.siege_stores_days < 12 {
+                t.siege_stores_days = t.siege_stores_days.saturating_add(2).min(14);
             }
             if port_blockaded {
                 t.blockaded_by = Some(attacker_realm);
@@ -375,7 +409,7 @@ pub fn step_day_sieges(world: &mut SimWorld) {
             }
 
             // Starvation mortality every 5th day of empty granaries (protect towns <= 10 from wipeout).
-            if days_elapsed % 5 == 0 {
+            if days_elapsed.is_multiple_of(5) {
                 let victim = world.town(town_id).and_then(|t| {
                     if t.residents.len() <= 10 {
                         return None;
@@ -456,12 +490,28 @@ pub fn step_day_sieges(world: &mut SimWorld) {
         }
     }
 
-    // Lift invalidated sieges cleanly.
+    // Lift invalidated sieges cleanly (clearing scenes & ship blockades!).
     if !invalid_towns.is_empty() {
         for tid in &invalid_towns {
             if let Some(t) = world.town_mut(*tid) {
                 t.under_siege = None;
                 t.blockaded_by = None;
+                t.in_riot = false;
+            }
+            if let Some(c) = world.town(*tid).map(|t| t.center) {
+                world.active_scenes.retain(|sc| {
+                    !(sc.kind == VisualSceneKind::SiegeAssault
+                        && crate::travel::chebyshev_dist(sc.tile, c) <= 5)
+                });
+            }
+        }
+        for ship in &mut world.ships {
+            if ship.active
+                && ship
+                    .blockading_town
+                    .is_some_and(|bt| invalid_towns.contains(&bt))
+            {
+                ship.blockading_town = None;
             }
         }
         world.sieges.retain(|s| !invalid_towns.contains(&s.town_id));
@@ -476,7 +526,7 @@ pub fn step_day_sieges(world: &mut SimWorld) {
 fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
     world.sieges.retain(|s| s.town_id != siege.town_id);
 
-    let (town_name, center, loot_gold, is_capital, def_gear, def_barony) = match world.town(siege.town_id) {
+    let (town_name, center, loot_gold, is_capital, def_gear, def_barony, stores_remaining) = match world.town(siege.town_id) {
         Some(t) => (
             t.name.clone(),
             t.center,
@@ -486,16 +536,23 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
                 .is_some_and(|top| top.capital_town == Some(siege.town_id)),
             t.gear_tier,
             t.barony_title,
+            t.siege_stores_days,
         ),
         None => return,
     };
 
     if let Some(t) = world.town_mut(siege.town_id) {
         t.under_siege = None;
+        t.blockaded_by = None;
         t.in_riot = false;
         t.siege_stores_days = 0;
         t.war_scar_seasons = t.war_scar_seasons.max(8);
         t.garrison_strength = (t.garrison_strength / 3).max(2);
+    }
+    for ship in &mut world.ships {
+        if ship.active && ship.blockading_town == Some(siege.town_id) {
+            ship.blockading_town = None;
+        }
     }
 
     // Transfer conserved siege loot to attacker's capital town!
@@ -587,44 +644,99 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         }
     }
 
-    // Sack damages Library slightly -> Dark Age regression risk if repeated sacks destroy scholars!
-    if world.rng.chance_pct(25) {
-        let lib_exists = world
-            .buildings
-            .iter()
-            .any(|b| b.town_id == siege.town_id && b.kind == BuildingKind::Library);
-        if lib_exists {
-            if let Some(t) = world.town_mut(siege.town_id) {
-                // Minor localized tech regression strictly on non-building-gating lore techs
-                // (NEVER remove Mathematics/Masonry/Metallurgy/SteelArms while buildings/gear rely on them!).
-                let regressable = [
-                    TechId::EnlightenmentThought,
-                    TechId::Broadsheets,
-                    TechId::PrintingLore,
-                    TechId::BankingCredit,
-                ]
-                .into_iter()
-                .find(|tech| t.known_techs.contains(tech));
-                if let Some(lost) = regressable {
-                    t.known_techs.remove(&lost);
-                    t.tech_progress.insert(lost, 450);
+    // Sack genuinely damages or burns the Library, destroying manuscripts and slowing regional lore!
+    let lib_bid = world
+        .town(siege.town_id)
+        .and_then(|t| {
+            t.buildings.iter().copied().find(|bid| {
+                world
+                    .buildings
+                    .get(bid.index())
+                    .is_some_and(|b| b.kind == BuildingKind::Library && b.condition > 0)
+            })
+        });
+    if let Some(bid) = lib_bid {
+        if world.rng.chance_pct(60) {
+            let mut destroyed_lib = false;
+            let mut lib_tile = center;
+            if let Some(b) = world.buildings.get_mut(bid.index()) {
+                lib_tile = b.tile;
+                b.condition = b.condition.saturating_sub(55);
+                if b.condition == 0 {
+                    destroyed_lib = true;
                 }
             }
+            if destroyed_lib {
+                if world.in_bounds(lib_tile.0 as i32, lib_tile.1 as i32)
+                    && world.tile(lib_tile.0, lib_tile.1).building == Some(bid)
+                {
+                    world.tile_mut(lib_tile.0, lib_tile.1).building = None;
+                }
+                if let Some(t) = world.town_mut(siege.town_id) {
+                    t.buildings.retain(|&id| id != bid);
+                }
+            }
+            if let Some(t) = world.town_mut(siege.town_id) {
+                // Burn half of unfinished research manuscripts
+                for prog in t.tech_progress.values_mut() {
+                    *prog /= 2;
+                }
+            }
+            let lost_tech_lbl = if destroyed_lib {
+                crate::tech::apply_dark_age_sack_regression(world, siege.town_id)
+                    .map(|tech| tech.label())
+            } else {
+                None
+            };
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Tech,
+                true,
+                format!(
+                    "The Library of {} {} during the sack",
+                    town_name,
+                    if destroyed_lib { "burned to ashes" } else { "was looted and scorched" }
+                ),
+                format!(
+                    "Unfinished manuscripts were destroyed{} and regional scholarship suffered.",
+                    lost_tech_lbl
+                        .map(|l| format!(" (lore of {} lost)", l))
+                        .unwrap_or_default()
+                ),
+                Some(siege.town_id),
+                Some(lib_tile),
+                Vec::new(),
+                None,
+            );
         }
     }
 
     // Skilled Refugee Brain Drain out of the fallen city!
     crate::plague::trigger_refugee_brain_drain(world, siege.town_id, &format!("the fall of {}", town_name));
 
+    world.active_scenes.retain(|sc| {
+        !(sc.kind == VisualSceneKind::SiegeAssault
+            && crate::travel::chebyshev_dist(sc.tile, center) <= 5)
+    });
+
     // Update War Occupation & War Goal Score!
     let atk_name = world
         .title(siege.attacker_realm)
         .map(|t| t.name.clone())
         .unwrap_or_else(|| "Attackers".to_string());
-    let def_name = world
-        .title(crate::titles::top_liege(world, def_barony))
-        .map(|t| t.name.clone())
-        .unwrap_or_else(|| town_name.clone());
+    let def_top = crate::titles::top_liege(world, def_barony);
+    let def_name = if def_top == siege.attacker_realm {
+        world
+            .title(def_barony)
+            .map(|t| t.name.clone())
+            .filter(|n| n != &atk_name)
+            .unwrap_or_else(|| format!("Garrison of {}", town_name))
+    } else {
+        world
+            .title(def_top)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| town_name.clone())
+    };
 
     let cause_text = if siege.bread_riot_pressure >= 55 {
         "starving citizens threw open the gates in bread riots"
@@ -632,6 +744,8 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         "Siegecraft trebuchets and rams breached the ramparts"
     } else if siege.siege_plague_active {
         "siege sickness broke the defending garrison"
+    } else if stores_remaining > 0 {
+        "prolonged sapping and assaults forced the defenders to yield"
     } else {
         "depleted granaries forced an honourable gate surrender"
     };
@@ -645,6 +759,18 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
             cavalry: 0,
             archers_marines: 0,
         });
+    let terrain = world.tile(center.0, center.1).terrain;
+    let real_atk_power = world
+        .armies
+        .get(siege.besieger_army.index())
+        .map(|a| crate::war::compute_army_power(world, a, terrain, 0))
+        .filter(|&p| p > 0)
+        .unwrap_or((atk_count as u32) * 140);
+    let def_garrison_cnt = def_losses.saturating_add(4);
+    let real_def_power = ((def_garrison_cnt as f32 * 18.0 * def_gear.multiplier()) * 10.0)
+        .round()
+        .max(10.0) as u32;
+
     let battle_rec = BattleRecord {
         year: world.clock.year,
         season: world.clock.season,
@@ -653,15 +779,15 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         attacker_name: atk_name.clone(),
         defender_name: def_name.clone(),
         attacker_count: atk_count,
-        defender_count: def_losses.saturating_add(4),
+        defender_count: def_garrison_cnt,
         attacker_inf: atk_comp.infantry,
         attacker_cav: atk_comp.cavalry,
         attacker_arch: atk_comp.archers_marines,
-        defender_inf: def_losses.saturating_add(4),
+        defender_inf: def_garrison_cnt,
         defender_cav: 0,
         defender_arch: 0,
-        attacker_power_x10: (atk_count as u32) * 140,
-        defender_power_x10: 550,
+        attacker_power_x10: real_atk_power,
+        defender_power_x10: real_def_power,
         attacker_gear: atk_gear,
         defender_gear: def_gear,
         attacker_cmd_bonus_pct: 10,
@@ -688,29 +814,16 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         ),
     };
 
-    let mut decisive_peace: Option<crate::types::WarOutcome> = None;
+    let _ = is_capital;
     if let Some(war) = world.active_wars.iter_mut().find(|w| w.id == siege.war_id) {
-        let atk_side = war.is_attacker_side(siege.attacker_realm);
-        let sign: i16 = if atk_side { 1 } else { -1 };
-        war.occupied_towns.insert(siege.town_id);
-        war.occupied_by.insert(siege.town_id, siege.attacker_realm);
-        let occ_delta = if is_capital { 40 } else { 28 };
-        war.occupation_score = (war.occupation_score + sign * occ_delta).clamp(-60, 60);
-        if war.target_town == Some(siege.town_id) {
-            war.war_goal_score = (war.war_goal_score + sign * 35).clamp(-40, 40);
-        }
         war.battles.push(battle_rec.clone());
-
-        // Immediate 100% decisive peace (`war_score_100_snapback == 0`)!
-        if let Some(&primary_atk) = war.attackers.first() {
-            let score = war.score_for(primary_atk);
-            if score >= 100 {
-                decisive_peace = Some(crate::types::WarOutcome::AttackerVictory);
-            } else if score <= -100 {
-                decisive_peace = Some(crate::types::WarOutcome::DefenderVictory);
-            }
-        }
     }
+    let decisive_peace = crate::war::apply_occupation_war_score(
+        world,
+        siege.war_id,
+        siege.town_id,
+        siege.attacker_realm,
+    );
     if let Some(t) = world.town_mut(siege.town_id) {
         t.last_battle = Some(battle_rec);
     }
@@ -740,6 +853,43 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
 
     if let Some(outcome) = decisive_peace {
         crate::war::end_war(world, siege.war_id, outcome);
+    }
+}
+
+/// Atomically lifts any active siege conducted by `army_id`, clearing `Town::under_siege`,
+/// `Town::blockaded_by`, and lingering `SiegeAssault` scenes (`B-13`).
+pub fn lift_sieges_for_army(world: &mut SimWorld, army_id: ArmyId) {
+    let freed_towns: Vec<TownId> = world
+        .sieges
+        .iter()
+        .filter(|s| s.besieger_army == army_id)
+        .map(|s| s.town_id)
+        .collect();
+    if freed_towns.is_empty() {
+        return;
+    }
+    world.sieges.retain(|s| s.besieger_army != army_id);
+    for tid in &freed_towns {
+        if let Some(t) = world.town_mut(*tid) {
+            t.under_siege = None;
+            t.blockaded_by = None;
+            t.in_riot = false;
+        }
+        if let Some(c) = world.town(*tid).map(|t| t.center) {
+            world.active_scenes.retain(|sc| {
+                !(sc.kind == VisualSceneKind::SiegeAssault
+                    && crate::travel::chebyshev_dist(sc.tile, c) <= 5)
+            });
+        }
+    }
+    for ship in &mut world.ships {
+        if ship.active
+            && ship
+                .blockading_town
+                .is_some_and(|bt| freed_towns.contains(&bt))
+        {
+            ship.blockading_town = None;
+        }
     }
 }
 

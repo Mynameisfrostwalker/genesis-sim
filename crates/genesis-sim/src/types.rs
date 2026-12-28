@@ -106,20 +106,27 @@ pub mod text {
 // ============================================================================
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum WorldSize {
     Small,
     Standard,
+    #[default]
     Grand,
+    Vast,
+    Colossal,
+    Titanic,
 }
 
-impl Default for WorldSize {
-    fn default() -> Self {
-        Self::Grand
-    }
-}
 
 impl WorldSize {
-    pub const ALL: [WorldSize; 3] = [Self::Small, Self::Standard, Self::Grand];
+    pub const ALL: [WorldSize; 6] = [
+        Self::Small,
+        Self::Standard,
+        Self::Grand,
+        Self::Vast,
+        Self::Colossal,
+        Self::Titanic,
+    ];
 
     #[inline]
     pub const fn dimensions(self) -> (u16, u16) {
@@ -127,6 +134,9 @@ impl WorldSize {
             Self::Small => (128, 96),
             Self::Standard => (160, 112),
             Self::Grand => (224, 160),
+            Self::Vast => (512, 384),
+            Self::Colossal => (1024, 768),
+            Self::Titanic => (2000, 2000),
         }
     }
 
@@ -140,11 +150,34 @@ impl WorldSize {
         self.dimensions().1
     }
 
+    #[inline]
+    pub const fn min_town_spacing(self) -> u16 {
+        match self {
+            Self::Small | Self::Standard | Self::Grand => MIN_TOWN_SPACING,
+            Self::Vast => 36,
+            Self::Colossal => 56,
+            Self::Titanic => 88,
+        }
+    }
+
+    #[inline]
+    pub const fn default_minimap_zoom(self) -> f32 {
+        match self {
+            Self::Small | Self::Standard | Self::Grand => 1.0,
+            Self::Vast => 2.2,
+            Self::Colossal => 4.0,
+            Self::Titanic => 7.5,
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Small => "Small (128x96)",
             Self::Standard => "Standard (160x112)",
             Self::Grand => "Grand (224x160)",
+            Self::Vast => "Vast (512x384)",
+            Self::Colossal => "Colossal (1024x768)",
+            Self::Titanic => "Titanic (2000x2000)",
         }
     }
 
@@ -153,6 +186,9 @@ impl WorldSize {
             Self::Small => 2,
             Self::Standard => 3,
             Self::Grand => 4,
+            Self::Vast => 6,
+            Self::Colossal => 8,
+            Self::Titanic => 10,
         }
     }
 }
@@ -162,17 +198,14 @@ fn default_true() -> bool {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum MysticismMode {
     Historical,
+    #[default]
     Grounded,
     HighMythic,
 }
 
-impl Default for MysticismMode {
-    fn default() -> Self {
-        Self::Grounded
-    }
-}
 
 impl MysticismMode {
     pub const ALL: [MysticismMode; 3] = [Self::Historical, Self::Grounded, Self::HighMythic];
@@ -259,6 +292,15 @@ pub struct TownLockLedger {
     /// `town_id -> expires_year` (12-year post-crushed-rebellion garrison lockdown).
     #[serde(default)]
     pub crushed_rebellion_until: BTreeMap<TownId, u32>,
+    /// `(embargoing_realm, target_realm) -> expires_year` (chokepoint trade embargoes).
+    #[serde(default, with = "btree_as_vec")]
+    pub trade_embargo_until: BTreeMap<(TitleId, TitleId), u32>,
+    /// `person_id -> banishing_realm` (realm-wide banishment across Town / Duchy / Kingdom / Empire).
+    #[serde(default)]
+    pub realm_exiles: BTreeMap<PersonId, TitleId>,
+    /// `camp_id -> total_day` cooldown preventing OutlawBand wall-bounce loops.
+    #[serde(default)]
+    pub camp_raid_cooldown: BTreeMap<CampId, u32>,
 }
 
 impl TownLockLedger {
@@ -350,12 +392,40 @@ impl TownLockLedger {
         Ok(())
     }
 
+    #[inline]
+    pub fn is_embargoed(&self, by_realm: TitleId, target_realm: TitleId, current_year: u32) -> bool {
+        self.trade_embargo_until
+            .get(&(by_realm, target_realm))
+            .is_some_and(|&until| until > current_year)
+    }
+
+    pub fn set_embargo(
+        &mut self,
+        by_realm: TitleId,
+        target_realm: TitleId,
+        current_year: u32,
+        duration_years: u32,
+    ) {
+        let expires = current_year.saturating_add(duration_years.max(1));
+        self.trade_embargo_until
+            .entry((by_realm, target_realm))
+            .and_modify(|e| *e = (*e).max(expires))
+            .or_insert(expires);
+    }
+
+    pub fn clear_embargo(&mut self, realm_a: TitleId, realm_b: TitleId) {
+        self.trade_embargo_until.remove(&(realm_a, realm_b));
+        self.trade_embargo_until.remove(&(realm_b, realm_a));
+    }
+
     pub fn prune_expired(&mut self, current_year: u32) {
         self.town_truce_until
             .retain(|_, &mut until| until > current_year);
         self.town_fealty_lock_until
             .retain(|_, &mut until| until > current_year);
         self.crushed_rebellion_until
+            .retain(|_, &mut until| until > current_year);
+        self.trade_embargo_until
             .retain(|_, &mut until| until > current_year);
     }
 }
@@ -650,16 +720,18 @@ pub struct SeaGraph {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RouteCache {
-    /// Cached sea waypoints between town pairs `(min(a,b), max(a,b))`.
-    #[serde(default, with = "btree_as_vec")]
+    /// Cached sea waypoints between town pairs `(min(a,b), max(a,b))` — rebuilt lazily (`S-8`).
+    #[serde(skip)]
     pub sea_routes: BTreeMap<(TownId, TownId), Vec<(u16, u16)>>,
-    /// Cached land waypoints between town pairs `(min(a,b), max(a,b))`.
-    #[serde(default, with = "btree_as_vec")]
+    /// Cached land waypoints between town pairs `(min(a,b), max(a,b))` — rebuilt lazily (`S-8`).
+    #[serde(skip)]
     pub land_routes: BTreeMap<(TownId, TownId), Vec<(u16, u16)>>,
     /// Precomputed outside-wall coastal landing beachheads per coastal town.
     #[serde(default)]
     pub outer_beachheads: BTreeMap<TownId, Vec<(u16, u16)>>,
+    #[serde(skip)]
     pub total_searches: u64,
+    #[serde(skip)]
     pub failed_searches: u64,
 }
 
@@ -950,6 +1022,15 @@ pub struct EconomyLedger {
     pub total_wages_paid: u64,
     pub total_tolls_collected: u64,
     pub total_ransoms_paid: u64,
+    /// Conserved Faith Treasuries funded by tithes & pilgrim offerings.
+    #[serde(default)]
+    pub faith_treasuries: BTreeMap<FaithId, u32>,
+    /// Latest visible church expenditure / political act per faith (surfaced in UI & Temple hover).
+    #[serde(default)]
+    pub faith_last_spend: BTreeMap<FaithId, String>,
+    /// Physical Traveling Scholars currently carrying `(TechId, dest_town)` manuscripts on the map.
+    #[serde(default)]
+    pub scholar_manuscripts: BTreeMap<PersonId, (TechId, TownId)>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug, Serialize, Deserialize)]
@@ -1052,7 +1133,18 @@ pub enum BuildingKind {
 
 impl BuildingKind {
     pub fn is_unique_per_town(self) -> bool {
-        !matches!(self, Self::Dwelling | Self::FarmPlot | Self::Pasture)
+        matches!(
+            self,
+            Self::Campfire
+                | Self::TownHall
+                | Self::Granary
+                | Self::Well
+                | Self::Market
+                | Self::Temple
+                | Self::Library
+                | Self::Dock
+                | Self::Graveyard
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -1313,6 +1405,17 @@ pub enum ColonyStage {
     SelfSufficientDominion,
 }
 
+impl ColonyStage {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Metropole => "Homeland",
+            Self::Outpost => "Outpost",
+            Self::SupportedColony => "Supported Colony",
+            Self::SelfSufficientDominion => "Self-Sufficient Dominion",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct PowerBlocs {
     pub nobility: u8, // Sum of all 4 == 100
@@ -1388,6 +1491,8 @@ impl FleetRoster {
 #[derive(Copy, Clone, Default, Debug, Serialize, Deserialize)]
 pub struct TownLedger {
     pub tax_income: i32,
+    #[serde(default)]
+    pub vassal_tribute: i32,
     pub toll_income: i32,
     pub trade_profit: i32,
     pub garrison_wages: i32,
@@ -1522,6 +1627,10 @@ pub struct Town {
     #[serde(default)]
     pub seasonal_ledger: TownLedger,
     #[serde(default)]
+    pub last_season_ledger: TownLedger,
+    #[serde(default)]
+    pub credit_frozen_until_year: u32,
+    #[serde(default)]
     pub colonial_charter_vassal: bool,
     #[serde(default = "default_wage_bp")]
     pub dynamic_wage_bp: u16,
@@ -1545,6 +1654,12 @@ pub struct WandererBand {
     pub campfire_lit: bool,
     pub camp_days: u8,
     pub founded_town: Option<TownId>,
+    #[serde(default)]
+    pub is_nomadic: bool,
+    #[serde(default)]
+    pub nomad_migrations_left: u8,
+    #[serde(default)]
+    pub nomad_raid_cooldown: u8,
 }
 
 // ============================================================================
@@ -1585,6 +1700,17 @@ pub enum GovernmentForm {
 }
 
 impl GovernmentForm {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TribalChiefdom => "Tribal Chiefdom",
+            Self::FeudalMonarchy => "Feudal Monarchy",
+            Self::MaritimeRepublic => "Maritime Republic",
+            Self::FreeCharteredCity => "Free Chartered City",
+            Self::Theocracy => "Theocracy",
+            Self::HighlandClan => "Highland Clan",
+        }
+    }
+
     pub fn ruler_title(self, tier: TitleTier, is_vassal: bool) -> &'static str {
         match (self, tier, is_vassal) {
             (Self::MaritimeRepublic, TitleTier::Empire | TitleTier::Kingdom, false) => "High Archon",
@@ -1630,6 +1756,16 @@ pub enum AuthorityLevel {
     High,
 }
 
+impl AuthorityLevel {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug, Serialize, Deserialize)]
 pub enum ObligationLevel {
     Low,
@@ -1669,6 +1805,17 @@ pub enum SpecialRight {
     ReligiousProtection,
     CoinageTradeRights,
     TitleRevocationProtection,
+}
+
+impl SpecialRight {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GuaranteedCouncilSeat => "Guaranteed Council Seat",
+            Self::ReligiousProtection => "Religious Protection",
+            Self::CoinageTradeRights => "Coinage & Trade Rights",
+            Self::TitleRevocationProtection => "Title Revocation Protection",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1878,6 +2025,18 @@ pub enum PactKind {
     Federation,
 }
 
+impl PactKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Alliance => "Alliance",
+            Self::NonAggression => "Non-Aggression Pact",
+            Self::DefensivePact => "Defensive Pact",
+            Self::TradeCharter => "Trade Charter",
+            Self::Federation => "Federation",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiplomaticPact {
     pub id: PactId,
@@ -1893,6 +2052,17 @@ pub enum GuildKind {
     SmithsAndMasons,
     WeaversAndArtisans,
     Shipwrights,
+}
+
+impl GuildKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Merchants => "Merchants",
+            Self::SmithsAndMasons => "Smiths & Masons",
+            Self::WeaversAndArtisans => "Weavers & Artisans",
+            Self::Shipwrights => "Shipwrights",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2010,6 +2180,18 @@ pub enum BurgherRank {
     Patrician,
 }
 
+impl BurgherRank {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Apprentice => "Apprentice",
+            Self::Journeyman => "Journeyman",
+            Self::Master => "Master",
+            Self::Guildmaster => "Guildmaster",
+            Self::Patrician => "Patrician",
+        }
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
 pub enum CommonerWork {
     FreeholderFarmer,
@@ -2023,6 +2205,22 @@ pub enum CommonerWork {
     Laborer,
 }
 
+impl CommonerWork {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FreeholderFarmer => "Freeholder Farmer",
+            Self::TenantFarmer => "Tenant Farmer",
+            Self::Woodcutter => "Woodcutter",
+            Self::Miner => "Miner",
+            Self::Fisher => "Fisher",
+            Self::Shepherd => "Shepherd",
+            Self::Watchman => "Watchman",
+            Self::Sailor => "Sailor",
+            Self::Laborer => "Laborer",
+        }
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
 pub enum OutcastKind {
     Exile,
@@ -2031,6 +2229,19 @@ pub enum OutcastKind {
     Outlaw,
     Corsair,
     WanderingBard,
+}
+
+impl OutcastKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Exile => "Exile",
+            Self::Adventurer => "Adventurer",
+            Self::Mercenary => "Mercenary",
+            Self::Outlaw => "Outlaw",
+            Self::Corsair => "Corsair",
+            Self::WanderingBard => "Wandering Bard",
+        }
+    }
 }
 
 /// Canonical mutually exclusive Social Role (impossible for Ruler/Clergy/Noble to do tenant labor!).
@@ -2133,6 +2344,8 @@ pub struct FieldMission {
     pub returning_home: bool,
     #[serde(default)]
     pub path: Vec<(u16, u16)>,
+    #[serde(default)]
+    pub discovered_towns: Vec<TownId>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -2316,6 +2529,23 @@ pub enum RelationshipKind {
     Ward,
     Hostage,
     SwornVengeance,
+}
+
+impl RelationshipKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Friend => "Friend",
+            Self::BestFriend => "Best Friend",
+            Self::Rival => "Rival",
+            Self::Nemesis => "Nemesis",
+            Self::Lover => "Lover",
+            Self::Mentor => "Mentor",
+            Self::Apprentice => "Apprentice",
+            Self::Ward => "Ward",
+            Self::Hostage => "Diplomatic Hostage",
+            Self::SwornVengeance => "Sworn Vengeance",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2632,6 +2862,19 @@ pub enum SecretKind {
     TreasonousConspirator,
 }
 
+impl SecretKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Murderer => "Murderer",
+            Self::SecretHeretic => "Secret Heretic",
+            Self::Embezzler => "Embezzler",
+            Self::ForbiddenLover => "Forbidden Lover",
+            Self::BastardParentage => "Bastard Parentage",
+            Self::TreasonousConspirator => "Treasonous Conspirator",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Secret {
     pub id: SecretId,
@@ -2648,6 +2891,15 @@ pub struct Secret {
 pub enum HookStrength {
     Weak,
     Strong,
+}
+
+impl HookStrength {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Weak => "Weak",
+            Self::Strong => "Strong",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3399,6 +3651,17 @@ pub enum WarOutcome {
     Invalidated,
 }
 
+impl WarOutcome {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AttackerVictory => "Attacker Victory",
+            Self::DefenderVictory => "Defender Victory",
+            Self::WhitePeace => "White Peace",
+            Self::Invalidated => "Invalidated",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BattleRecord {
     pub year: u32,
@@ -3557,6 +3820,14 @@ pub struct Army {
     pub days_since_landing: u16,
     #[serde(default)]
     pub stuck_phases: u16,
+    #[serde(default)]
+    pub retreat_phases: u8,
+    #[serde(default)]
+    pub battle_cooldown_phases: u8,
+    #[serde(default)]
+    pub engaged_with: Option<ArmyId>,
+    #[serde(default)]
+    pub battle_phase: u8, // 0 = Marching, 1 = Skirmish, 2 = Main Clash, 3 = Rout/Pursuit
     pub active: bool,
 }
 
@@ -3620,6 +3891,24 @@ pub struct Caravan {
     pub path: Vec<(u16, u16)>,
     pub good: GoodKind,
     pub amount: u16,
+    #[serde(default)]
+    pub sold_good: Option<GoodKind>,
+    #[serde(default)]
+    pub sold_amount: u16,
+    #[serde(default)]
+    pub profit_earned: u32,
+    #[serde(default)]
+    pub starting_purse: u32,
+    #[serde(default)]
+    pub return_cargo_cost: u32,
+    #[serde(default)]
+    pub tolls_and_losses: u32,
+    #[serde(default)]
+    pub mounted: bool,
+    #[serde(default)]
+    pub escort_guards: u8,
+    #[serde(default)]
+    pub is_smuggler: bool,
     pub gold_carried: u32,
     pub returning: bool,
     pub active: bool,
@@ -3895,6 +4184,25 @@ pub enum ChronicleCategory {
     God,
 }
 
+impl ChronicleCategory {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Founding => "Founding",
+            Self::War => "War",
+            Self::Politics => "Politics",
+            Self::Dynasty => "Dynasty",
+            Self::Economy => "Economy",
+            Self::Faith => "Faith",
+            Self::Tech => "Tech",
+            Self::Intrigue => "Intrigue",
+            Self::Mystic => "Mystic",
+            Self::Climate => "Climate",
+            Self::Culture => "Culture",
+            Self::God => "Divine",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChronicleEntry {
     pub id: ChronicleId,
@@ -3979,6 +4287,19 @@ pub enum PrayerKind {
     SmiteTyrant,
 }
 
+impl PrayerKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RainForCrops => "Rain for Crops",
+            Self::HealPlague => "Heal Plague",
+            Self::BlessHeir => "Bless Heir",
+            Self::VictoryInWar => "Victory in War",
+            Self::InsightWisdom => "Insight & Wisdom",
+            Self::SmiteTyrant => "Smite Tyrant",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrayerRequest {
     pub id: PrayerId,
@@ -3996,6 +4317,16 @@ pub enum DivineAspect {
     Merciful,
     Wrathful,
     Arcane,
+}
+
+impl DivineAspect {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Merciful => "Merciful",
+            Self::Wrathful => "Wrathful",
+            Self::Arcane => "Arcane",
+        }
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]

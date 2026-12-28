@@ -291,11 +291,19 @@ pub fn apply_dark_age_sack_regression(world: &mut SimWorld, town_id: TownId) -> 
         return None;
     }
 
-    let has_stone_walls = town.wall_tier >= 2
+    let has_stone_works = town.wall_tier >= 2
+        || town.dock_tier >= 2
+        || town.wall_tiles.iter().any(|&(x, y)| {
+            world.in_bounds(x as i32, y as i32) && world.tile(x, y).wall == WallKind::StoneWall
+        })
+        || world
+            .bridges
+            .iter()
+            .any(|b| b.town_id == town_id && b.material == BridgeMaterial::StoneArch)
         || world
             .scaffolds
             .iter()
-            .any(|s| s.town_id == town_id && s.is_wall && s.target_tier >= 2);
+            .any(|s| s.town_id == town_id && (s.is_wall || s.is_bridge) && s.target_tier >= 2);
     let has_market = town.buildings.iter().any(|bid| {
         world
             .buildings
@@ -321,7 +329,7 @@ pub fn apply_dark_age_sack_regression(world: &mut SimWorld, town_id: TownId) -> 
         .copied()
         .filter(|&t| {
             t.era() >= Era::Era2
-                && !(t == TechId::Masonry && has_stone_walls)
+                && !(t == TechId::Masonry && has_stone_works)
                 && !(t == TechId::Mathematics && has_market)
                 && !(t == TechId::Metallurgy && has_smithy)
                 && !(t == TechId::SteelArms && town.gear_tier >= GearTier::Tier3)
@@ -441,10 +449,10 @@ fn advance_town_research(world: &mut SimWorld, town_id: TownId) {
         base_pts = (base_pts * 110) / 100;
     }
     if known_techs.contains(&TechId::Universities) {
-        base_pts = (base_pts * 112) / 100;
+        base_pts = (base_pts * 122) / 100;
     }
     if known_techs.contains(&TechId::EnlightenmentThought) {
-        base_pts = (base_pts * 110) / 100;
+        base_pts = (base_pts * 115) / 100;
     }
 
     // Mythic Site & Artifact scholarship multipliers
@@ -469,8 +477,8 @@ fn advance_town_research(world: &mut SimWorld, town_id: TownId) {
         Era::Era2 => 16,
         Era::Era3 => 20,
         Era::Era4 => 26,
-        Era::Era5 => 34,
-        Era::Era6 => 42,
+        Era::Era5 => 38,
+        Era::Era6 => 48,
     };
     if let Some(f) = focus {
         grant_experiential_tech_progress(world, town_id, f, base_pts.min(era_cap) as u16);
@@ -672,13 +680,28 @@ fn diffuse_techs_between_towns(world: &mut SimWorld, town_ids: &[TownId]) {
             if same_realm {
                 rate = (rate * 150) / 100; // Explicit +50% intra-realm tech diffusion!
             }
-            if ob.known_techs.contains(&TechId::PrintingLore)
-                || ob.known_techs.contains(&TechId::Broadsheets)
-            {
-                rate = (rate * 130) / 100;
+            if ob.known_techs.contains(&TechId::PrintingLore) {
+                rate = (rate * 125) / 100;
+            }
+            if ob.known_techs.contains(&TechId::Broadsheets) {
+                rate = (rate * 120) / 100;
+            }
+            if ob.known_techs.contains(&TechId::Universities) {
+                rate = (rate * 115) / 100;
             }
             if known_a.contains(&TechId::Writing) {
                 rate = rate.saturating_add(3);
+            }
+            let dest_has_library = world.town(tid).is_some_and(|t| {
+                t.buildings.iter().any(|bid| {
+                    world
+                        .buildings
+                        .get(bid.index())
+                        .is_some_and(|b| b.kind == BuildingKind::Library && b.condition > 0)
+                })
+            });
+            if !dest_has_library && era >= Era::Era2 {
+                rate = ((rate * 65) / 100).max(3); // Losing or lacking a Library slows regional lore diffusion!
             }
             rate = rate.min(26);
 

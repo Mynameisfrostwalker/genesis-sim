@@ -58,6 +58,44 @@ pub fn known_world_counts(world: &SimWorld, town_id: TownId) -> (usize, usize) {
     world.known_world_counts(town_id)
 }
 
+/// Computes effective diplomatic & military travel distance from `from_town` to `to_town`:
+/// - Horse-rich realms project 35% farther overland,
+/// - Naval realms with upgraded ports/shipbuilding project 30-45% farther by sea,
+/// - Contiguous neighbors / enclaves (raw distance <= 32) receive a strong priority bonus.
+pub fn effective_travel_distance(world: &SimWorld, from_town: TownId, to_town: TownId) -> u32 {
+    let (Some(a), Some(b)) = (world.town(from_town), world.town(to_town)) else {
+        return 999;
+    };
+    let raw = crate::travel::chebyshev_dist(a.center, b.center) as u32;
+    let same_lm = a.landmass_id != 0 && a.landmass_id == b.landmass_id;
+
+    let mut eff = if same_lm {
+        let has_horses = a.stockpiles[crate::types::GoodKind::Horses as usize] >= 2
+            || a.regional_goods.contains(&crate::types::GoodKind::Horses);
+        if has_horses {
+            (raw * 65) / 100
+        } else {
+            raw
+        }
+    } else if a.has_ocean_access && b.has_ocean_access && a.dock_tier > 0 {
+        let sea_power = a.dock_tier >= 2
+            || a.known_techs.contains(&TechId::Shipbuilding)
+            || a.known_techs.contains(&TechId::OceanNavigation);
+        if sea_power {
+            (raw * 58) / 100
+        } else {
+            (raw * 75) / 100
+        }
+    } else {
+        raw.saturating_add(160)
+    };
+
+    if same_lm && raw <= 32 {
+        eff = eff.saturating_sub(16).max(4);
+    }
+    eff
+}
+
 // ============================================================================
 // Delayed Carrier-Driven Intel, Rumor Chains & Shared Realm Maps
 // ============================================================================
@@ -239,7 +277,7 @@ pub fn form_pact(
         return Ok(existing.id);
     }
 
-    let pid = PactId(world.pacts.len() as u32);
+    let pid = world.alloc_pact_id();
     world.pacts.push(DiplomaticPact {
         id: pid,
         kind,
@@ -288,6 +326,7 @@ pub fn form_pact(
                             sponsor_id: None,
                             returning_home: false,
                             path: Vec::new(),
+                            discovered_towns: Vec::new(),
                         },
                     };
                 }
@@ -602,6 +641,7 @@ pub fn offer_voluntary_fealty(
         .pacts
         .retain(|p| p.realm_a != v_top && p.realm_b != v_top);
     sync_shared_realm_maps(world, l_top);
+    crate::titles::reconcile_all_titles(world);
 
     let v_name = world.title(v_top).map(|t| t.name.clone()).unwrap_or_default();
     let l_name = world.title(l_top).map(|t| t.name.clone()).unwrap_or_default();
@@ -640,6 +680,9 @@ pub fn step_day_bucket(world: &mut SimWorld, bucket: usize) {
     if bucket == 0 {
         prune_invalid_pacts(world);
         mature_betrothals(world);
+        if world.clock.day_in_season == 1 {
+            step_personal_unions_and_succession_crises(world);
+        }
         let active_war_ids: Vec<WarId> = world.active_wars.iter().map(|w| w.id).collect();
         for wid in active_war_ids {
             call_allies_to_war(world, wid);
@@ -764,17 +807,34 @@ pub fn handle_first_contact(
     let ra = crate::titles::town_top_realm(world, town_a).and_then(|r| world.title(r)).and_then(|t| t.holder);
     let rb = crate::titles::town_top_realm(world, town_b).and_then(|r| world.title(r)).and_then(|t| t.holder);
     let reception = if let (Some(ha), Some(hb)) = (ra, rb) {
-        let warm = world.person(ha).is_some_and(|p| p.mind.generous_vs_greedy > 10 || p.mind.gregarious_vs_shy > 15);
-        let wary = world.person(hb).is_some_and(|p| p.mind.brave_vs_cautious < -20 || p.mind.compassionate_vs_cruel < -20);
-        if warm && !wary {
+        let warm = world.person(ha).is_some_and(|p| {
+            p.mind.generous_vs_greedy > 10
+                || p.mind.gregarious_vs_shy > 15
+                || p.mind.compassionate_vs_cruel > 20
+        });
+        let hostile = world.person(hb).is_some_and(|p| {
+            p.traits.contains(&Trait::Cruel)
+                || p.traits.contains(&Trait::Wrathful)
+                || p.mind.compassionate_vs_cruel < -45
+                || (p.mind.brave_vs_cautious < -45 && p.mind.compassionate_vs_cruel < -15)
+        });
+        let cautious = world
+            .person(hb)
+            .is_some_and(|p| p.mind.brave_vs_cautious < -20);
+        if warm && !hostile {
             crate::people::add_opinion_modifier(world, ha, hb, "First Contact Gifts".to_string(), 15, Some(15));
             crate::people::add_opinion_modifier(world, hb, ha, "First Contact Gifts".to_string(), 15, Some(15));
             "gifts were exchanged"
-        } else if wary {
-            crate::people::add_opinion_modifier(world, hb, ha, "Wary First Contact".to_string(), -10, Some(10));
+        } else if hostile {
+            crate::people::add_opinion_modifier(world, hb, ha, "Hostile First Contact".to_string(), -10, Some(10));
             "envoys were met with stern warnings"
+        } else if cautious {
+            crate::people::add_opinion_modifier(world, hb, ha, "Formal First Contact".to_string(), 4, Some(10));
+            "envoys exchanged formal greetings"
         } else {
-            "envoys established first contact"
+            crate::people::add_opinion_modifier(world, ha, hb, "Peaceful First Contact".to_string(), 6, Some(10));
+            crate::people::add_opinion_modifier(world, hb, ha, "Peaceful First Contact".to_string(), 6, Some(10));
+            "envoys established peaceful first contact"
         }
     } else {
         "scouts established first contact"
@@ -864,8 +924,6 @@ fn mature_betrothals(world: &mut SimWorld) {
                 let b_ruler = crate::titles::is_sitting_ruler(world, b);
                 let (mover, stayer, from_t, to_t) = if b_ruler && !a_ruler {
                     (a, b, ta, tb)
-                } else if !b_ruler {
-                    (b, a, tb, ta)
                 } else {
                     (b, a, tb, ta)
                 };
@@ -910,6 +968,7 @@ fn mature_betrothals(world: &mut SimWorld) {
                                         sponsor_id: None,
                                         returning_home: true,
                                         path: walk_path,
+                                        discovered_towns: Vec::new(),
                                     },
                                 };
                             } else {
@@ -942,12 +1001,67 @@ fn mature_betrothals(world: &mut SimWorld) {
             }
         }
 
-        if let (Some(ra), Some(rb)) = (
-            crate::titles::primary_title(world, a).map(|t| crate::titles::top_liege(world, t)),
-            crate::titles::primary_title(world, b).map(|t| crate::titles::top_liege(world, t)),
-        ) {
+        // Royal Marriage Diplomacy (`E-5`): conserved gold dowry, Alliance upgrade & weak dynastic claim!
+        let ra_opt = crate::titles::primary_title(world, a)
+            .map(|t| crate::titles::top_liege(world, t))
+            .or_else(|| town_a.and_then(|ta| crate::titles::town_top_realm(world, ta)));
+        let rb_opt = crate::titles::primary_title(world, b)
+            .map(|t| crate::titles::top_liege(world, t))
+            .or_else(|| town_b.and_then(|tb| crate::titles::town_top_realm(world, tb)));
+        if let (Some(ra), Some(rb)) = (ra_opt, rb_opt) {
             if ra != rb {
+                // Conserved dowry transfer between sovereign capitals (up to 30g, bounded by treasury / 6)
+                if let (Some(ca), Some(cb)) = (
+                    crate::titles::realm_capital_town(world, ra),
+                    crate::titles::realm_capital_town(world, rb),
+                ) {
+                    let dowry = world
+                        .town(ca)
+                        .map(|t| 30u32.min(t.treasury / 6))
+                        .unwrap_or(0);
+                    if dowry >= 8 {
+                        let _ = crate::economy::transfer_town_gold(world, ca, cb, dowry);
+                    }
+                }
                 let _ = form_pact(world, ra, rb, PactKind::Alliance);
+                if let (Some(ha), Some(hb)) = (
+                    world.person(a).map(|p| p.house_id),
+                    world.person(b).map(|p| p.house_id),
+                ) {
+                    if ha != hb {
+                        crate::people::record_house_memory(
+                            world,
+                            ha,
+                            hb,
+                            false,
+                            18,
+                            "Royal marriage and dowry alliance".to_string(),
+                            35,
+                        );
+                        crate::people::record_house_memory(
+                            world,
+                            hb,
+                            ha,
+                            false,
+                            18,
+                            "Royal marriage and dowry alliance".to_string(),
+                            35,
+                        );
+                    }
+                }
+                // Grant a weak dynastic claim on the partner's Duchy+ crown to enable peaceful Personal Unions
+                let year = world.clock.year;
+                if world.title(rb).is_some_and(|t| t.tier >= TitleTier::Duchy) {
+                    if let Some(pa) = world.person_mut(a) {
+                        if !pa.claims.iter().any(|c| c.title_id == rb) {
+                            pa.claims.push(crate::types::TitleClaim {
+                                title_id: rb,
+                                strong: false,
+                                acquired_year: year,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -993,6 +1107,14 @@ fn evaluate_macro_ai_diplomacy(
     if neighbor_realms.is_empty() {
         return;
     }
+    let mut ranked_neighbors: Vec<(u32, TitleId)> = neighbor_realms
+        .into_iter()
+        .filter_map(|other| {
+            let ocap = crate::titles::realm_capital_town(world, other)?;
+            Some((effective_travel_distance(world, my_cap, ocap), other))
+        })
+        .collect();
+    ranked_neighbors.sort_by_key(|&(dist, tid)| (dist, tid));
 
     // 16-Axis personality weights
     let war_appetite: i32 = (ruler.mind.brave_vs_cautious as i32)
@@ -1005,7 +1127,7 @@ fn evaluate_macro_ai_diplomacy(
         + (ruler.mind.gregarious_vs_shy as i32)
         + if ruler.traits.contains(&Trait::Just) { 20 } else { 0 };
 
-    for other_realm in neighbor_realms {
+    for (eff_dist, other_realm) in ranked_neighbors {
         let Some(other_cap) = crate::titles::realm_capital_town(world, other_realm) else {
             continue;
         };
@@ -1045,8 +1167,7 @@ fn evaluate_macro_ai_diplomacy(
             && ruler.mind.ambitious_vs_content < 20
             && world.clock.year >= 12
             && world.rng.chance_pct(15)
-        {
-            if offer_voluntary_fealty(
+            && offer_voluntary_fealty(
                 world,
                 my_realm,
                 other_realm,
@@ -1058,7 +1179,6 @@ fn evaluate_macro_ai_diplomacy(
                     world.counters.personality_macro_events.saturating_add(1);
                 return;
             }
-        }
 
         // Path B: Trade Charter / Alliance / Defensive Pact
         if op >= 10 && !crate::war::are_realms_at_war(world, my_realm, other_realm) {
@@ -1086,20 +1206,21 @@ fn evaluate_macro_ai_diplomacy(
             }
         }
 
-        // Path C: Dynastic Betrothal / Marriage (organic Personal Union seeds!)
-        if op >= 5 && world.rng.chance_pct(10) {
+        // Path C: Noble Marriage Bias — rulers & noble heirs strongly prefer cross-realm royal matches!
+        if op >= -5 && world.rng.chance_pct(28) {
             if let Some(my_cand) = find_unmarried_royal(world, ruler_id) {
                 if let Some(their_cand) = find_unmarried_royal(world, other_holder) {
                     let genders_ok = world.person(my_cand).map(|p| p.gender)
                         != world.person(their_cand).map(|p| p.gender);
                     if genders_ok {
-                        let bid = BetrothalId(world.betrothals.len() as u32);
+                        let pact_opt = form_pact(world, my_realm, other_realm, PactKind::NonAggression).ok();
+                        let bid = world.alloc_betrothal_id();
                         world.betrothals.push(Betrothal {
                             id: bid,
                             person_a: my_cand,
                             person_b: their_cand,
                             arranged_year: world.clock.year,
-                            pact_id: None,
+                            pact_id: pact_opt,
                         });
                         if let Some(pa) = world.person_mut(my_cand) {
                             pa.betrothal = Some(bid);
@@ -1107,21 +1228,80 @@ fn evaluate_macro_ai_diplomacy(
                         if let Some(pb) = world.person_mut(their_cand) {
                             pb.betrothal = Some(bid);
                         }
-                        let _ = form_pact(world, my_realm, other_realm, PactKind::Alliance);
+                        let earnest = 15u32.min(my_treasury / 8);
+                        if earnest >= 5 {
+                            let _ = crate::economy::transfer_town_gold(world, my_cap, other_cap, earnest);
+                        }
                         return;
                     }
                 }
             }
         }
 
-        // Path D: Personality-Driven Wars (Conquest, De Jure, Holy War, Mythic Site War, Debt War)
+        // Path C2: Chokepoint Trade Embargo (realms holding Bridges, River/Sea Ports, or Mountain Passes can embargo rivals!)
+        let year_now = world.clock.year;
+        let controls_chokepoint = my_towns.iter().any(|&tid| {
+            world.town(tid).is_some_and(|t| {
+                !t.bridges.is_empty()
+                    || (t.has_ocean_access && t.dock_tier >= 1)
+                    || world.tile(t.center.0, t.center.1).terrain == crate::types::TerrainKind::MountainPass
+            })
+        });
+        let already_embargoing = world
+            .town_locks
+            .is_embargoed(my_realm, other_realm, year_now);
+        let being_embargoed = world
+            .town_locks
+            .is_embargoed(other_realm, my_realm, year_now);
+
+        if controls_chokepoint
+            && !already_embargoing
+            && op <= -12
+            && year_now >= 15
+            && !crate::war::are_realms_at_war(world, my_realm, other_realm)
+            && world.rng.chance_pct(18)
+        {
+            world
+                .town_locks
+                .set_embargo(my_realm, other_realm, year_now, 10);
+            let my_nm = world.title(my_realm).map(|t| t.name.clone()).unwrap_or_default();
+            let oth_nm = world.title(other_realm).map(|t| t.name.clone()).unwrap_or_default();
+            let cap_tile = world.town(my_cap).map(|t| t.center);
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Economy,
+                false,
+                format!("{} imposed a chokepoint trade embargo on {}", my_nm, oth_nm),
+                "Bridges, passes, and harbours were closed to rival merchants (smugglers may still slip past).".to_string(),
+                Some(my_cap),
+                cap_tile,
+                vec![ruler_id, other_holder],
+                None,
+            );
+            crate::people::add_opinion_modifier(
+                world,
+                other_holder,
+                ruler_id,
+                "Trade Embargo".to_string(),
+                -22,
+                Some(year_now + 10),
+            );
+            return;
+        }
+
+        // Path D: Personality-Driven Wars (Conquest, De Jure, Holy War, Mythic Site War, Chokepoint Embargo War, Debt War)
         if my_at_war || my_treasury < 35 || world.clock.year < 10 {
             continue;
         }
         let has_pact = world.pacts.iter().any(|p| {
-            matches!(p.kind, PactKind::Alliance | PactKind::NonAggression | PactKind::Federation)
-                && ((p.realm_a == my_realm && p.realm_b == other_realm)
-                    || (p.realm_a == other_realm && p.realm_b == my_realm))
+            matches!(
+                p.kind,
+                PactKind::Alliance
+                    | PactKind::NonAggression
+                    | PactKind::DefensivePact
+                    | PactKind::Federation
+            ) && ((p.realm_a == my_realm && p.realm_b == other_realm)
+                || (p.realm_a == other_realm && p.realm_b == my_realm))
         });
         if has_pact {
             continue;
@@ -1149,23 +1329,30 @@ fn evaluate_macro_ai_diplomacy(
                 && other_towns.contains(&l.borrower_town)
         });
 
-        let war_type_opt = if debtor {
+        // Distance-aware war appetite: contiguous neighbors & enclaves draw focus; ultra-distant conquest is deterred!
+        let neighbor_bonus = if eff_dist <= 32 { 15 } else if eff_dist > 95 { -35 } else { 0 };
+        let war_type_opt = if being_embargoed && eff_dist <= 110 {
+            Some(WarType::ResourceChokepoint)
+        } else if debtor {
             Some(WarType::DebtWar)
-        } else if has_claim {
+        } else if has_claim && eff_dist <= 130 {
             Some(WarType::DeJureReunification)
-        } else if diff_faith && (ruler.mind.zealous_vs_cynical > 25 || ruler.traits.contains(&Trait::Zealous)) {
+        } else if diff_faith
+            && eff_dist <= 115
+            && (ruler.mind.zealous_vs_cynical > 25 || ruler.traits.contains(&Trait::Zealous))
+        {
             Some(WarType::HolyWar)
-        } else if target_has_mythic && (war_appetite >= 20 || war_score >= 22) {
+        } else if target_has_mythic && eff_dist <= 110 && (war_appetite + neighbor_bonus >= 20 || war_score >= 22) {
             Some(WarType::MythicSiteWar)
-        } else if (war_appetite >= 30 || war_score >= 25) && op <= -15 {
+        } else if eff_dist <= 95 && (war_appetite + neighbor_bonus >= 30 || (war_score as i32) + neighbor_bonus >= 25) && op <= -15 {
             Some(WarType::Conquest)
         } else {
             None
         };
 
         if let Some(war_type) = war_type_opt {
-            let ratio_needed = if ruler.mind.brave_vs_cautious < -20 { 130 } else { 95 };
-            if my_power * 100 >= other_power.max(1) * ratio_needed
+            let _ = (my_power, other_power);
+            if crate::war::is_war_profitable_for_ai(world, my_realm, other_realm, war_type)
                 && crate::war::can_start_or_join_war(world, my_realm, other_realm, war_type).is_ok()
                 && world.rng.chance_pct(14)
             {
@@ -1189,12 +1376,214 @@ fn evaluate_macro_ai_diplomacy(
 
 fn find_unmarried_royal(world: &SimWorld, ruler_id: PersonId) -> Option<PersonId> {
     let rp = world.person(ruler_id)?;
-    if rp.alive && rp.spouse.is_none() && rp.betrothal.is_none() && rp.age >= 14 && rp.age <= 42 {
+    if rp.alive && rp.spouse.is_none() && rp.betrothal.is_none() && rp.age >= 14 && rp.age <= 45 {
         return Some(ruler_id);
     }
     rp.children.iter().copied().find(|&cid| {
         world.person(cid).is_some_and(|cp| {
-            cp.alive && cp.spouse.is_none() && cp.betrothal.is_none() && cp.age >= 12 && cp.age <= 35
+            cp.alive && cp.spouse.is_none() && cp.betrothal.is_none() && cp.age >= 12 && cp.age <= 38
         })
     })
+}
+
+/// Evaluates organic Personal Unions (when royal marriages or shared dynasties unite two crowns,
+/// strictly maintaining `dual_capital_rulers == 0`) and Succession Crises (when a child or
+/// foreign-culture ruler inherits a crown).
+fn step_personal_unions_and_succession_crises(world: &mut SimWorld) {
+    let year = world.clock.year;
+    if year < 18 {
+        return;
+    }
+
+    let indep_crowns: Vec<(TitleId, PersonId, TownId, TitleTier)> = world
+        .titles
+        .iter()
+        .filter_map(|t| {
+            if t.dissolved_year.is_some() || t.de_facto_liege.is_some() {
+                return None;
+            }
+            let h = t.holder?;
+            if !world.person(h).is_some_and(|p| p.alive) {
+                return None;
+            }
+            let cap = crate::titles::realm_capital_town(world, t.id)?;
+            Some((t.id, h, cap, t.tier))
+        })
+        .collect();
+
+    // 1. Organic Personal Unions via royal marriage / dynastic inheritance!
+    if indep_crowns.len() >= 2 && world.rng.chance_pct(18) {
+        let mut union_pair: Option<(TitleId, TitleId, PersonId, TownId)> = None;
+        'pu_scan: for &(jun_tid, jun_holder, jun_cap, jun_tier) in &indep_crowns {
+            if Some(jun_holder) == world.inhabited_person
+                || world.active_wars.iter().any(|w| w.involves(jun_tid))
+            {
+                continue;
+            }
+            let Some(jp) = world.person(jun_holder) else {
+                continue;
+            };
+            let living_kids = jp
+                .children
+                .iter()
+                .filter(|&&c| world.person(c).is_some_and(|cp| cp.alive))
+                .count();
+            // Junior crown eligible for Personal Union when ruler is elderly/childless or married to a stronger sovereign!
+            let vulnerable_succession = (jp.age >= 50 && living_kids == 0) || jp.age < 16;
+            for &(sen_tid, sen_holder, sen_cap, sen_tier) in &indep_crowns {
+                if sen_tid == jun_tid
+                    || sen_holder == jun_holder
+                    || world.active_wars.iter().any(|w| w.involves(sen_tid))
+                    || !can_towns_interact(world, sen_cap, jun_cap, true, false)
+                {
+                    continue;
+                }
+                let Some(sp) = world.person(sen_holder) else {
+                    continue;
+                };
+                if sp.age < 18 || crate::people::is_imprisoned(world, sen_holder) {
+                    continue;
+                }
+                let royal_tie = jp.spouse == Some(sen_holder)
+                    || jp.house_id == sp.house_id
+                    || jp.children.iter().any(|&c| {
+                        world.person(c).and_then(|cp| cp.spouse) == Some(sen_holder)
+                    })
+                    || sp.children.iter().any(|&c| {
+                        world.person(c).and_then(|cp| cp.spouse) == Some(jun_holder)
+                    });
+                if !royal_tie || !vulnerable_succession || sen_tier < jun_tier {
+                    continue;
+                }
+                let op = crate::people::compute_opinion_breakdown(world, jun_holder, sen_holder).total;
+                if op >= 10 {
+                    union_pair = Some((sen_tid, jun_tid, sen_holder, sen_cap));
+                    break 'pu_scan;
+                }
+            }
+        }
+
+        if let Some((mut sen_tid, jun_tid, sen_holder, sen_cap)) = union_pair {
+            let sen_tier = world.title(sen_tid).map(|t| t.tier).unwrap_or(TitleTier::Barony);
+            let jun_tier = world.title(jun_tid).map(|t| t.tier).unwrap_or(TitleTier::Barony);
+            if sen_tier <= jun_tier && jun_tier < TitleTier::Empire {
+                let next_tier = match jun_tier {
+                    TitleTier::Barony => TitleTier::Duchy,
+                    TitleTier::Duchy => TitleTier::Kingdom,
+                    _ => TitleTier::Empire,
+                };
+                if let Ok(promoted) = crate::titles::promote_realm_to_tier(world, sen_tid, next_tier) {
+                    sen_tid = promoted;
+                }
+            }
+            let new_sen_tier = world.title(sen_tid).map(|t| t.tier).unwrap_or(TitleTier::Barony);
+            if new_sen_tier > jun_tier && crate::titles::set_liege(world, jun_tid, Some(sen_tid)).is_ok() {
+                // Seat senior sovereign directly on the junior crown with NO self-vassal contract!
+                let _ = crate::titles::grant_title(world, jun_tid, sen_holder);
+                if let Some(jt) = world.title_mut(jun_tid) {
+                    jt.vassal_contract = None;
+                    jt.capital_town = Some(sen_cap);
+                    jt.fealty_sworn_year = Some(year);
+                }
+                let sub_towns = crate::titles::subordinate_towns(world, jun_tid);
+                for st in sub_towns {
+                    world
+                        .town_locks
+                        .stamp_fealty_lock(st, sen_tid, year, TOWN_FEALTY_LOCK_YEARS);
+                }
+                world.pacts.retain(|p| p.realm_a != jun_tid && p.realm_b != jun_tid);
+                sync_shared_realm_maps(world, sen_tid);
+                crate::titles::reconcile_all_titles(world);
+                world.counters.personal_unions_formed =
+                    world.counters.personal_unions_formed.saturating_add(1);
+
+                let s_name = world.title(sen_tid).map(|t| t.name.clone()).unwrap_or_default();
+                let j_name = world.title(jun_tid).map(|t| t.name.clone()).unwrap_or_default();
+                let ruler_nm = world.full_name(sen_holder);
+                let tile = world.town(sen_cap).map(|t| t.center);
+                crate::chronicle::log_chronicle(
+                    world,
+                    ChronicleCategory::Dynasty,
+                    true,
+                    format!("Personal Union: {} united {} and {}", ruler_nm, s_name, j_name),
+                    "Royal marriage and dynastic inheritance joined two crowns beneath one sovereign.".to_string(),
+                    Some(sen_cap),
+                    tile,
+                    vec![sen_holder],
+                    None,
+                );
+            }
+        }
+    }
+
+    // 2. Succession Crises when a child (< 16) or foreign-culture ruler holds a Duchy+ crown!
+    if world.rng.chance_pct(10) {
+        for &(realm_id, holder_id, cap_id, tier) in &indep_crowns {
+            if tier < TitleTier::Duchy {
+                continue;
+            }
+            let Some((h_age, h_cult)) = world.person(holder_id).map(|p| (p.age, p.culture_id)) else {
+                continue;
+            };
+            let cap_cult = world.town(cap_id).map(|t| t.culture_id).unwrap_or(h_cult);
+            let leg = world.title(realm_id).map(|t| t.legitimacy).unwrap_or(70);
+            let crisis_risk = h_age < 16 || (h_cult != cap_cult && leg < 68);
+            if !crisis_risk {
+                continue;
+            }
+            // Find an ambitious adult rival noble in the realm to press a Strong Claim
+            let rival_claimant = world.town(cap_id).and_then(|t| {
+                t.residents.iter().copied().find(|&pid| {
+                    pid != holder_id
+                        && world.person(pid).is_some_and(|p| {
+                            p.alive
+                                && p.age >= 20
+                                && !p.claims.iter().any(|c| c.title_id == realm_id)
+                                && (matches!(
+                                    p.role,
+                                    crate::types::SocialRole::LandedNoble { .. }
+                                        | crate::types::SocialRole::ImpoverishedGentry { .. }
+                                ) || p.mind.ambitious_vs_content >= 25)
+                        })
+                })
+            });
+            if let Some(cid) = rival_claimant {
+                if let Some(cp) = world.person_mut(cid) {
+                    cp.claims.push(crate::types::TitleClaim {
+                        title_id: realm_id,
+                        strong: true,
+                        acquired_year: year,
+                    });
+                }
+                if let Some(rt) = world.title_mut(realm_id) {
+                    rt.legitimacy = rt.legitimacy.saturating_sub(10);
+                }
+                for fac in &mut world.factions {
+                    if fac.active && fac.target_realm == realm_id {
+                        fac.discontent = fac.discontent.saturating_add(16).min(100);
+                    }
+                }
+                let r_name = world.title(realm_id).map(|t| t.name.clone()).unwrap_or_default();
+                let c_name = world.full_name(cid);
+                let h_name = world.full_name(holder_id);
+                let tile = world.town(cap_id).map(|t| t.center);
+                crate::chronicle::log_chronicle(
+                    world,
+                    ChronicleCategory::Politics,
+                    true,
+                    format!("Succession Crisis in {}: {} contested {}'s crown", r_name, c_name, h_name),
+                    if h_age < 16 {
+                        "Ambitious lords challenged a child monarch's vulnerable regency.".to_string()
+                    } else {
+                        "Local nobles rallied behind a domestic claimant against a foreign heir.".to_string()
+                    },
+                    Some(cap_id),
+                    tile,
+                    vec![cid, holder_id],
+                    None,
+                );
+                break;
+            }
+        }
+    }
 }

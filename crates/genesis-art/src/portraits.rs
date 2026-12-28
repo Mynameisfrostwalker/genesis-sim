@@ -381,7 +381,7 @@ pub fn render_portrait(world: &SimWorld, person_id: PersonId) -> RgbaBuffer {
 
     // Deceased portraits rendered in dignified muted sepia-slate!
     if !person.alive {
-        for px in out.pixels.chunks_exact_mut(4) {
+        for px in out.pixels.as_chunks_mut::<4>().0 {
             let luma = (0.30 * px[0] as f32 + 0.59 * px[1] as f32 + 0.11 * px[2] as f32) as u8;
             px[0] = ((luma as u16 * 88) / 100).min(255) as u8;
             px[1] = ((luma as u16 * 84) / 100).min(255) as u8;

@@ -151,6 +151,7 @@ pub enum ActiveModal {
         rules: WorldRules,
     },
     Help,
+    QuickSearch,
     DynastyTree(HouseId),
     TargetPicker(TargetPickerKind),
 }
@@ -169,6 +170,8 @@ pub struct PulsingPin {
     pub created_at: f64,
     pub expires_at: f64,
 }
+
+pub type MinimapCacheKey = (ArtMapMode, u8, u32, u32, usize, i32, i32, u16);
 
 pub struct GenesisApp {
     pub world: SimWorld,
@@ -205,6 +208,8 @@ pub struct GenesisApp {
     pub selected_chronicle: Option<genesis_sim::ChronicleId>,
     pub chronicle_category_filter: Option<genesis_sim::ChronicleCategory>,
     pub chronicle_search: String,
+    pub chronicle_hide_minor: bool,
+    pub quick_search_query: String,
     pub places_town_sort: u8,
     pub selected_hook_for_action: Option<HookId>,
     pub hovered_region_name: Option<String>,
@@ -221,11 +226,13 @@ pub struct GenesisApp {
 
     // Cached GPU textures
     pub world_tex: Option<TextureHandle>,
+    pub minimap_zoom: f32,
     pub minimap_tex: Option<TextureHandle>,
-    pub minimap_cache_key: Option<(ArtMapMode, u8, u32, u32, usize)>,
+    pub minimap_cache_key: Option<MinimapCacheKey>,
     pub portrait_cache: BTreeMap<PersonId, (u32, TextureHandle)>,
     pub world_canvas_rect: Rect,
     pub last_world_buf_size: (u32, u32),
+    pub world_frame_buf: RgbaBuffer,
     pub last_world_buf: Option<RgbaBuffer>,
 
     // Feedback toasts
@@ -258,11 +265,7 @@ impl GenesisApp {
 
         let (start_x, start_y) = initial_camera_focus(&world);
         let now = Instant::now();
-        let initial_speed = if cli.smoke_frames.is_some() || cli.screenshot_path.is_some() {
-            SimSpeed::X1
-        } else {
-            SimSpeed::X1
-        };
+        let initial_speed = SimSpeed::X1;
 
         let mut app = Self {
             world,
@@ -301,6 +304,8 @@ impl GenesisApp {
             selected_chronicle: None,
             chronicle_category_filter: None,
             chronicle_search: String::new(),
+            chronicle_hide_minor: true,
+            quick_search_query: String::new(),
             places_town_sort: 0,
             selected_hook_for_action: None,
             hovered_region_name: None,
@@ -313,11 +318,13 @@ impl GenesisApp {
             new_world_state: NewWorldModalState::new(seed, preset, rules),
             target_picker_state: TargetPickerState::default(),
             world_tex: None,
+            minimap_zoom: rules.map_size.default_minimap_zoom(),
             minimap_tex: None,
             minimap_cache_key: None,
             portrait_cache: BTreeMap::new(),
             world_canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0)),
             last_world_buf_size: (1280, 760),
+            world_frame_buf: RgbaBuffer::new(0, 0),
             last_world_buf: None,
             toasts: Vec::new(),
             cli,
@@ -377,6 +384,7 @@ impl GenesisApp {
             self.pending_walk_click = false;
             self.active_modal = ActiveModal::None;
             self.portrait_cache.clear();
+            self.minimap_zoom = self.world.rules.map_size.default_minimap_zoom();
             self.minimap_cache_key = None;
             let (cx, cy) = initial_camera_focus(&self.world);
             self.cam.center_x = cx;
@@ -400,12 +408,21 @@ impl GenesisApp {
             || self.world.pending_handoff.is_some()
     }
 
+    /// Dynamic minimum zoom allowing full-planet view even on Vast/Colossal/Titanic maps.
+    pub fn effective_min_zoom(&self) -> f32 {
+        let w = self.world.width.max(1) as f32;
+        let h = self.world.height.max(1) as f32;
+        let fit_x = self.world_canvas_rect.width().max(320.0) / (w * TILE_BASE_PX);
+        let fit_y = self.world_canvas_rect.height().max(240.0) / (h * TILE_BASE_PX);
+        fit_x.min(fit_y).min(MIN_ZOOM).clamp(0.025, MIN_ZOOM)
+    }
+
     pub fn focus_tile(&mut self, tile: (u16, u16), min_zoom: Option<f32>) {
         self.cam.center_x = tile.0 as f32 + 0.5;
         self.cam.center_y = tile.1 as f32 + 0.5;
         if let Some(mz) = min_zoom {
             if self.cam.zoom < mz {
-                self.cam.zoom = mz.clamp(MIN_ZOOM, MAX_ZOOM);
+                self.cam.zoom = mz.clamp(self.effective_min_zoom(), MAX_ZOOM);
             }
         }
         self.clamp_camera();
@@ -452,7 +469,8 @@ impl GenesisApp {
     }
 
     pub fn clamp_camera(&mut self) {
-        self.cam.zoom = self.cam.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let min_z = self.effective_min_zoom();
+        self.cam.zoom = self.cam.zoom.clamp(min_z, MAX_ZOOM);
         let max_x = (self.world.width.max(1) as f32) - 0.5;
         let max_y = (self.world.height.max(1) as f32) - 0.5;
         self.cam.center_x = self.cam.center_x.clamp(0.5, max_x);
@@ -632,6 +650,18 @@ impl GenesisApp {
     fn handle_hotkeys(&mut self, ctx: &egui::Context, dt_secs: f32) {
         let typing = ctx.wants_keyboard_input();
 
+        // Global Ctrl+F Quick-Jump Search palette (works anywhere except blocking dilemma/handoff!)
+        let ctrl_f = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+        if ctrl_f && self.world.pending_dilemma.is_none() && self.world.pending_handoff.is_none() {
+            if self.active_modal == ActiveModal::QuickSearch {
+                self.active_modal = ActiveModal::None;
+            } else {
+                self.quick_search_query.clear();
+                self.active_modal = ActiveModal::QuickSearch;
+            }
+            return;
+        }
+
         if !typing {
             ctx.input(|i| {
                 // Escape closes modal / cancels god brush / closes inspector / unfollows
@@ -702,7 +732,7 @@ impl GenesisApp {
                 }
 
                 // WASD / Arrow camera pan
-                let pan_tiles_per_sec = (26.0 / self.cam.zoom.max(0.35)).clamp(8.0, 75.0);
+                let pan_tiles_per_sec = (26.0 / self.cam.zoom.max(0.04)).clamp(8.0, 320.0);
                 let mut dx = 0.0f32;
                 let mut dy = 0.0f32;
                 if i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp) {
@@ -786,7 +816,7 @@ impl GenesisApp {
     pub fn interp_tile_pos(&self, prev: (u16, u16), cur: (u16, u16)) -> (f32, f32) {
         let dx = (cur.0 as i32 - prev.0 as i32).abs();
         let dy = (cur.1 as i32 - prev.1 as i32).abs();
-        if dx > 3 || dy > 3 {
+        if dx > 8 || dy > 8 {
             (cur.0 as f32 + 0.5, cur.1 as f32 + 0.5)
         } else {
             let a = self.subtick_alpha.clamp(0.0, 1.0);
@@ -807,7 +837,8 @@ impl GenesisApp {
         let max_r2 = max_radius * max_radius;
         let mut best: Option<(PersonId, f32)> = None;
 
-        for p in &self.world.people {
+        let p_start = self.world.first_alive_person.min(self.world.people.len());
+        for p in &self.world.people[p_start..] {
             if !p.alive || matches!(p.activity, ActivityMode::Dead { .. }) {
                 continue;
             }
@@ -889,14 +920,15 @@ impl GenesisApp {
             return None;
         }
         let max_r = (15.0 * self.cam.zoom).clamp(16.0, 30.0);
-        for (idx, s) in self.world.ships.iter().enumerate() {
+        let start = self.world.first_active_ship.min(self.world.ships.len());
+        for (off, s) in self.world.ships[start..].iter().enumerate() {
             if !s.active {
                 continue;
             }
             let (wx, wy) = self.interp_tile_pos(s.prev_tile, s.tile);
             let sp = self.world_to_screen(wx, wy);
             if sp.distance(screen_pos) <= max_r {
-                return Some(idx);
+                return Some(start + off);
             }
         }
         None
@@ -904,14 +936,15 @@ impl GenesisApp {
 
     pub fn pick_army_at(&self, screen_pos: Pos2) -> Option<usize> {
         let max_r = (16.0 * self.cam.zoom).clamp(18.0, 30.0);
-        for (idx, a) in self.world.armies.iter().enumerate() {
+        let start = self.world.first_active_army.min(self.world.armies.len());
+        for (off, a) in self.world.armies[start..].iter().enumerate() {
             if !a.active {
                 continue;
             }
             let (wx, wy) = self.interp_tile_pos(a.prev_tile, a.tile);
             let sp = self.world_to_screen(wx, wy);
             if sp.distance(screen_pos) <= max_r {
-                return Some(idx);
+                return Some(start + off);
             }
         }
         None
@@ -919,13 +952,14 @@ impl GenesisApp {
 
     pub fn pick_camp_at(&self, screen_pos: Pos2) -> Option<usize> {
         let max_r = (15.0 * self.cam.zoom).clamp(18.0, 28.0);
-        for (idx, camp) in self.world.camps.iter().enumerate() {
+        let start = self.world.first_active_camp.min(self.world.camps.len());
+        for (off, camp) in self.world.camps[start..].iter().enumerate() {
             if !camp.active {
                 continue;
             }
             let sp = self.world_to_screen(camp.tile.0 as f32 + 0.5, camp.tile.1 as f32 + 0.5);
             if sp.distance(screen_pos) <= max_r {
-                return Some(idx);
+                return Some(start + off);
             }
         }
         None
@@ -963,7 +997,12 @@ impl GenesisApp {
         best.map(|(id, _)| id)
     }
 
-    fn handle_map_pointer(&mut self, ctx: &egui::Context, response: &egui::Response) {
+    fn handle_map_pointer(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        banner_clicked: bool,
+    ) {
         // Right-click cancels active brush or move-camp/walk mode cleanly
         if response.secondary_clicked() {
             if self.active_god_power.is_some() {
@@ -999,7 +1038,7 @@ impl GenesisApp {
                 if let Some(pointer_pos) = response.hover_pos() {
                     let (before_wx, before_wy) = self.screen_to_world(pointer_pos);
                     let factor = (1.0 + scroll_y * 0.0015).clamp(0.75, 1.35);
-                    self.cam.zoom = (self.cam.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                    self.cam.zoom = (self.cam.zoom * factor).clamp(self.effective_min_zoom(), MAX_ZOOM);
                     let (after_wx, after_wy) = self.screen_to_world(pointer_pos);
                     self.cam.center_x += before_wx - after_wx;
                     self.cam.center_y += before_wy - after_wy;
@@ -1044,8 +1083,8 @@ impl GenesisApp {
             self.hovered_region_name = None;
         }
 
-        // Clean left-click (no bleed-through from floating HUD/modals because egui routes pointer to top layer!)
-        if response.clicked_by(egui::PointerButton::Primary) {
+        // Clean left-click (respects Town/Realm/Army banner clicks first so villagers never swallow town clicks!)
+        if !banner_clicked && response.clicked_by(egui::PointerButton::Primary) {
             if let Some(pos) = response.interact_pointer_pos() {
                 let (wx, wy) = self.screen_to_world(pos);
                 let ix = wx.floor() as i32;
@@ -1084,6 +1123,20 @@ impl GenesisApp {
                         target_town,
                     });
                     return;
+                }
+
+                // 2b. Prioritize Town Hall / Campfire core tile in crowded cities so villagers never swallow settlement clicks!
+                if let Some(bid) = self.world.tile(tile.0, tile.1).building {
+                    if let Some(b) = self.world.buildings.get(bid.index()) {
+                        if matches!(
+                            b.kind,
+                            genesis_sim::BuildingKind::TownHall | genesis_sim::BuildingKind::Campfire
+                        ) && self.world.town(b.town_id).is_some_and(|t| t.alive)
+                        {
+                            self.select_town(b.town_id, false);
+                            return;
+                        }
+                    }
                 }
 
                 // 3. Click living villager (generous interpolated radius)
@@ -1185,9 +1238,9 @@ impl GenesisApp {
     /// Renders collision-avoided Town / Realm / Army / Siege / Camp banners over the map canvas.
     /// Automatically hidden when overlapping modal dialogs or HUD is hidden.
     /// Caps off-screen clamped banners to at most 2 nearby same-landmass banners!
-    fn draw_world_banners(&mut self, ui: &mut egui::Ui) {
+    fn draw_world_banners(&mut self, ui: &mut egui::Ui) -> bool {
         if self.hud_hidden || self.is_modal_blocking_overlays() {
-            return;
+            return false;
         }
 
         let painter = ui.painter().with_clip_rect(self.world_canvas_rect);
@@ -1269,8 +1322,9 @@ impl GenesisApp {
             }
             if let Some(tid) = clicked_town {
                 self.select_town(tid, false);
+                return true;
             }
-            return;
+            return false;
         }
 
         // --- Town & Street Zoom (>= 0.85): Crisp Town, Siege, Army & Camp Banners ---
@@ -1290,18 +1344,24 @@ impl GenesisApp {
             if !town.alive {
                 continue;
             }
+            let center_screen = self.world_to_screen(
+                town.center.0 as f32 + 0.5,
+                town.center.1 as f32 + 0.5,
+            );
             let anchor = self.world_to_screen(
                 town.center.0 as f32 + 0.5,
                 town.center.1 as f32 - 1.2,
             );
             if !safe_rect.contains(anchor) {
-                // Only collect nearby same-landmass offscreen towns (never distant New World corners!)
-                let dx = town.center.0 as f32 - self.cam.center_x;
-                let dy = town.center.1 as f32 - self.cam.center_y;
-                let tile_dist = (dx * dx + dy * dy).sqrt();
-                let same_landmass = cam_landmass == 0 || town.landmass_id == cam_landmass;
-                if same_landmass && tile_dist <= 42.0 {
-                    offscreen_candidates.push((tile_dist, town.id, anchor));
+                // NEVER draw an offscreen `> Town` pointer for a town already visible inside the viewport!
+                if !self.world_canvas_rect.contains(center_screen) {
+                    let dx = town.center.0 as f32 - self.cam.center_x;
+                    let dy = town.center.1 as f32 - self.cam.center_y;
+                    let tile_dist = (dx * dx + dy * dy).sqrt();
+                    let same_landmass = cam_landmass == 0 || town.landmass_id == cam_landmass;
+                    if same_landmass && tile_dist <= 42.0 {
+                        offscreen_candidates.push((tile_dist, town.id, anchor));
+                    }
                 }
                 continue;
             }
@@ -1368,6 +1428,13 @@ impl GenesisApp {
             let w = g_title.size().x.max(g_sub.size().x) + 14.0;
             let h = g_title.size().y + g_sub.size().y + 8.0;
             let mut rect = Rect::from_center_size(anchor, Vec2::new(w, h));
+            // Keep town banners strictly inside left/right canvas margins (zero right-edge clipping!)
+            if rect.max.x > safe_rect.max.x {
+                rect = rect.translate(Vec2::new(safe_rect.max.x - rect.max.x, 0.0));
+            }
+            if rect.min.x < safe_rect.min.x {
+                rect = rect.translate(Vec2::new(safe_rect.min.x - rect.min.x, 0.0));
+            }
             if !nudge_non_overlapping(&mut rect, &placed_rects, safe_rect) {
                 continue;
             }
@@ -1405,7 +1472,8 @@ impl GenesisApp {
         }
 
         // Active Army Banners (offset +22px clear above nearby town banners!)
-        for army in &self.world.armies {
+        let army_start = self.world.first_active_army.min(self.world.armies.len());
+        for army in &self.world.armies[army_start..] {
             if !army.active || army.soldiers.is_empty() {
                 continue;
             }
@@ -1462,7 +1530,8 @@ impl GenesisApp {
         }
 
         // Active Landless Camp Banners
-        for camp in &self.world.camps {
+        let camp_start = self.world.first_active_camp.min(self.world.camps.len());
+        for camp in &self.world.camps[camp_start..] {
             if !camp.active {
                 continue;
             }
@@ -1624,9 +1693,12 @@ impl GenesisApp {
 
         if let Some(pid) = clicked_person {
             self.select_person(pid, false);
+            return true;
         } else if let Some(tid) = clicked_town {
             self.select_town(tid, false);
+            return true;
         }
+        false
     }
 
     /// Computes the free map rectangle clear of Top Bar, Auto-Slow, Ticker (3 or 10 lines), Inhabit Strip, Minimap, Bottom Bar & Inspector.
@@ -1649,8 +1721,8 @@ impl GenesisApp {
         r
     }
 
-    /// Exact floating HUD exclusion rects (expanded by 8px) so banners & offscreen pointers never clip behind HUD chrome.
-    fn hud_exclusion_rects(&self) -> Vec<Rect> {
+    /// Exact floating HUD exclusion rects (expanded by 8px) so banners, tooltips & offscreen pointers never clip behind HUD chrome.
+    pub fn hud_exclusion_rects(&self) -> Vec<Rect> {
         let canvas = self.world_canvas_rect;
         let mut rects = Vec::with_capacity(4);
 
@@ -1791,11 +1863,22 @@ impl eframe::App for GenesisApp {
         let dt_secs = (now - self.last_frame_time).as_secs_f64().clamp(0.0001, 0.1);
         self.last_frame_time = now;
 
-        // Expire old toasts and pulsing map pin
+        // Expire old toasts, pulsing map pin, and stale Auto-Slow alerts (after 2 in-game years)
         let elapsed = self.elapsed_secs();
         self.toasts.retain(|t| t.expires_at > elapsed);
         if self.map_pin.as_ref().is_some_and(|p| elapsed >= p.expires_at) {
             self.map_pin = None;
+        }
+        if let Some(cid) = self.world.auto_slow_alert.as_ref().map(|a| a.chronicle_id) {
+            let alert_year = self
+                .world
+                .chronicle
+                .get(cid.index())
+                .map(|e| e.year)
+                .unwrap_or(self.world.clock.year);
+            if self.world.clock.year >= alert_year.saturating_add(2) {
+                let _ = self.world.execute(PlayerCommand::DismissAutoSlowAlert);
+            }
         }
 
         // Input hotkeys & camera follow
@@ -1826,10 +1909,17 @@ impl eframe::App for GenesisApp {
                 self.last_world_buf_size = (out_w, out_h);
 
                 self.sync_render_options();
-                let buf = self.art.render_world(&self.world, &self.cam, &self.opts, out_w, out_h);
-                let img = rgba_to_color_image(&buf);
+                self.art.render_world_into(
+                    &self.world,
+                    &self.cam,
+                    &self.opts,
+                    out_w,
+                    out_h,
+                    &mut self.world_frame_buf,
+                );
+                let img = rgba_to_color_image(&self.world_frame_buf);
                 if self.cli.screenshot_path.is_some() {
-                    self.last_world_buf = Some(buf);
+                    self.last_world_buf = Some(self.world_frame_buf.clone());
                 }
 
                 match &mut self.world_tex {
@@ -1853,11 +1943,11 @@ impl eframe::App for GenesisApp {
                     );
                 }
 
-                // Draw collision-free world banners over the pixel canvas
-                self.draw_world_banners(ui);
+                // Draw collision-free world banners over the pixel canvas (returns true if a banner was clicked!)
+                let banner_clicked = self.draw_world_banners(ui);
 
                 // Process map clicks, hover rings, drag pan, and scroll zoom
-                self.handle_map_pointer(ctx, &response);
+                self.handle_map_pointer(ctx, &response, banner_clicked);
             });
 
         // 4. Floating HUD Overlays (Inhabit Strip, Ticker, Watchlist, Minimap+Legend, Bottom Bar, Toasts)
@@ -1882,6 +1972,8 @@ impl eframe::App for GenesisApp {
         } else if self.active_modal != ActiveModal::None {
             modals::draw_active_modal(self, ctx);
         }
+        // Standalone popups (Battle Breakdown & Realm Hierarchy Tree) reachable from any view!
+        modals::draw_standalone_popups(self, ctx);
 
         // 6. Highest-Priority Narrative Overlays (Dilemma Card & Succession Handoff)
         if self.world.pending_handoff.is_some() {

@@ -48,6 +48,11 @@ pub mod theme {
         Color32::from_rgb(r, g, b)
     }
 
+    pub fn faith_color32(color_idx: u8) -> Color32 {
+        let [r, g, b] = ArtEngine::faith_palette_color(color_idx);
+        Color32::from_rgb(r, g, b)
+    }
+
     pub fn economy_color(tier: EconomyTier) -> Color32 {
         match tier {
             EconomyTier::Ruined => BAD_RED,
@@ -341,6 +346,9 @@ fn parse_cli_args() -> CliConfig {
                         "small" => Some(WorldSize::Small),
                         "standard" => Some(WorldSize::Standard),
                         "grand" => Some(WorldSize::Grand),
+                        "vast" => Some(WorldSize::Vast),
+                        "colossal" => Some(WorldSize::Colossal),
+                        "titanic" => Some(WorldSize::Titanic),
                         _ => None,
                     };
                 }

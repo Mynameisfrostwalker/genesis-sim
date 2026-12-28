@@ -94,7 +94,13 @@ impl AtomicSprite16 {
 
 /// Renders a living villager in ONE atomic pass (feet + torso/tunic/cloak + head/skin/eyes
 /// + hair/headgear + held role accessories + unified silhouette outline).
-/// Physically guarantees zero orphaned floating hair or bodyless clothes!
+impl Default for AtomicSprite16 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+///   Physically guarantees zero orphaned floating hair or bodyless clothes!
 pub fn render_villager_atomic(
     person: &Person,
     realm_rgb: [u8; 3],
@@ -466,6 +472,8 @@ pub struct SpriteAtlas {
     /// Harbor blockade iron chain & crimson crossed-anchor pennant
     pub blockade_chain: Sprite,
     /// Siege weaponry & camp sprites
+    pub army_formation: Sprite,
+    pub cavalry_rider: Sprite,
     pub siege_trebuchet: Sprite,
     pub siege_ram: Sprite,
     pub siege_smoke: [Sprite; 2],
@@ -474,6 +482,8 @@ pub struct SpriteAtlas {
     pub tent_outlaw: Sprite,
     pub caravan_wagon: Sprite,
     pub deer_herd: Sprite,
+    pub sheep: Sprite,
+    pub cow: Sprite,
     /// Forest wolf predator sprite
     pub wolf: Sprite,
     /// Matching wooden palisade gate & watchtower sprites (for wall_tier == 1)
@@ -580,6 +590,8 @@ impl SpriteAtlas {
             scaffold: bake_scaffold(),
             ships,
             blockade_chain: bake_blockade_chain(),
+            army_formation: bake_army_formation(),
+            cavalry_rider: bake_cavalry_rider(),
             siege_trebuchet: bake_siege_trebuchet(),
             siege_ram: bake_siege_ram(),
             siege_smoke: [bake_siege_smoke(0), bake_siege_smoke(1)],
@@ -588,6 +600,8 @@ impl SpriteAtlas {
             tent_outlaw: bake_camp_tent([72, 68, 78], [218, 68, 68]),
             caravan_wagon: bake_caravan_wagon(),
             deer_herd: bake_deer_herd(),
+            sheep: bake_sheep(),
+            cow: bake_cow(),
             wolf: bake_wolf(),
             timber_gate_open: bake_timber_gate(false),
             timber_gate_locked: bake_timber_gate(true),
@@ -728,6 +742,12 @@ impl SpriteAtlas {
     pub fn get_mythic_site(&self, kind: SiteKind, anim_frame: u8) -> &Sprite {
         let idx = site_index(kind);
         &self.mythic_sites[idx][(anim_frame & 1) as usize]
+    }
+}
+
+impl Default for SpriteAtlas {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1586,6 +1606,76 @@ fn bake_blockade_chain() -> Sprite {
     s
 }
 
+/// Crisp 16x16 armored warband formation (twin steel-helmed soldiers, heater shields, upright spears).
+fn bake_army_formation() -> Sprite {
+    let mut s = Sprite::new(16, 16);
+    let steel = [184, 194, 210];
+    let steel_hi = [232, 238, 248];
+    let mail = [126, 136, 152];
+    let shaft = [124, 82, 44];
+    let shield_trim = [242, 206, 78];
+    let skin = [228, 184, 148];
+
+    // Ground formation shadow
+    s.hline(2, 13, 14, [20, 22, 30, 140]);
+
+    for &(ox, oy) in &[(2, 0), (8, 1)] {
+        // Upright spear behind shoulder
+        s.vline(ox + 4, oy, oy + 12, rgb_to_rgba(shaft, 255));
+        s.set_rgb(ox + 4, oy, steel_hi);
+        s.set_rgb(ox + 4, oy + 1, steel);
+        // Boots & armored mail torso
+        s.fill_rect(ox + 1, oy + 12, 2, 1, [54, 42, 34, 255]);
+        s.fill_rect(ox + 1, oy + 7, 3, 5, rgb_to_rgba(mail, 255));
+        s.hline(ox + 1, ox + 3, oy + 7, rgb_to_rgba(steel, 255));
+        // Face & nasal steel helmet
+        s.fill_rect(ox + 1, oy + 5, 3, 2, rgb_to_rgba(skin, 255));
+        s.fill_rect(ox + 1, oy + 3, 3, 2, rgb_to_rgba(steel, 255));
+        s.hline(ox + 1, ox + 3, oy + 3, rgb_to_rgba(steel_hi, 255));
+        // Front heater shield
+        s.fill_rect(ox, oy + 7, 3, 4, [186, 56, 58, 255]);
+        s.set_rgb(ox + 1, oy + 8, shield_trim);
+        s.set_rgb(ox + 1, oy + 11, [148, 42, 46]);
+    }
+    s.add_outline(OUTLINE_DARK);
+    s
+}
+
+/// Crisp 16x16 armored mounted cavalryman on a chestnut warhorse with raised lance!
+fn bake_cavalry_rider() -> Sprite {
+    let mut s = Sprite::new(16, 16);
+    let horse = [148, 92, 52];
+    let horse_hi = [184, 122, 74];
+    let horse_dk = [96, 58, 34];
+    let steel = [188, 198, 214];
+    let steel_hi = [234, 240, 250];
+    let lance = [132, 88, 46];
+
+    // Ground shadow
+    s.hline(2, 13, 14, [20, 22, 30, 140]);
+    // Warhorse body, neck, head, tail & striding legs
+    s.fill_rect(3, 8, 8, 4, rgb_to_rgba(horse, 255));
+    s.hline(4, 9, 8, rgb_to_rgba(horse_hi, 255));
+    s.fill_rect(10, 6, 3, 4, rgb_to_rgba(horse, 255));
+    s.fill_rect(12, 6, 2, 2, rgb_to_rgba(horse_dk, 255)); // muzzle
+    s.vline(2, 9, 12, rgb_to_rgba(horse_dk, 255)); // tail
+    s.vline(4, 12, 14, rgb_to_rgba(horse_dk, 255));
+    s.vline(6, 12, 13, rgb_to_rgba(horse, 255));
+    s.vline(9, 12, 14, rgb_to_rgba(horse_dk, 255));
+    s.vline(11, 12, 13, rgb_to_rgba(horse, 255));
+    // Crimson caparison saddlecloth
+    s.fill_rect(5, 8, 4, 3, [196, 62, 62, 255]);
+    s.hline(5, 8, 10, [242, 206, 78, 255]);
+    // Armored rider + helmet + raised lance
+    s.fill_rect(6, 4, 3, 4, rgb_to_rgba(steel, 255));
+    s.fill_rect(6, 2, 3, 2, rgb_to_rgba(steel_hi, 255));
+    s.vline(10, 0, 8, rgb_to_rgba(lance, 255));
+    s.set_rgb(10, 0, steel_hi);
+    s.fill_rect(11, 1, 3, 2, [238, 198, 72, 255]); // lance pennant
+    s.add_outline(OUTLINE_DARK);
+    s
+}
+
 // ============================================================================
 // Sieges, Camps, Caravans & Wildlife
 // ============================================================================
@@ -2093,7 +2183,7 @@ fn bake_crop_plot(crop: CropKind, stage: u8) -> Sprite {
 /// cracked walls, dark boarded doorway, and creeping moss/ivy vines!
 fn bake_abandoned_dwelling(tier: u8) -> Sprite {
     let mut s = bake_dwelling(tier, false);
-    for px in s.pixels.chunks_exact_mut(4) {
+    for px in s.pixels.as_chunks_mut::<4>().0 {
         if px[3] > 0 {
             let luma = (px[0] as u32 * 3 + px[1] as u32 * 5 + px[2] as u32 * 2) / 10;
             px[0] = ((px[0] as u32 * 55 + luma * 35) / 100) as u8;
@@ -2217,6 +2307,44 @@ fn bake_great_work(kind: GreatWorkKind) -> Sprite {
             s
         }
     }
+}
+
+fn bake_sheep() -> Sprite {
+    let mut s = Sprite::new(10, 8);
+    s.hline(2, 7, 6, [20, 22, 30, 120]);
+    // Fluffy cream-white wool body
+    s.fill_rect(2, 2, 5, 3, [242, 238, 226, 255]);
+    s.hline(3, 5, 1, [252, 250, 244, 255]);
+    s.hline(2, 6, 4, [212, 206, 192, 255]);
+    // Dark head & tiny legs (facing right)
+    s.fill_rect(7, 2, 2, 2, [58, 52, 48, 255]);
+    s.set_rgb(6, 1, [74, 66, 62]); // ear
+    s.set_rgb(3, 5, [58, 52, 48]);
+    s.set_rgb(6, 5, [58, 52, 48]);
+    s.add_outline(OUTLINE_DARK);
+    s
+}
+
+fn bake_cow() -> Sprite {
+    let mut s = Sprite::new(12, 9);
+    s.hline(2, 9, 7, [20, 22, 30, 125]);
+    // Warm spotted chestnut-and-cream cow body (facing right)
+    s.fill_rect(2, 2, 6, 4, [146, 94, 58, 255]);
+    s.fill_rect(4, 2, 2, 3, [238, 232, 218, 255]); // white saddle patch
+    s.hline(2, 7, 5, [108, 68, 42, 255]);
+    s.vline(1, 3, 5, [108, 68, 42, 255]); // tail
+    // Head, muzzle & small pale horns
+    s.fill_rect(8, 2, 3, 3, [126, 78, 48, 255]);
+    s.set_rgb(10, 4, [224, 188, 166]); // muzzle
+    s.set_rgb(8, 1, [236, 226, 198]);  // horn
+    s.set_rgb(9, 1, [236, 226, 198]);  // horn
+    // Four legs
+    s.vline(2, 6, 7, [72, 48, 34, 255]);
+    s.vline(4, 6, 7, [92, 62, 42, 255]);
+    s.vline(6, 6, 7, [72, 48, 34, 255]);
+    s.vline(7, 6, 7, [92, 62, 42, 255]);
+    s.add_outline(OUTLINE_DARK);
+    s
 }
 
 /// Snarling grey-brown Forest Wolf sprite (facing right; flipped at blit time when facing left).

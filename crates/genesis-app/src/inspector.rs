@@ -2,6 +2,8 @@
 //! left-anchored hover tooltips (zero right-edge clipping!), 5-tab Town Inspector, and 3-tab
 //! Character Inspector with Targeted `Actions on [Name]` panel.
 
+type LeftTooltip = Option<(Pos2, String, Vec<(String, Color32)>)>;
+
 use crate::app::{CharTab, GenesisApp, Selection, TownTab};
 use crate::theme;
 use eframe::egui::{
@@ -24,7 +26,7 @@ pub fn draw_right_inspector(app: &mut GenesisApp, ctx: &egui::Context) {
         return;
     }
 
-    let mut left_tooltip: Option<(Pos2, String, Vec<(String, Color32)>)> = None;
+    let mut left_tooltip: LeftTooltip = None;
 
     egui::SidePanel::right("right_inspector")
         .exact_width(INSPECTOR_WIDTH)
@@ -85,7 +87,7 @@ fn draw_town_inspector(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
     town_id: TownId,
-    left_tooltip: &mut Option<(Pos2, String, Vec<(String, Color32)>)>,
+    left_tooltip: &mut LeftTooltip,
 ) {
     let Some(town) = app.world.town(town_id).cloned() else {
         app.selection = Selection::None;
@@ -103,9 +105,13 @@ fn draw_town_inspector(
         .title(top_realm_id)
         .map(|t| t.name.clone())
         .unwrap_or_else(|| "Independent".to_string());
-    let food_label = if town.granary_food == 0 && town.stockpiles[GoodKind::Grain as usize] == 0 {
+    let total_food = town.granary_food
+        + town.stockpiles[GoodKind::Grain as usize]
+        + town.stockpiles[GoodKind::Bread as usize]
+        + town.stockpiles[GoodKind::Fish as usize];
+    let food_label = if total_food == 0 {
         "Starving"
-    } else if town.granary_food < (pop as u32 * 2) {
+    } else if total_food < (pop as u32 * 3) {
         "Lean"
     } else {
         "Fed"
@@ -114,18 +120,24 @@ fn draw_town_inspector(
     // Header
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.set_max_width(248.0);
+            ui.set_max_width(220.0);
             ui.label(
                 RichText::new(&town.name)
                     .color(theme::TEXT_PRIMARY)
                     .strong()
                     .size(19.0),
             );
+            let kind_lbl = if town.way_of_life_adopted_year.is_some() {
+                town.way_of_life.label()
+            } else {
+                town.camp_label.as_str()
+            };
             ui.label(
                 RichText::new(format!(
-                    "{} of {}, {}, {}",
+                    "{} of {} ({}), {}, {}",
                     town.stage.label(),
                     pop,
+                    kind_lbl,
                     food_label,
                     top_realm_name
                 ))
@@ -202,7 +214,7 @@ fn draw_town_overview(
     app: &mut GenesisApp,
     ui: &mut egui::Ui,
     town: &genesis_sim::Town,
-    left_tooltip: &mut Option<(Pos2, String, Vec<(String, Color32)>)>,
+    left_tooltip: &mut LeftTooltip,
 ) {
     // 1. Siege / Blockade Warning Card (if active)
     if town.under_siege.is_some() || town.blockaded_by.is_some() || town.in_riot || town.in_revolt {
@@ -294,6 +306,22 @@ fn draw_town_overview(
             .color(if without_roof > 0 { theme::WARN_AMBER } else { theme::TEXT_MUTED })
             .size(11.5),
         );
+        if app.world.clock.year < town.credit_frozen_until_year {
+            ui.label(
+                RichText::new(format!(
+                    "Credit Frozen until Y{} (Default Austerity: builds paused, +45% food risk premium)",
+                    town.credit_frozen_until_year
+                ))
+                .color(theme::BAD_RED)
+                .size(11.0),
+            );
+        } else if town.debt_total > 150 {
+            ui.label(
+                RichText::new("Heavy Debt Austerity: non-essential building paused, +30% food prices")
+                    .color(theme::WARN_AMBER)
+                    .size(11.0),
+            );
+        }
         if town.unpaid_garrison_seasons > 0 {
             ui.label(
                 RichText::new(format!(
@@ -341,11 +369,10 @@ fn draw_town_overview(
                             workshop_goods.push("luxuries");
                         }
                     }
-                    BuildingKind::Windmill => {
-                        if !workshop_goods.contains(&"bread") {
+                    BuildingKind::Windmill
+                        if !workshop_goods.contains(&"bread") => {
                             workshop_goods.push("bread");
                         }
-                    }
                     _ => {}
                 }
             }
@@ -361,11 +388,18 @@ fn draw_town_overview(
         };
         ui.label(RichText::new(region_line).size(12.0));
 
-        let port_str = match town.dock_tier {
-            0 => "None",
-            1 => "Wooden Pier",
-            2 => "Stone Harbour",
-            _ => "Grand Port",
+        let is_river_port = town
+            .port_tile
+            .is_some_and(|(px, py)| app.world.tile(px, py).terrain == genesis_sim::TerrainKind::River);
+        let port_str = match (is_river_port, town.dock_tier) {
+            (true, 0) => "River Access (No Pier)",
+            (true, 1) => "River Port (Wooden Pier)",
+            (true, 2) => "River Port (Stone Harbour)",
+            (true, _) => "Grand River Port",
+            (false, 0) => "None",
+            (false, 1) => "Wooden Pier",
+            (false, 2) => "Stone Harbour",
+            (false, _) => "Grand Port",
         };
         let bridge_count = town.bridges.len();
         let tolls_this: u32 = town
@@ -400,8 +434,29 @@ fn draw_town_overview(
             );
         }
 
-        // Full Seasonal TownLedger (closed-loop coin & food flow)
-        let ldg = town.seasonal_ledger;
+        // Full Seasonal TownLedger (fallback to last completed season on early days before seasonal settlement)
+        let ldg = if town.seasonal_ledger.trade_profit == 0
+            && town.seasonal_ledger.toll_income == 0
+            && app.world.clock.day_in_season <= 3
+            && (town.last_season_ledger.trade_profit > 0 || town.last_season_ledger.toll_income > 0)
+        {
+            let mut merged = genesis_sim::TownLedger {
+                trade_profit: town.last_season_ledger.trade_profit,
+                toll_income: town.last_season_ledger.toll_income,
+                vassal_tribute: town.last_season_ledger.vassal_tribute,
+                ..town.seasonal_ledger
+            };
+            merged.net_gold_flow = merged.tax_income
+                + merged.vassal_tribute
+                + merged.toll_income
+                + merged.trade_profit
+                - merged.garrison_wages
+                - merged.civic_wages
+                - merged.upkeep_cost;
+            merged
+        } else {
+            town.seasonal_ledger
+        };
         let net_col = if ldg.net_gold_flow > 0 {
             theme::GOOD_GREEN
         } else if ldg.net_gold_flow < 0 {
@@ -424,10 +479,15 @@ fn draw_town_overview(
                     .strong()
                     .size(11.0),
             );
+            let trib_txt = if ldg.vassal_tribute != 0 {
+                format!(" | Tribute {:+}g", ldg.vassal_tribute)
+            } else {
+                String::new()
+            };
             ui.label(
                 RichText::new(format!(
-                    "| Tax +{}g | Toll +{}g | Trade +{}g",
-                    ldg.tax_income, ldg.toll_income, ldg.trade_profit
+                    "| Tax +{}g{} | Toll +{}g | Trade +{}g",
+                    ldg.tax_income, trib_txt, ldg.toll_income, ldg.trade_profit
                 ))
                 .color(theme::TEXT_MUTED)
                 .size(10.5),
@@ -447,6 +507,34 @@ fn draw_town_overview(
             .color(if town.iron_deficit_seasons >= 2 { theme::BAD_RED } else { theme::TEXT_MUTED })
             .size(10.5),
         );
+
+        // Compact Resource Deficit Pills (`P-8`) for strategic goods (Horses, Iron, Salt)
+        let missing_horses = town.stockpiles[GoodKind::Horses as usize] == 0;
+        let missing_iron = town.stockpiles[GoodKind::IronOre as usize] == 0
+            && town.stockpiles[GoodKind::Arms as usize] == 0;
+        let missing_salt = town.stockpiles[GoodKind::Salt as usize] == 0;
+        if missing_horses || missing_iron || missing_salt {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (missing, lbl, col) in [
+                    (missing_iron, "! 0 Iron", theme::BAD_RED),
+                    (missing_horses, "! 0 Horses", theme::WARN_AMBER),
+                    (missing_salt, "! 0 Salt", theme::WARN_AMBER),
+                ] {
+                    if missing {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(48, 28, 30))
+                            .stroke(Stroke::new(1.0_f32, col))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(lbl).color(col).strong().size(10.0));
+                            });
+                    }
+                }
+            });
+        }
 
         // Persistent Fleet roster (prefer town.fleet_roster when populated, alongside active ships)
         let mut cogs = 0usize;
@@ -487,8 +575,9 @@ fn draw_town_overview(
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "Colony: {:?} (Autonomy {}%)",
-                        town.colony_stage, town.colonial_autonomy_desire
+                        "Colony: {} (Autonomy {}%)",
+                        town.colony_stage.label(),
+                        town.colonial_autonomy_desire
                     ))
                     .color(theme::WARN_AMBER)
                     .size(11.0),
@@ -507,11 +596,13 @@ fn draw_town_overview(
         }
 
         if town.war_exhaustion > 0 || town.war_scar_seasons > 0 {
+            let scar_pen = if town.war_scar_seasons > 0 { " (-15% output)" } else { "" };
             ui.label(
                 RichText::new(format!(
-                    "War Exhaustion: {}% | War Scars: {} (-15% output)",
+                    "War Exhaustion: {}% | War Scars: {}{}",
                     town.war_exhaustion,
-                    text::plural(town.war_scar_seasons as usize, "season", "seasons")
+                    text::plural(town.war_scar_seasons as usize, "season", "seasons"),
+                    scar_pen
                 ))
                 .color(if town.war_exhaustion >= 50 || town.war_scar_seasons > 0 {
                     theme::BAD_RED
@@ -575,7 +666,8 @@ fn draw_town_overview(
             .response;
 
         if let Some(cap_reason) = &econ.hard_cap_reason {
-            ui.label(RichText::new(format!("Capped: {}", cap_reason)).color(theme::BAD_RED).size(11.5));
+            let clean = cap_reason.strip_prefix("Capped: ").unwrap_or(cap_reason);
+            ui.label(RichText::new(clean).color(theme::BAD_RED).size(11.5));
         }
         // Visual Economy Score bar (0..=100) + live Food Price multiplier
         let (ebar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 7.0), Sense::hover());
@@ -681,23 +773,77 @@ fn draw_town_overview(
                 .color(theme::GOLD_BRIGHT)
                 .size(12.0),
         );
+        let horses = town.stockpiles[GoodKind::Horses as usize];
         ui.label(
             RichText::new(format!(
-                "Garrison: {} | Walls: {}",
+                "Garrison: {} | Walls: {} | Horses: {}",
                 town.garrison_strength,
                 match town.wall_tier {
                     0 => "Unfortified",
                     1 => "Timber Palisades",
                     _ => "Stone Walls",
+                },
+                if horses > 0 {
+                    format!("{} (Cavalry ready)", horses)
+                } else {
+                    "0 (No mounts)".to_string()
                 }
             ))
-            .color(theme::TEXT_MUTED)
+            .color(if horses > 0 { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED })
             .size(11.5),
         );
 
+        let away_levies = town
+            .residents
+            .iter()
+            .filter(|&&pid| {
+                app.world.person(pid).is_some_and(|p| {
+                    p.alive
+                        && matches!(p.activity, ActivityMode::InArmy { .. })
+                        && !p.role.is_exempt_from_menial_labor()
+                })
+            })
+            .count();
+        if away_levies > 0 {
+            let harvest_warn = matches!(
+                app.world.clock.season,
+                genesis_sim::Season::Summer | genesis_sim::Season::Autumn
+            ) && !town.known_techs.contains(&TechId::StandingRegiments)
+                && away_levies >= 3;
+            ui.label(
+                RichText::new(if harvest_warn {
+                    format!("Levies Mobilized: {} (Harvest grain output reduced!)", away_levies)
+                } else {
+                    format!("Levies Mobilized: {}", away_levies)
+                })
+                .color(if harvest_warn { theme::WARN_AMBER } else { theme::TEXT_MUTED })
+                .size(11.0),
+            );
+        }
+
         if let Some(b) = &town.last_battle {
             ui.separator();
-            ui.label(RichText::new(format!("Last Battle (Y{} {})", b.year, b.season.short())).color(theme::GOLD).strong().size(11.5));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Last Battle (Y{} {})", b.year, b.season.short()))
+                        .color(theme::GOLD)
+                        .strong()
+                        .size(11.5),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(theme::gold_button("Battle Breakdown", false))
+                        .clicked()
+                    {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new("genesis_battle_breakdown_modal"),
+                                Some(b.clone()),
+                            );
+                        });
+                    }
+                });
+            });
             ui.label(
                 RichText::new(format!(
                     "Power {:.1} vs {:.1} | {}: {} (Inf {} / Cav {} / Arch {}, {}, Cmd {:+}%, Roll {:+}%) vs {}: {} (Inf {} / Cav {} / Arch {}, {}, Cmd {:+}%, Walls {:+}%, Terrain {:+}%, Roll {:+}%)",
@@ -802,11 +948,23 @@ fn draw_town_overview(
         let mut notables = 0usize;
         let mut commoners = 0usize;
         let mut poor = 0usize;
+        let mut nobles_cnt = 0usize;
+        let mut burghers_cnt = 0usize;
+        let mut workers_cnt = 0usize;
+        let mut clergy_cnt = 0usize;
         let mut richest: Option<(PersonId, u32)> = None;
         for &pid in &town.residents {
             if let Some(p) = app.world.person(pid) {
                 if !p.alive {
                     continue;
+                }
+                if p.age >= 16 {
+                    match p.role {
+                        SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. } => nobles_cnt += 1,
+                        SocialRole::Burgher { .. } => burghers_cnt += 1,
+                        SocialRole::Clergy { .. } => clergy_cnt += 1,
+                        _ => workers_cnt += 1,
+                    }
                 }
                 if richest.is_none_or(|(_, w)| p.wealth > w) {
                     richest = Some((pid, p.wealth));
@@ -822,10 +980,18 @@ fn draw_town_overview(
                 }
             }
         }
+        ui.label(
+            RichText::new(format!(
+                "Estates: {} Nobles | {} Burghers | {} Workers | {} Clergy",
+                nobles_cnt, burghers_cnt, workers_cnt, clergy_cnt
+            ))
+            .color(theme::GOLD_BRIGHT)
+            .size(11.5),
+        );
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!(
-                    "Classes: {} magnate, {} notable, {} commoner, {} poor",
+                    "Wealth: {} magnate, {} notable, {} commoner, {} poor",
                     magnates, notables, commoners, poor
                 ))
                 .size(11.5),
@@ -1110,35 +1276,43 @@ fn draw_town_people(
         let full_name = app.world.full_name(pid);
         let role_str = format_social_role(&app.world, &p);
 
-        theme::card_frame().inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.image(egui::load::SizedTexture::new(tex_id, Vec2::new(26.0, 26.0)));
-                ui.vertical(|ui| {
-                    ui.set_max_width(210.0);
-                    if ui
-                        .link(RichText::new(&full_name).color(theme::TEXT_PRIMARY).strong().size(12.0))
-                        .clicked()
-                    {
+        let card_resp = theme::card_frame()
+            .inner_margin(Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.image(egui::load::SizedTexture::new(tex_id, Vec2::new(26.0, 26.0)));
+                    let row_resp = ui
+                        .vertical(|ui| {
+                            ui.set_width(196.0);
+                            ui.label(RichText::new(&full_name).color(theme::GOLD_BRIGHT).strong().size(12.0));
+                            ui.label(
+                                RichText::new(format!("{} | Age {} | {}g", role_str, p.age, p.wealth))
+                                    .color(theme::TEXT_MUTED)
+                                    .size(10.5),
+                            );
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if row_resp.clicked() {
                         select_pid = Some(pid);
                     }
-                    ui.label(
-                        RichText::new(format!("{} | Age {} | {}g", role_str, p.age, p.wealth))
-                            .color(theme::TEXT_MUTED)
-                            .size(10.5),
-                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let is_inh = app.world.inhabited_person == Some(pid);
+                        if ui
+                            .add(theme::gold_button(if is_inh { "Soul" } else { "Inhabit" }, is_inh))
+                            .clicked()
+                        {
+                            inhabit_pid = Some(pid);
+                        }
+                    });
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let is_inh = app.world.inhabited_person == Some(pid);
-                    if ui
-                        .add(theme::gold_button(if is_inh { "Soul" } else { "Inhabit" }, is_inh))
-                        .clicked()
-                    {
-                        inhabit_pid = Some(pid);
-                    }
-                });
-            });
-        });
+            })
+            .response
+            .interact(Sense::click());
+        if card_resp.clicked() && inhabit_pid.is_none() {
+            select_pid = Some(pid);
+        }
         ui.add_space(3.0);
     }
 
@@ -1174,17 +1348,31 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
                     .unwrap_or(&top.name);
                 format!("Vassal of {}", direct_liege)
             };
-            ui.label(
-                RichText::new(format!(
-                    "Crown: {} ({}, tier {} of 4)",
-                    top.name,
-                    top.tier.label(),
-                    top.tier.tier_number()
-                ))
-                .color(theme::GOLD_BRIGHT)
-                .strong()
-                .size(12.0),
-            );
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                    if ui.add(theme::gold_button("Realm Tree", false)).clicked() {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new("genesis_realm_tree_modal"),
+                                Some(top_id),
+                            );
+                        });
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Crown: {} ({}, tier {} of 4)",
+                                top.name,
+                                top.tier.label(),
+                                top.tier.tier_number()
+                            ))
+                            .color(theme::GOLD_BRIGHT)
+                            .strong()
+                            .size(12.0),
+                        );
+                    });
+                });
+            });
             ui.label(RichText::new(standing).color(theme::TEXT_PRIMARY).size(11.5));
             ui.label(
                 RichText::new(format!(
@@ -1209,13 +1397,8 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
                         select_person = Some(holder_id);
                     }
                 });
-                // Clickable Heir row (eldest living child or dynasty member)
-                let heir_opt = app.world.person(holder_id).and_then(|hp| {
-                    hp.children
-                        .iter()
-                        .copied()
-                        .find(|&cid| app.world.person(cid).is_some_and(|c| c.alive))
-                });
+                // Authoritative Heir from TitleGraph succession law (Primogeniture/Elective/Tanistry/Partition!)
+                let heir_opt = titles::choose_heir(&app.world, barony_id, Some(holder_id));
                 if let Some(heir_id) = heir_opt {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Heir:").strong().size(11.5));
@@ -1251,7 +1434,7 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
             }
             if !is_crown_domain {
                 if let Some(contract) = &barony.vassal_contract {
-                    let rights: Vec<String> = contract.rights.iter().map(|r| format!("{:?}", r)).collect();
+                    let rights: Vec<&str> = contract.rights.iter().map(|r| r.label()).collect();
                     let r_txt = if rights.is_empty() {
                         "No special rights".to_string()
                     } else {
@@ -1301,8 +1484,9 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
         if town.colony_stage != genesis_sim::ColonyStage::Metropole {
             ui.label(
                 RichText::new(format!(
-                    "Colony Stage: {:?} | Autonomy Desire: {}%",
-                    town.colony_stage, town.colonial_autonomy_desire
+                    "Colony Stage: {} | Autonomy Desire: {}%",
+                    town.colony_stage.label(),
+                    town.colonial_autonomy_desire
                 ))
                 .color(theme::WARN_AMBER)
                 .size(11.0),
@@ -1358,11 +1542,25 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
                         }
                     }
                 });
+                let church_gold = app
+                    .world
+                    .economy_ledger
+                    .faith_treasuries
+                    .get(&fid)
+                    .copied()
+                    .unwrap_or(0);
                 ui.label(
-                    RichText::new(format!("Doctrines: {}", docs.join(", ")))
+                    RichText::new(format!("Doctrines: {} | Church Treasury: {}g", docs.join(", "), church_gold))
                         .color(theme::TEXT_MUTED)
                         .size(11.0),
                 );
+                if let Some(last_act) = app.world.economy_ledger.faith_last_spend.get(&fid) {
+                    ui.label(
+                        RichText::new(format!("Church Action: {}", last_act))
+                            .color(theme::FAITH_VIOLET)
+                            .size(10.5),
+                    );
+                }
                 if f.clerical_decadence > 0 || !f.syncretic_with.is_empty() {
                     let sync_note = if f.syncretic_with.is_empty() {
                         String::new()
@@ -1443,14 +1641,44 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
             .pacts
             .iter()
             .filter(|pk| pk.realm_a == top_id || pk.realm_b == top_id)
-            .filter_map(|pk| {
+            .map(|pk| {
                 let other = if pk.realm_a == top_id { pk.realm_b } else { pk.realm_a };
                 let oname = app.world.title(other).map(|t| t.name.as_str()).unwrap_or("Realm");
-                Some(format!("{:?} with {}", pk.kind, oname))
+                format!("{} with {}", pk.kind.label(), oname)
             })
             .collect();
         if !pacts.is_empty() {
             ui.label(RichText::new(format!("Pacts: {}", pacts.join("; "))).color(theme::GOLD).size(11.0));
+        }
+
+        let cur_y = app.world.clock.year;
+        let emb_out: Vec<String> = app
+            .world
+            .town_locks
+            .trade_embargo_until
+            .iter()
+            .filter(|(&(by, _), &u)| by == top_id && u > cur_y)
+            .filter_map(|(&(_, tgt), &u)| {
+                let nm = app.world.title(tgt)?.name.as_str();
+                Some(format!("{} ({}y)", nm, u - cur_y))
+            })
+            .collect();
+        let emb_in: Vec<String> = app
+            .world
+            .town_locks
+            .trade_embargo_until
+            .iter()
+            .filter(|(&(_, tgt), &u)| tgt == top_id && u > cur_y)
+            .filter_map(|(&(by, _), &u)| {
+                let nm = app.world.title(by)?.name.as_str();
+                Some(format!("{} ({}y)", nm, u - cur_y))
+            })
+            .collect();
+        if !emb_out.is_empty() {
+            ui.label(RichText::new(format!("Embargoing: {}", emb_out.join(", "))).color(theme::WARN_AMBER).size(11.0));
+        }
+        if !emb_in.is_empty() {
+            ui.label(RichText::new(format!("Embargoed by: {}", emb_in.join(", "))).color(theme::BAD_RED).size(11.0));
         }
     });
 
@@ -1652,9 +1880,35 @@ fn draw_town_tech(
     app: &mut GenesisApp,
     ui: &mut egui::Ui,
     town: &genesis_sim::Town,
-    left_tooltip: &mut Option<(Pos2, String, Vec<(String, Color32)>)>,
+    left_tooltip: &mut LeftTooltip,
 ) {
     let era_check = app.world.era_check(town.id);
+    let mut jump_scholar: Option<PersonId> = None;
+    let has_library = town.buildings.iter().any(|bid| {
+        app.world
+            .buildings
+            .get(bid.index())
+            .is_some_and(|b| b.kind == BuildingKind::Library)
+    });
+    let scholars: Vec<PersonId> = town
+        .residents
+        .iter()
+        .copied()
+        .filter(|&pid| {
+            app.world.person(pid).is_some_and(|p| {
+                p.alive
+                    && matches!(
+                        p.role,
+                        SocialRole::Burgher {
+                            craft: genesis_sim::CraftKind::Scholar,
+                            ..
+                        }
+                    )
+            })
+        })
+        .collect();
+    let per_scholar: u16 = if has_library { 55 } else { 25 };
+
     theme::section_card(ui, |ui| {
         ui.label(RichText::new(era_check.format_summary()).color(theme::GOLD_BRIGHT).size(12.0));
         if let Some(focus) = town.active_research_focus {
@@ -1669,6 +1923,61 @@ fn draw_town_tech(
                     .color(theme::TEXT_MUTED)
                     .size(11.0),
             );
+        }
+        let lib_str = if has_library { "Library active" } else { "No Library yet" };
+        ui.label(
+            RichText::new(format!(
+                "Scholars: {} (+{}/yr) | {}",
+                scholars.len(),
+                scholars.len() * per_scholar as usize,
+                lib_str
+            ))
+            .color(if scholars.is_empty() { theme::TEXT_MUTED } else { theme::MYTHIC_CYAN })
+            .size(11.0),
+        );
+        if !scholars.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for &sid in scholars.iter().take(6) {
+                    if ui.link(RichText::new(app.world.full_name(sid)).size(11.0)).clicked() {
+                        jump_scholar = Some(sid);
+                    }
+                }
+            });
+        }
+        let traveling_here: Vec<(PersonId, TechId, TownId)> = app
+            .world
+            .economy_ledger
+            .scholar_manuscripts
+            .iter()
+            .filter(|(&pid, &(_, dest))| {
+                dest == town.id
+                    || app
+                        .world
+                        .person(pid)
+                        .is_some_and(|p| p.alive && p.home_town == town.id)
+            })
+            .map(|(&pid, &(t, d))| (pid, t, d))
+            .take(3)
+            .collect();
+        for (spid, stech, sdest) in traveling_here {
+            let dname = app.world.town(sdest).map(|t| t.name.as_str()).unwrap_or("Town");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .link(
+                        RichText::new(format!(
+                            "Traveling: {} carrying {} -> {}",
+                            app.world.full_name(spid),
+                            stech.label(),
+                            dname
+                        ))
+                        .color(theme::MYTHIC_CYAN)
+                        .size(10.5),
+                    )
+                    .clicked()
+                {
+                    jump_scholar = Some(spid);
+                }
+            });
         }
     });
 
@@ -1754,6 +2063,9 @@ fn draw_town_tech(
         });
     }
 
+    if let Some(sid) = jump_scholar {
+        app.select_person(sid, false);
+    }
     if let Some(tech) = pick_focus {
         app.execute_cmd(PlayerCommand::SetResearchFocus {
             town_id: town.id,
@@ -1798,7 +2110,7 @@ fn draw_town_history(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_sim
         for e in entries {
             theme::card_frame().inner_margin(Margin::symmetric(7, 5)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!("Y{} {}", e.year, e.season.short()))
                             .color(theme::TEXT_MUTED)
@@ -1828,7 +2140,7 @@ fn draw_character_inspector(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
     person_id: PersonId,
-    left_tooltip: &mut Option<(Pos2, String, Vec<(String, Color32)>)>,
+    left_tooltip: &mut LeftTooltip,
 ) {
     let Some(person) = app.world.person(person_id).cloned() else {
         app.selection = Selection::None;
@@ -2052,7 +2364,7 @@ fn draw_targeted_actions_panel(
     actor_id: PersonId,
     target_id: PersonId,
     target_name: &str,
-    left_tooltip: &mut Option<(Pos2, String, Vec<(String, Color32)>)>,
+    left_tooltip: &mut LeftTooltip,
 ) {
     let opinion: OpinionBreakdown = app.world.get_opinion_breakdown(target_id, actor_id);
     let interactions = app.world.get_targeted_interactions(actor_id, target_id);
@@ -2098,7 +2410,7 @@ fn draw_targeted_actions_panel(
                     if op_resp.hovered() {
                         let mut lines = Vec::new();
                         if let Some(rel) = opinion.relation {
-                            lines.push((format!("Bond: {:?}", rel), theme::GOLD_BRIGHT));
+                            lines.push((format!("Bond: {}", rel.label()), theme::GOLD_BRIGHT));
                         }
                         for m in &opinion.modifiers {
                             let c = if m.value >= 0 { theme::GOOD_GREEN } else { theme::BAD_RED };
@@ -2252,21 +2564,29 @@ fn draw_char_sheet(
     app: &mut GenesisApp,
     ui: &mut egui::Ui,
     person: &Person,
-    left_tooltip: &mut Option<(Pos2, String, Vec<(String, Color32)>)>,
+    left_tooltip: &mut LeftTooltip,
 ) {
     let mut jump_town: Option<TownId> = None;
     let mut jump_person: Option<PersonId> = None;
     let mut jump_tile: Option<(u16, u16)> = None;
     let mut toggle_pin: Option<WatchPin> = None;
 
-    // 1. Ambition & Mastery
+    // 1. Ambition & Mastery (single canonical Ambition block with progress bar!)
     theme::section_card(ui, |ui| {
         if let Some(amb) = &person.ambition {
             ui.label(
                 RichText::new(format!("Ambition: {} ({}%)", amb, person.ambition_progress))
                     .color(theme::GOLD_BRIGHT)
-                    .size(12.0),
+                    .size(11.5),
             );
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+            ui.painter().rect_filled(rect, CornerRadius::same(2), theme::BG_DARK);
+            let fill = Rect::from_min_size(
+                rect.min,
+                Vec2::new(rect.width() * (person.ambition_progress as f32 / 100.0).clamp(0.0, 1.0), rect.height()),
+            );
+            ui.painter().rect_filled(fill, CornerRadius::same(2), theme::GOLD);
+            ui.add_space(2.0);
         }
         let s = person.skills;
         let mut skills = [
@@ -2281,7 +2601,7 @@ fn draw_char_sheet(
             ("Foraging", s.foraging),
             ("Exploration", s.exploration),
         ];
-        skills.sort_by(|a, b| b.1.cmp(&a.1));
+        skills.sort_by_key(|a| std::cmp::Reverse(a.1));
         let top4: Vec<String> = skills
             .iter()
             .take(4)
@@ -2350,9 +2670,9 @@ fn draw_char_sheet(
         }
     });
 
-    // 4. Canonical 5-Step Life Path (`step X of 5`)
+    // 4. Canonical 5-Step Life Path (`step X of 5`) with live numeric progress!
     if let Some(lp) = &person.life_path {
-        draw_life_path_card(ui, lp);
+        draw_life_path_card(&app.world, person, ui, lp);
     }
 
     // 5. Titles, Domain & Claims
@@ -2465,34 +2785,9 @@ fn draw_char_sheet(
         }
     });
 
-    // 7. Complete Sheet Summary: Ambition, Path & Guild/Company, Property, Family / Liege / Friends / Rivals
+    // 7. Standing, Guild / Company & Property (non-redundant!)
     theme::section_card(ui, |ui| {
-        ui.label(RichText::new("Ambition & Standing").color(theme::GOLD).strong().size(11.5));
-        if let Some(amb) = &person.ambition {
-            ui.label(
-                RichText::new(format!("Ambition: {} ({}%)", amb, person.ambition_progress))
-                    .color(theme::GOLD_BRIGHT)
-                    .size(11.0),
-            );
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
-            ui.painter().rect_filled(rect, CornerRadius::same(2), theme::BG_DARK);
-            let fill = Rect::from_min_size(
-                rect.min,
-                Vec2::new(rect.width() * (person.ambition_progress as f32 / 100.0).clamp(0.0, 1.0), rect.height()),
-            );
-            ui.painter().rect_filled(fill, CornerRadius::same(2), theme::GOLD);
-        } else if person.age < 16 {
-            ui.label(RichText::new("Ambition: Too young to have one").color(theme::TEXT_MUTED).size(11.0));
-        } else {
-            ui.label(RichText::new("Ambition: Content with current station").color(theme::TEXT_MUTED).size(11.0));
-        }
-
-        // Path & Guild / Company
-        let path_txt = match &person.life_path {
-            Some(lp) if lp.completed => format!("{} (Completed)", lp.kind.label()),
-            Some(lp) => format!("{} (step {} of {})", lp.kind.label(), lp.step.clamp(1, LIFE_PATH_TOTAL_STEPS), LIFE_PATH_TOTAL_STEPS),
-            None => "No active Life Path".to_string(),
-        };
+        ui.label(RichText::new("Standing & Property").color(theme::GOLD).strong().size(11.5));
         let company_txt = app
             .world
             .camps
@@ -2500,14 +2795,21 @@ fn draw_char_sheet(
             .find(|c| c.active && (c.leader_id == person.id || c.members.contains(&person.id)))
             .map(|c| c.name.clone())
             .or_else(|| {
+                app.world
+                    .guilds
+                    .iter()
+                    .find(|g| g.members.contains(&person.id))
+                    .map(|g| g.name.clone())
+            })
+            .or_else(|| {
                 app.world.town(person.home_town).map(|t| match person.role {
                     SocialRole::Clergy { .. } => format!("Clergy of {}", t.name),
-                    SocialRole::Burgher { .. } => format!("{} Guild", t.name),
+                    SocialRole::Burgher { .. } => format!("{} Craftfolk", t.name),
                     _ => format_social_role(&app.world, person),
                 })
             })
             .unwrap_or_else(|| format_social_role(&app.world, person));
-        ui.label(RichText::new(format!("Path: {} | Company: {}", path_txt, company_txt)).color(theme::TEXT_PRIMARY).size(11.0));
+        ui.label(RichText::new(format!("Company / Affiliation: {}", company_txt)).color(theme::TEXT_PRIMARY).size(11.0));
 
         // Property (clickable links jumping camera to building tile!)
         if person.owned_properties.is_empty() {
@@ -2552,6 +2854,9 @@ fn draw_char_sheet(
         if let Some(mo) = person.mother {
             links.push(("Mother", mo));
         }
+        for &cid in person.children.iter().take(6) {
+            links.push(("Child", cid));
+        }
         for (lbl, other) in links {
             shown_any = true;
             let op = app.world.get_opinion_breakdown(person.id, other).total;
@@ -2573,7 +2878,7 @@ fn draw_char_sheet(
                 RelationshipKind::Ward | RelationshipKind::Hostage => theme::WARN_AMBER,
             };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{:?}:", rel)).color(r_col).size(11.0));
+                ui.label(RichText::new(format!("{}:", rel.label())).color(r_col).size(11.0));
                 if ui.link(RichText::new(app.world.full_name(other)).size(11.0)).clicked() {
                     jump_person = Some(other);
                 }
@@ -2598,7 +2903,12 @@ fn draw_char_sheet(
     }
 }
 
-fn draw_life_path_card(ui: &mut egui::Ui, lp: &LifePathProgress) {
+fn draw_life_path_card(
+    world: &genesis_sim::SimWorld,
+    person: &Person,
+    ui: &mut egui::Ui,
+    lp: &LifePathProgress,
+) {
     theme::section_card(ui, |ui| {
         ui.label(RichText::new("Life Path").color(theme::GOLD).strong().size(11.5));
         let status = if lp.completed {
@@ -2615,9 +2925,77 @@ fn draw_life_path_card(ui: &mut egui::Ui, lp: &LifePathProgress) {
         if !lp.completed {
             ui.label(
                 RichText::new(format!("Next: {}", lp.kind.step_objective(lp.step)))
-                    .color(theme::TEXT_MUTED)
+                    .color(theme::TEXT_PRIMARY)
                     .size(11.0),
             );
+            let hint = match (lp.kind, lp.step) {
+                (genesis_sim::LifePathKind::CraftAndMerchant, 1) => {
+                    format!("Progress: Crafting {}/35 (set Daily Order -> Train, or Ask to Apprentice)", person.skills.crafting)
+                }
+                (genesis_sim::LifePathKind::CraftAndMerchant, 2) => {
+                    format!("Progress: Owned properties {}/1 (open Property & Guild on bottom bar)", person.owned_properties.len())
+                }
+                (genesis_sim::LifePathKind::CraftAndMerchant, 3) => {
+                    format!("Progress: Wealth {}/120g or Trading {}/50", person.wealth, person.skills.trading)
+                }
+                (genesis_sim::LifePathKind::CraftAndMerchant, 4) => {
+                    format!("Progress: Wealth {}/250g or become Guildmaster", person.wealth)
+                }
+                (genesis_sim::LifePathKind::CraftAndMerchant, _) => {
+                    format!("Progress: Properties {}/3 or hold a Ruler title (Buy Mayor Charter)", person.owned_properties.len())
+                }
+                (genesis_sim::LifePathKind::SwordAndAdventurer, 1) => {
+                    format!("Progress: Combat {}/35 (Enlist in Watch or Train)", person.skills.combat)
+                }
+                (genesis_sim::LifePathKind::SwordAndAdventurer, 2) => {
+                    format!("Progress: Prestige {}/40, Combat {}/45 (Challenge Duel or Enlist)", person.prestige, person.skills.combat)
+                }
+                (genesis_sim::LifePathKind::SwordAndAdventurer, 3) => {
+                    format!("Progress: Leadership {}/50 or Found an Adventurer/Mercenary Band", person.skills.leadership)
+                }
+                (genesis_sim::LifePathKind::SwordAndAdventurer, 4) => {
+                    format!("Progress: Combat {}/65 or earn Knighthood", person.skills.combat)
+                }
+                (genesis_sim::LifePathKind::SwordAndAdventurer, _) => {
+                    "Progress: Claim a holding via Conquest Adventure or title grant".to_string()
+                }
+                (genesis_sim::LifePathKind::Shadow, 1) => {
+                    "Progress: Click any NPC -> Pry for Secrets".to_string()
+                }
+                (genesis_sim::LifePathKind::Shadow, 2) => {
+                    "Progress: Click a target with a known secret -> Blackmail for Hook".to_string()
+                }
+                (genesis_sim::LifePathKind::Shadow, 3) => {
+                    "Progress: Start a Scheme -> Recruit Co-Conspirator".to_string()
+                }
+                (genesis_sim::LifePathKind::Shadow, 4) => {
+                    "Progress: Obtain a Hook on a sitting Ruler".to_string()
+                }
+                (genesis_sim::LifePathKind::Shadow, _) => {
+                    "Progress: Start a Palace Coup scheme against a sitting Ruler".to_string()
+                }
+                (genesis_sim::LifePathKind::Faith, 1) => {
+                    "Progress: Adopt an organized faith or Go on Pilgrimage".to_string()
+                }
+                (genesis_sim::LifePathKind::Faith, 2) => {
+                    "Progress: Tend Plague / Preach in a visited town".to_string()
+                }
+                (genesis_sim::LifePathKind::Faith, 3) => {
+                    "Progress: Found or Join a Monastic/Holy Order".to_string()
+                }
+                (genesis_sim::LifePathKind::Faith, 4) => {
+                    format!("Progress: Prestige {}/80 (Preach, Pilgrimage & Convert)", person.prestige)
+                }
+                (genesis_sim::LifePathKind::Faith, _) => {
+                    let is_hof = world.faiths.iter().any(|f| f.head_of_faith == Some(person.id));
+                    if is_hof {
+                        "Progress: Head of Faith achieved!".to_string()
+                    } else {
+                        "Progress: Rise to Head of Faith or hold a Ruler title".to_string()
+                    }
+                }
+            };
+            ui.label(RichText::new(hint).color(theme::TEXT_MUTED).size(10.5));
         }
     });
 }
@@ -2626,8 +3004,24 @@ fn draw_char_details(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
     let mut jump_person: Option<PersonId> = None;
     let mut jump_tile: Option<(u16, u16)> = None;
 
-    // 0. Live Physical & Social Needs
+    // 0. Status + Live Physical & Social Needs
     theme::section_card(ui, |ui| {
+        let (status_txt, status_col) = match &person.activity {
+            ActivityMode::Dead { year, season, cause } => (
+                format!(
+                    "Status: Deceased (Y{} {} - {})",
+                    year,
+                    season.short(),
+                    cause.label()
+                ),
+                theme::BAD_RED,
+            ),
+            _ => (
+                format!("Status: Alive (Age {}, born Y{})", person.age, person.birth_year),
+                theme::GOOD_GREEN,
+            ),
+        };
+        ui.label(RichText::new(status_txt).color(status_col).strong().size(11.5));
         ui.label(
             RichText::new(format!(
                 "Needs: food {}%  water {}%  rest {}%  company {}%  health {}",
@@ -2707,12 +3101,12 @@ fn draw_char_details(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
                     let tag = if pr.is_noble_estate { " [Estate]" } else { "" };
                     let b_tile = app.world.buildings.get(pr.building_id.index()).map(|b| b.tile);
                     let lbl = format!(
-                        "- {}{} | Val {}g | Rent {}g/season | {} tenants",
+                        "- {}{} | Val {}g | Rent {}g/season | {}",
                         pr.kind.label(),
                         tag,
                         pr.estimated_value,
                         pr.rent_per_season,
-                        pr.tenants.len()
+                        text::plural(pr.tenants.len(), "tenant", "tenants")
                     );
                     if b_tile.is_some() {
                         if ui.link(RichText::new(lbl).size(11.5)).clicked() {
@@ -2741,7 +3135,7 @@ fn draw_char_details(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
             for s in my_secrets {
                 let status = if s.exposed { "Exposed" } else { "Hidden" };
                 ui.label(
-                    RichText::new(format!("• {:?} ({}) - {}", s.kind, status, s.summary))
+                    RichText::new(format!("• {} ({}) - {}", s.kind.label(), status, s.summary))
                         .color(if s.exposed { theme::BAD_RED } else { theme::INTRIGUE_MAGENTA })
                         .size(11.0),
                 );
@@ -2756,9 +3150,9 @@ fn draw_char_details(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
             .collect();
         for h in hooks {
             let role = if h.holder_id == person.id {
-                format!("Holds {:?} Hook on {}", h.strength, app.world.full_name(h.target_id))
+                format!("Holds {} Hook on {}", h.strength.label(), app.world.full_name(h.target_id))
             } else {
-                format!("Owes {:?} Hook to {}", h.strength, app.world.full_name(h.holder_id))
+                format!("Owes {} Hook to {}", h.strength.label(), app.world.full_name(h.holder_id))
             };
             ui.label(RichText::new(format!("• {} ({})", role, h.reason)).color(theme::WARN_AMBER).size(11.0));
         }
@@ -2777,7 +3171,7 @@ fn draw_char_details(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
                     RelationshipKind::Ward | RelationshipKind::Hostage => theme::WARN_AMBER,
                 };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{:?}:", rel)).color(col).size(11.0));
+                    ui.label(RichText::new(format!("{}:", rel.label())).color(col).size(11.0));
                     if ui.link(RichText::new(app.world.full_name(other_id)).size(11.5)).clicked() {
                         jump_person = Some(other_id);
                     }
@@ -2929,10 +3323,10 @@ pub fn format_social_role(world: &genesis_sim::SimWorld, person: &Person) -> Str
             }
         }
         SocialRole::LandedNoble { .. } => "Landed Noble".to_string(),
-        SocialRole::Burgher { craft, rank } => format!("{:?} {}", rank, craft.label()),
-        SocialRole::Commoner { work } => format!("{:?}", work),
+        SocialRole::Burgher { craft, rank } => format!("{} {}", rank.label(), craft.label()),
+        SocialRole::Commoner { work } => work.label().to_string(),
         SocialRole::ImpoverishedGentry { .. } => "Impoverished Gentry".to_string(),
-        SocialRole::Outcast { kind } => format!("{:?}", kind),
+        SocialRole::Outcast { kind } => kind.label().to_string(),
     }
 }
 

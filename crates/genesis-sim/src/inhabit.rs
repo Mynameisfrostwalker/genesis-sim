@@ -5,14 +5,14 @@
 //! Owned in Wave 2B by `sim-war-mystic`.
 
 use crate::id::{
-    BetrothalId, BuildingId, CampId, CaravanId, CultureId, HookId, LoanId, OrderId, PactId,
+    BuildingId, CampId, CultureId, HookId, LoanId, OrderId,
     PersonId, PropertyId, SchemeId, SecretId, ShipId, TitleId, TownId,
 };
 use crate::types::{
     ActivityMode, AuthorityLevel, Betrothal, Building, BuildingKind, BurgherRank, CampKind,
-    Caravan, ChronicleCategory, CommandResult, CommonerWork, CopingTrait, CouncilSeat, CropKind,
+    ChronicleCategory, CommandResult, CommonerWork, CopingTrait, CouncilSeat, CropKind,
     CulturalTradition, Culture, DeathCause, DebtLoan, DilemmaCard, DilemmaChoice, DiplomaticPact,
-    FeudalContract, FieldMission, FieldMissionKind, FoundingOrigin, GoodKind, GovernmentForm,
+    FeudalContract, FieldMission, FieldMissionKind, FoundingOrigin, GovernmentForm,
     HeirCandidate, HolyOrder, HookStrength, InhabitGateAction, InteractionKind, InteractionOption,
     LandlessCamp, LifePathKind, LifePathProgress, ObligationLevel, OpinionModifier, OrderKind,
     OutcastKind, PactKind, PlayerCommand, Property, RelationshipKind, RoleBarKind, SchemeKind,
@@ -54,7 +54,181 @@ pub fn step_day_inhabit(world: &mut SimWorld) {
     {
         fire_mental_break_dilemma(world, pid);
         record_ambient_card_fired(world, "mental_break");
+        return;
     }
+
+    // 5. Recurring Role-Specific Life Path Dilemma Cards (`E-10`, spam-protected!)
+    if world.pending_dilemma.is_none()
+        && world.clock.day_in_season == 4
+        && world.person(pid).is_some_and(|p| {
+            p.alive && p.age >= 16 && !matches!(p.activity, ActivityMode::Imprisoned { .. })
+        })
+        && world.rng.chance_pct(18)
+    {
+        maybe_fire_role_dilemma(world, pid);
+    }
+}
+
+fn maybe_fire_role_dilemma(world: &mut SimWorld, pid: PersonId) {
+    let Some((role, lp_kind, traits, home_town)) = world
+        .person(pid)
+        .map(|p| (p.role, p.life_path.as_ref().map(|l| l.kind), p.traits.clone(), p.home_town))
+    else {
+        return;
+    };
+    let path_theme = lp_kind.unwrap_or(match role {
+        SocialRole::Burgher { .. } => LifePathKind::CraftAndMerchant,
+        SocialRole::Clergy { .. } => LifePathKind::Faith,
+        SocialRole::Outcast { .. } | SocialRole::Commoner { work: CommonerWork::Watchman } => {
+            LifePathKind::SwordAndAdventurer
+        }
+        _ => return,
+    });
+    let kind_key = match path_theme {
+        LifePathKind::CraftAndMerchant => "role_merchant_guild",
+        LifePathKind::SwordAndAdventurer => "role_sword_contract",
+        LifePathKind::Shadow => "role_shadow_auction",
+        LifePathKind::Faith => "role_faith_trial",
+    };
+    if !can_fire_ambient_card(world, kind_key) {
+        return;
+    }
+    let tname = world
+        .town(home_town)
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "the town".to_string());
+
+    let (title, body, choices) = match path_theme {
+        LifePathKind::CraftAndMerchant => (
+            "Guild Price-Fixing Vote",
+            format!(
+                "Senior merchants in {} propose locking stall prices high through the coming season. Your vote could tip the guild hall.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "cartel".to_string(),
+                    label: "Back the price cartel (+30g)".to_string(),
+                    description: "Pocket a handsome guild dividend (+30g, +2 Trading).".to_string(),
+                    trait_tag: Some(Trait::Greedy),
+                    stress_delta: if traits.contains(&Trait::Honest) { 18 } else if traits.contains(&Trait::Greedy) { -10 } else { 0 },
+                    stress_trait_label: if traits.contains(&Trait::Honest) { Some("Honest".to_string()) } else if traits.contains(&Trait::Greedy) { Some("Greedy".to_string()) } else { None },
+                    gold_delta: 30,
+                    effect_key: "role_skill:trading:2".to_string(),
+                },
+                DilemmaChoice {
+                    id: "fair_market".to_string(),
+                    label: "Champion open fair prices (+20 Prestige)".to_string(),
+                    description: "Win civic admiration, calm local unrest, and sharpen trade standing.".to_string(),
+                    trait_tag: Some(Trait::Just),
+                    stress_delta: if traits.contains(&Trait::Greedy) { 15 } else if traits.contains(&Trait::Generous) { -12 } else { 0 },
+                    stress_trait_label: if traits.contains(&Trait::Greedy) { Some("Greedy".to_string()) } else if traits.contains(&Trait::Generous) { Some("Generous".to_string()) } else { None },
+                    gold_delta: 0,
+                    effect_key: "role_prestige:20".to_string(),
+                },
+            ],
+        ),
+        LifePathKind::SwordAndAdventurer => (
+            "Caravan Escort Contract",
+            format!(
+                "A wealthy factor departing {} seeks seasoned blades to guard a silver wagon through bandit country.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "escort".to_string(),
+                    label: "Lead the armed escort (+35g, +3 Combat)".to_string(),
+                    description: "Ride point against highwaymen for coin and martial reputation.".to_string(),
+                    trait_tag: Some(Trait::Brave),
+                    stress_delta: if traits.contains(&Trait::Cautious) { 16 } else if traits.contains(&Trait::Brave) { -10 } else { 0 },
+                    stress_trait_label: if traits.contains(&Trait::Cautious) { Some("Cautious".to_string()) } else if traits.contains(&Trait::Brave) { Some("Brave".to_string()) } else { None },
+                    gold_delta: 35,
+                    effect_key: "role_skill:combat:3".to_string(),
+                },
+                DilemmaChoice {
+                    id: "drill".to_string(),
+                    label: "Drill the town watch instead (+20 Prestige)".to_string(),
+                    description: "Earn lasting respect from local officers (+2 Leadership, +20 Prestige).".to_string(),
+                    trait_tag: Some(Trait::Just),
+                    stress_delta: -6,
+                    stress_trait_label: None,
+                    gold_delta: 10,
+                    effect_key: "role_skill:leadership:2".to_string(),
+                },
+            ],
+        ),
+        LifePathKind::Shadow => (
+            "Secret-Brokering Auction",
+            format!(
+                "A hooded courier in {} offers you a sealed ledger implicating a prominent local household.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "sell".to_string(),
+                    label: "Broker the secrets to rivals (+30g, +3 Intrigue)".to_string(),
+                    description: "Turn whispered scandal into quiet coin and sharper spycraft.".to_string(),
+                    trait_tag: Some(Trait::Deceitful),
+                    stress_delta: if traits.contains(&Trait::Honest) { 20 } else if traits.contains(&Trait::Deceitful) { -12 } else { 0 },
+                    stress_trait_label: if traits.contains(&Trait::Honest) { Some("Honest".to_string()) } else if traits.contains(&Trait::Deceitful) { Some("Deceitful".to_string()) } else { None },
+                    gold_delta: 30,
+                    effect_key: "role_skill:intrigue:3".to_string(),
+                },
+                DilemmaChoice {
+                    id: "burn".to_string(),
+                    label: "Burn the ledger quietly (+15 Prestige, -12 Stress)".to_string(),
+                    description: "Keep your hands clean and earn quiet gratitude.".to_string(),
+                    trait_tag: Some(Trait::Honest),
+                    stress_delta: -12,
+                    stress_trait_label: None,
+                    gold_delta: 0,
+                    effect_key: "role_prestige:15".to_string(),
+                },
+            ],
+        ),
+        LifePathKind::Faith => (
+            "Heresy & Alms Hearing",
+            format!(
+                "An outspoken dissenter in {} has stirred the congregation. The local clergy look to you for counsel.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "mercy".to_string(),
+                    label: "Preach mercy & distribute alms (+6 Favour, +20 Prestige)".to_string(),
+                    description: "Calm civic unrest and deepen your spiritual reputation (-10g).".to_string(),
+                    trait_tag: Some(Trait::Compassionate),
+                    stress_delta: if traits.contains(&Trait::Cruel) { 15 } else if traits.contains(&Trait::Compassionate) { -14 } else { -4 },
+                    stress_trait_label: if traits.contains(&Trait::Cruel) { Some("Cruel".to_string()) } else if traits.contains(&Trait::Compassionate) { Some("Compassionate".to_string()) } else { None },
+                    gold_delta: -10,
+                    effect_key: "role_favour:6".to_string(),
+                },
+                DilemmaChoice {
+                    id: "orthodoxy".to_string(),
+                    label: "Defend strict doctrine (+3 Scholarship, +15 Prestige)".to_string(),
+                    description: "Rally the faithful through learned disputation.".to_string(),
+                    trait_tag: Some(Trait::Zealous),
+                    stress_delta: 0,
+                    stress_trait_label: None,
+                    gold_delta: 0,
+                    effect_key: "role_skill:scholarship:3".to_string(),
+                },
+            ],
+        ),
+    };
+
+    world.counters.next_dilemma_id = world.counters.next_dilemma_id.saturating_add(1);
+    world.pending_dilemma = Some(DilemmaCard {
+        id: world.counters.next_dilemma_id,
+        title: title.to_string(),
+        body,
+        person_id: pid,
+        other_person: None,
+        site_id: None,
+        scheme_id: None,
+        choices,
+    });
+    record_ambient_card_fired(world, kind_key);
 }
 
 /// Ambient card spam prevention: enforces 8-year (`256`-day) per-card-kind cooldown,
@@ -250,9 +424,13 @@ pub fn inhabit_button_gate(
             Ok(())
         }
         InhabitGateAction::FoundColony => {
-            let sea_ready = world.town(home).is_some_and(|t| t.has_ocean_access && t.dock_tier >= 1);
-            if !sea_ready {
-                return Err("Locked: Requires a coastal town with a Wooden Pier or Harbour.");
+            let ready = world.town(home).is_some_and(|t| {
+                (t.has_ocean_access && t.dock_tier >= 1)
+                    || !t.charted_inland_sites.is_empty()
+                    || t.residents.len() >= 10
+            });
+            if !ready {
+                return Err("Locked: Requires a coastal port, a charted inland site, or 10+ residents.");
             }
             Ok(())
         }
@@ -273,7 +451,8 @@ pub fn classify_role_bar(world: &SimWorld, person_id: PersonId) -> RoleBarKind {
         t.dissolved_year.is_none()
             && t.regent.as_ref().is_some_and(|r| r.regent_id == person_id)
     });
-    if crate::titles::is_sitting_ruler(world, person_id)
+    // An unlanded Head of Faith gets the Clergy bar (not Ruler bar, whose actions require a title!).
+    if crate::titles::primary_title(world, person_id).is_some()
         || is_regent
         || matches!(p.role, SocialRole::Ruler { .. })
     {
@@ -598,12 +777,11 @@ pub fn get_targeted_interactions(
                         }
                     }
                 }
-                InteractionKind::Execute | InteractionKind::Pardon => {
-                    if !actor_is_ruler || !target_imprisoned {
+                InteractionKind::Execute | InteractionKind::Pardon
+                    if (!actor_is_ruler || !target_imprisoned) => {
                         enabled = false;
                         disabled_reason = Some("Target must be your prisoner.".to_string());
                     }
-                }
                 _ => {}
             }
         }
@@ -951,7 +1129,7 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
                             || (p.realm_a == target_top && p.realm_b == my_top))
                 });
                 if !already {
-                    let id = PactId(world.pacts.len() as u32);
+                    let id = world.alloc_pact_id();
                     world.pacts.push(DiplomaticPact {
                         id,
                         kind: pact_kind,
@@ -1052,6 +1230,9 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
             }
         }
         PlayerCommand::SetResearchFocus { town_id, tech } => {
+            if !can_govern_town(world, town_id) {
+                return CommandResult::err("Only this town's ruler (or God Mode) may set research focus.");
+            }
             if let Some(t) = world.town_mut(town_id) {
                 t.active_research_focus = Some(tech);
                 CommandResult::ok(format!("Set research focus to {}.", tech.label()))
@@ -1060,6 +1241,9 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
             }
         }
         PlayerCommand::StartGreatWork { town_id, kind } => {
+            if !can_govern_town(world, town_id) {
+                return CommandResult::err("Only this town's ruler (or God Mode) may commission Great Works.");
+            }
             match crate::buildings::start_great_work(world, town_id, kind) {
                 Ok(()) => CommandResult::ok(format!("Began Great Work: {}.", kind.label())),
                 Err(e) => CommandResult::err(e),
@@ -1069,6 +1253,9 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
             town_id,
             quarantined,
         } => {
+            if !can_govern_town(world, town_id) {
+                return CommandResult::err("Only this town's ruler (or God Mode) may toggle quarantine.");
+            }
             if let Some(t) = world.town_mut(town_id) {
                 t.gates_quarantined = quarantined;
                 CommandResult::ok(if quarantined {
@@ -1093,6 +1280,12 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
         } => {
             if lender_town == borrower_town || principal == 0 {
                 return CommandResult::err("Invalid loan parameters.");
+            }
+            if !can_govern_town(world, lender_town) {
+                return CommandResult::err("Only the lender town's ruler (or God Mode) may authorize a bank loan.");
+            }
+            if !crate::diplomacy::can_towns_interact(world, lender_town, borrower_town, true, false) {
+                return CommandResult::err("Lender and borrower towns have no diplomatic contact.");
             }
             let avail = world.town(lender_town).map(|t| t.treasury).unwrap_or(0);
             if avail < principal {
@@ -1348,9 +1541,71 @@ fn advance_life_path_step(
     }
 }
 
-fn find_local_property_tile(world: &SimWorld, town_id: TownId) -> (u16, u16) {
-    let center = world.town(town_id).map(|t| t.center).unwrap_or((4, 4));
-    for r in 1i32..=6 {
+fn can_govern_town(world: &SimWorld, town_id: TownId) -> bool {
+    let Some(actor) = world.inhabited_person else {
+        return true; // God Mode
+    };
+    let Some(p) = world.person(actor) else {
+        return false;
+    };
+    if !p.alive || p.age < 16 || matches!(p.activity, ActivityMode::Imprisoned { .. }) {
+        return false;
+    }
+    let Some(barony) = world.town(town_id).map(|t| t.barony_title) else {
+        return false;
+    };
+    let top = crate::titles::top_liege(world, barony);
+    world.title(barony).is_some_and(|t| t.holder == Some(actor))
+        || world.title(top).is_some_and(|t| t.holder == Some(actor))
+        || crate::titles::regency_title(world, actor).is_some_and(|rt| rt == barony || rt == top)
+}
+
+fn target_in_ruler_jurisdiction(world: &SimWorld, ruler: PersonId, target: PersonId) -> bool {
+    let Some(my_title) = crate::titles::primary_title(world, ruler)
+        .or_else(|| crate::titles::regency_title(world, ruler))
+    else {
+        return false;
+    };
+    let my_top = crate::titles::top_liege(world, my_title);
+    let Some(tp) = world.person(target) else {
+        return false;
+    };
+    if matches!(tp.activity, ActivityMode::Imprisoned { captor_realm, .. } if captor_realm == my_top || captor_realm == my_title) {
+        return true;
+    }
+    // Never allow unilateral arrest/exile of an independent foreign sovereign!
+    if let Some(t_primary) = crate::titles::primary_title(world, target) {
+        if crate::titles::top_liege(world, t_primary) != my_top {
+            return false;
+        }
+    }
+    crate::titles::town_top_realm(world, tp.home_town) == Some(my_top)
+}
+
+fn find_local_property_tile(world: &SimWorld, town_id: TownId, kind: BuildingKind) -> Option<(u16, u16)> {
+    let town = world.town(town_id)?;
+    let center = town.center;
+    let land_id = town.landmass_id;
+    if kind == BuildingKind::Dock {
+        let (px, py) = town.port_tile?;
+        for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+            let nx = px as i32 + dx;
+            let ny = py as i32 + dy;
+            if world.in_bounds(nx, ny) {
+                let (ux, uy) = (nx as u16, ny as u16);
+                let tile = world.tile(ux, uy);
+                if crate::topology::is_passable_on_foot(world, ux, uy)
+                    && tile.building.is_none()
+                    && tile.wall == crate::types::WallKind::None
+                    && tile.site.is_none()
+                {
+                    return Some((ux, uy));
+                }
+            }
+        }
+        return None;
+    }
+    for r in 1i32..=8 {
         for dx in -r..=r {
             for dy in -r..=r {
                 let nx = center.0 as i32 + dx;
@@ -1359,17 +1614,19 @@ fn find_local_property_tile(world: &SimWorld, town_id: TownId) -> (u16, u16) {
                     let (ux, uy) = (nx as u16, ny as u16);
                     let tile = world.tile(ux, uy);
                     if crate::topology::is_passable_on_foot(world, ux, uy)
+                        && (land_id == 0 || crate::topology::landmass_at(world, ux, uy) == land_id)
                         && tile.terrain != TerrainKind::River
                         && tile.building.is_none()
+                        && tile.wall == crate::types::WallKind::None
                         && tile.site.is_none()
                     {
-                        return (ux, uy);
+                        return Some((ux, uy));
                     }
                 }
             }
         }
     }
-    center
+    None
 }
 
 fn handle_buy_or_commission_property(
@@ -1456,22 +1713,9 @@ fn handle_buy_or_commission_property(
         return CommandResult::ok(format!("Purchased {} for {}g!", prop.kind.label(), price));
     }
 
-    // Case B: Commission a new building/property in this visited town
-    let (has_ocean, has_market_tech) = world
-        .town(town_id)
-        .map(|t| {
-            (
-                t.has_ocean_access,
-                t.known_techs.contains(&TechId::Masonry)
-                    || t.known_techs.contains(&TechId::Mathematics),
-            )
-        })
-        .unwrap_or((false, false));
-    if kind == BuildingKind::Dock && !has_ocean {
-        return CommandResult::err("Docks can only be commissioned in coastal towns.");
-    }
-    if kind == BuildingKind::Market && !has_market_tech {
-        return CommandResult::err("Commissioning a Market requires Masonry or Mathematics.");
+    // Case B: Commission a new building/property in this visited town (strictly respects can_build!)
+    if let Err(reason) = crate::buildings::can_build(world, town_id, kind, 1, false) {
+        return CommandResult::err(reason);
     }
     let cost: u32 = match kind {
         BuildingKind::FarmPlot | BuildingKind::Pasture => 35,
@@ -1490,7 +1734,9 @@ fn handle_buy_or_commission_property(
             wealth
         ));
     }
-    let tile = find_local_property_tile(world, town_id);
+    let Some(tile) = find_local_property_tile(world, town_id, kind) else {
+        return CommandResult::err("No free buildable tile available in this town.");
+    };
     let bid = BuildingId(world.buildings.len() as u32);
     let prop_id = PropertyId(world.properties.len() as u32);
     world.buildings.push(Building {
@@ -1593,8 +1839,8 @@ fn handle_buy_personal_trade_ship(world: &mut SimWorld, town_id: TownId) -> Comm
         target_tile: sea_tile,
         path: Vec::new(),
         hull: 100,
-        cargo_good: Some(GoodKind::Cloth),
-        cargo_amount: 6,
+        cargo_good: None,
+        cargo_amount: 0,
         target_town: None,
         blockading_town: None,
         carrying_army: None,
@@ -1622,10 +1868,19 @@ fn handle_enlist_in_watch_or_company(world: &mut SimWorld, town_id: TownId) -> C
     if !has_visited_town(world, pid, town_id) {
         return CommandResult::err("Visit this town before enlisting in its watch.");
     }
+    let today = world.clock.total_days;
+    if world
+        .person(pid)
+        .and_then(|p| p.cooldowns.get("enlist_watch").copied())
+        .is_some_and(|exp| today < exp)
+    {
+        return CommandResult::err("You already drilled with the town watch recently (wait 2 seasons).");
+    }
+    let stipend = crate::economy::transfer_person_town_gold(world, pid, town_id, 6, false);
     if let Some(p) = world.person_mut(pid) {
-        p.skills.combat = p.skills.combat.saturating_add(8).min(100);
-        p.prestige += 15;
-        p.wealth = p.wealth.saturating_add(10);
+        p.skills.combat = p.skills.combat.saturating_add(3).min(100);
+        p.prestige += 8;
+        p.cooldowns.insert("enlist_watch".to_string(), today.saturating_add(16));
         if matches!(p.role, SocialRole::Commoner { .. }) {
             p.role = SocialRole::Commoner {
                 work: CommonerWork::Watchman,
@@ -1633,11 +1888,14 @@ fn handle_enlist_in_watch_or_company(world: &mut SimWorld, town_id: TownId) -> C
         }
     }
     if let Some(tw) = world.town_mut(town_id) {
-        tw.garrison_strength = tw.garrison_strength.saturating_add(2).min(200);
+        tw.garrison_strength = tw.garrison_strength.saturating_add(1).min(200);
     }
     advance_life_path_step(world, pid, LifePathKind::SwordAndAdventurer, 1);
     let tname = world.town(town_id).map(|t| t.name.clone()).unwrap_or_default();
-    CommandResult::ok(format!("Enlisted in the {} Watch (+8 Combat, +15 Prestige).", tname))
+    CommandResult::ok(format!(
+        "Enlisted & drilled in the {} Watch (+3 Combat, +8 Prestige, +{}g pay).",
+        tname, stipend
+    ))
 }
 
 fn handle_found_adventurer_or_merc_band(world: &mut SimWorld, kind: CampKind) -> CommandResult {
@@ -1712,6 +1970,7 @@ fn handle_found_adventurer_or_merc_band(world: &mut SimWorld, kind: CampKind) ->
                     sponsor_id: None,
                     returning_home: false,
                     path: Vec::new(),
+                    discovered_towns: Vec::new(),
                 },
             };
         }
@@ -1804,6 +2063,17 @@ fn handle_tend_plague_or_preach(world: &mut SimWorld, town_id: TownId) -> Comman
     };
     if !has_visited_town(world, pid, town_id) {
         return CommandResult::err("Travel to this town first to tend the sick or preach.");
+    }
+    let today = world.clock.total_days;
+    if world
+        .person(pid)
+        .and_then(|p| p.cooldowns.get("tend_preach").copied())
+        .is_some_and(|exp| today < exp)
+    {
+        return CommandResult::err("You have already preached and tended the sick this season.");
+    }
+    if let Some(p) = world.person_mut(pid) {
+        p.cooldowns.insert("tend_preach".to_string(), today.saturating_add(8));
     }
     let year = world.clock.year;
     let faith_opt = world
@@ -1898,19 +2168,24 @@ fn handle_found_inland_colony(
         return CommandResult::err("Chosen site is not walkable dry land.");
     }
     for tw in &world.towns {
-        if tw.alive && tw.center.0.abs_diff(site.0).max(tw.center.1.abs_diff(site.1)) < MIN_TOWN_SPACING as u16 {
+        if tw.alive && tw.center.0.abs_diff(site.0).max(tw.center.1.abs_diff(site.1)) < MIN_TOWN_SPACING {
             return CommandResult::err("Site is too close to an existing settlement.");
         }
     }
     let home = world.person(pid).map(|p| p.home_town).unwrap_or(TownId(0));
+    let home_lm = world.town(home).map(|t| t.landmass_id).unwrap_or(0);
+    let site_lm = crate::topology::landmass_at(world, site.0, site.1);
+    let is_overseas = origin == FoundingOrigin::OverseasColony || (home_lm != 0 && site_lm != 0 && home_lm != site_lm);
+
     let cost = 50u32;
     let paid_personal = world.person(pid).is_some_and(|p| p.wealth >= cost);
     let paid_treasury = !paid_personal
         && crate::titles::is_sitting_ruler(world, pid)
         && world.town(home).is_some_and(|t| t.treasury >= cost);
     if !paid_personal && !paid_treasury {
-        return CommandResult::err(format!("Launching an inland colony expedition requires {}g.", cost));
+        return CommandResult::err(format!("Launching a colony expedition requires {}g.", cost));
     }
+
     let volunteers: Vec<PersonId> = world
         .town(home)
         .map(|t| {
@@ -1934,18 +2209,72 @@ fn handle_found_inland_colony(
     if volunteers.len() < 3 {
         return CommandResult::err("Home town needs more available settlers to launch an expedition.");
     }
-    if paid_personal {
-        if let Some(p) = world.person_mut(pid) {
-            p.wealth = p.wealth.saturating_sub(cost);
+
+    if is_overseas {
+        let port_ok = world
+            .town(home)
+            .is_some_and(|t| t.has_ocean_access && t.dock_tier >= 1 && t.known_techs.contains(&TechId::Sailing));
+        if !port_ok {
+            return CommandResult::err("Overseas colony requires a coastal port with Sailing.");
         }
-    } else if let Some(tw) = world.town_mut(home) {
-        tw.treasury = tw.treasury.saturating_sub(cost);
-    }
-    if let Some(tw) = world.town_mut(home) {
-        if !tw.charted_inland_sites.iter().any(|&(sx, sy, _)| sx == site.0 && sy == site.1) {
-            tw.charted_inland_sites.push((site.0, site.1, origin));
+        let Some(port_sea) = world
+            .town(home)
+            .and_then(|t| t.port_tile.or(Some(t.center)))
+            .and_then(|pt| crate::maritime::find_nearby_sea_tile(world, pt))
+        else {
+            return CommandResult::err("No navigable harbour waters at home town.");
+        };
+        let Some(goal_sea) = crate::maritime::find_nearby_sea_tile(world, site) else {
+            return CommandResult::err("Selected overseas site has no adjacent navigable coast.");
+        };
+        if paid_personal {
+            if let Some(p) = world.person_mut(pid) {
+                p.wealth = p.wealth.saturating_sub(cost);
+            }
+        } else if let Some(tw) = world.town_mut(home) {
+            tw.treasury = tw.treasury.saturating_sub(cost);
         }
+        let realm_id = crate::titles::town_top_realm(world, home);
+        let sid = ShipId(world.ships.len() as u32);
+        for &vid in &volunteers {
+            if let Some(t) = world.town_mut(home) {
+                t.residents.retain(|&id| id != vid);
+            }
+            if let Some(p) = world.person_mut(vid) {
+                p.tile = port_sea;
+                p.activity = ActivityMode::AtSea { ship_id: sid };
+            }
+        }
+        world.ships.push(Ship {
+            id: sid,
+            kind: ShipKind::TroopTransport,
+            owner_town: Some(home),
+            realm_id,
+            captain_id: None,
+            tile: port_sea,
+            prev_tile: port_sea,
+            target_tile: goal_sea,
+            path: Vec::new(),
+            hull: 100,
+            cargo_good: None,
+            cargo_amount: 0,
+            target_town: None,
+            blockading_town: None,
+            carrying_army: None,
+            carrying_settlers: volunteers.clone(),
+            returning: false,
+            active: true,
+        });
+        world.counters.ships_built = world.counters.ships_built.saturating_add(1);
+        return CommandResult::ok(format!(
+            "Launched colonial ship carrying {} settlers toward ({}, {})!",
+            volunteers.len(),
+            site.0,
+            site.1
+        ));
     }
+
+    // Overland dispatch: confirm dispatch succeeds BEFORE burning 50g!
     let mut dispatched = 0usize;
     for vid in volunteers {
         if crate::travel::start_field_mission(
@@ -1960,7 +2289,19 @@ fn handle_found_inland_colony(
         }
     }
     if dispatched == 0 {
-        return CommandResult::err("Could not dispatch settler expedition toward that site.");
+        return CommandResult::err("Could not dispatch settler expedition (town may be under siege).");
+    }
+    if paid_personal {
+        if let Some(p) = world.person_mut(pid) {
+            p.wealth = p.wealth.saturating_sub(cost);
+        }
+    } else if let Some(tw) = world.town_mut(home) {
+        tw.treasury = tw.treasury.saturating_sub(cost);
+    }
+    if let Some(tw) = world.town_mut(home) {
+        if !tw.charted_inland_sites.iter().any(|&(sx, sy, _)| sx == site.0 && sy == site.1) {
+            tw.charted_inland_sites.push((site.0, site.1, origin));
+        }
     }
     CommandResult::ok(format!(
         "Dispatched {} settlers on foot to establish {} at ({}, {})!",
@@ -2013,7 +2354,29 @@ fn handle_signature_realm_order(
 
     match order {
         SignatureOrderKind::SenateElectionBribe => {
+            let gov = world.title(my_top).map(|t| t.government);
+            let has_assembly = matches!(
+                gov,
+                Some(GovernmentForm::MaritimeRepublic | GovernmentForm::FreeCharteredCity)
+            ) || world.town(cap).is_some_and(|t| {
+                t.known_techs.contains(&TechId::Parliamentarism)
+                    || t.known_techs.contains(&TechId::Constitutionalism)
+            });
+            if !has_assembly {
+                return CommandResult::err("Senate Patronage requires a Republic, Free City, or Parliamentarism.");
+            }
+            let today = world.clock.total_days;
+            if world
+                .person(pid)
+                .and_then(|p| p.cooldowns.get("senate_bribe").copied())
+                .is_some_and(|exp| today < exp)
+            {
+                return CommandResult::err("Senate patronage already distributed this year (1-year cooldown).");
+            }
             deduct_cost(world);
+            if let Some(p) = world.person_mut(pid) {
+                p.cooldowns.insert("senate_bribe".to_string(), today.saturating_add(32));
+            }
             if let Some(rt) = world.title_mut(my_top) {
                 rt.legitimacy = rt.legitimacy.saturating_add(12).min(100);
             }
@@ -2034,6 +2397,17 @@ fn handle_signature_realm_order(
             let Some(dest) = target_town.filter(|&t| t != cap && world.town(t).is_some_and(|tw| tw.alive)) else {
                 return CommandResult::err("Select another living town for the Trade Enclave.");
             };
+            if !crate::diplomacy::can_towns_interact(world, cap, dest, true, false) {
+                return CommandResult::err("Target town is undiscovered or unreachable.");
+            }
+            if let Some(dest_realm) = crate::titles::town_top_realm(world, dest) {
+                if crate::war::are_realms_at_war(world, my_top, dest_realm) {
+                    return CommandResult::err("Cannot charter a Trade Enclave while at war with that realm.");
+                }
+            }
+            let same_land = world.town(cap).zip(world.town(dest)).is_some_and(|(a, b)| {
+                a.landmass_id != 0 && a.landmass_id == b.landmass_id
+            });
             deduct_cost(world);
             if let Some(dest_realm) = crate::titles::town_top_realm(world, dest) {
                 if dest_realm != my_top {
@@ -2046,33 +2420,17 @@ fn handle_signature_realm_order(
             if let Some(tw) = world.town_mut(dest) {
                 tw.trade_partners.insert(cap);
             }
-            let dest_tile = world.town(dest).map(|t| t.center).unwrap_or(cap_tile);
-            let path = crate::topology::find_land_route(world, cap_tile, dest_tile).unwrap_or_default();
-            let merchant = world.town(cap).and_then(|t| {
-                t.residents.iter().copied().find(|&r| {
-                    r != pid && world.person(r).is_some_and(|p| p.alive && p.age >= 16)
-                })
-            });
-            let cid = CaravanId(world.caravans.iter().map(|c| c.id.0).max().map_or(0, |m| m + 1));
-            world.caravans.push(Caravan {
-                id: cid,
-                origin_town: cap,
-                target_town: dest,
-                tile: cap_tile,
-                prev_tile: cap_tile,
-                path,
-                merchant_id: merchant,
-                good: GoodKind::Cloth,
-                amount: 8,
-                gold_carried: 25,
-                returning: false,
-                active: true,
-                vis_x: cap_tile.0 as f32 + 0.5,
-                vis_y: cap_tile.1 as f32 + 0.5,
-                vis_initialized: false,
-            });
+            let dispatched = if same_land {
+                crate::trade::dispatch_caravan(world, cap, dest).is_some()
+            } else {
+                false
+            };
             let dname = world.town(dest).map(|t| t.name.clone()).unwrap_or_default();
-            CommandResult::ok(format!("Chartered Trade Enclave with {} and dispatched a merchant caravan!", dname))
+            if dispatched {
+                CommandResult::ok(format!("Chartered Trade Enclave with {} and dispatched a merchant caravan!", dname))
+            } else {
+                CommandResult::ok(format!("Chartered Trade Enclave with {} (sea/partner route opened)!", dname))
+            }
         }
         SignatureOrderKind::HirePrivateers => {
             let Some(sea_tile) = find_adjacent_sea_tile(world, cap) else {
@@ -2151,6 +2509,7 @@ fn handle_signature_realm_order(
                             sponsor_id: Some(pid),
                             returning_home: false,
                             path: raid_path.clone(),
+                            discovered_towns: Vec::new(),
                         },
                     };
                 }
@@ -2440,18 +2799,54 @@ fn handle_execute_interaction(
         );
     }
 
-    // Spend hook if requested & valid!
-    let mut hook_bonus: i16 = 0;
+    // Jurisdiction check for Ruler-only Feudal & Civic actions (P0-5: cannot arrest foreign emperors!)
+    if is_ruler_only && !target_in_ruler_jurisdiction(world, actor, target) {
+        return CommandResult::err("Target lies outside your realm's jurisdiction.");
+    }
+
+    // Compute exact acceptance chance WITHOUT double-counting the hook already previewed in opt.acceptance_pct!
+    let preview_hook_bonus: i16 = opt
+        .can_use_hook
+        .and_then(|hid| world.hooks.get(hid.index()))
+        .map(|h| if h.strength == HookStrength::Strong { 55 } else { 25 })
+        .unwrap_or(0);
+    let mut using_valid_hook = false;
     if let Some(hid) = use_hook {
-        if let Some(h) = world.hooks.get_mut(hid.index()) {
-            if !h.spent && h.holder_id == actor && h.target_id == target {
+        if world
+            .hooks
+            .get(hid.index())
+            .is_some_and(|h| !h.spent && h.holder_id == actor && h.target_id == target)
+        {
+            using_valid_hook = true;
+        }
+    }
+
+    if let Some(acc) = opt.acceptance_pct {
+        let adjusted = if using_valid_hook {
+            acc
+        } else {
+            acc - preview_hook_bonus
+        };
+        let final_acc = adjusted.clamp(5, 100) as u32;
+        if !world.rng.chance_pct(final_acc) {
+            return CommandResult::ok(format!(
+                "{} politely declined your {} proposal ({}% chance).",
+                world.full_name(target),
+                opt.label,
+                final_acc
+            ));
+        }
+    }
+
+    if using_valid_hook {
+        if let Some(hid) = use_hook {
+            if let Some(h) = world.hooks.get_mut(hid.index()) {
                 h.spent = true;
-                hook_bonus = if h.strength == HookStrength::Strong { 55 } else { 25 };
             }
         }
     }
 
-    // Deduct gold cost & apply trait-matched Stress!
+    // Deduct gold cost & apply trait-matched Stress only after acceptance passes!
     if opt.gold_cost > 0 {
         if let Some(a) = world.person_mut(actor) {
             a.wealth = a.wealth.saturating_sub(opt.gold_cost);
@@ -2464,19 +2859,6 @@ fn handle_execute_interaction(
             } else {
                 a.stress = a.stress.saturating_sub((-opt.stress_delta) as u8);
             }
-        }
-    }
-
-    // Check acceptance roll if interaction requires target consent.
-    if let Some(acc) = opt.acceptance_pct {
-        let final_acc = (acc + hook_bonus).clamp(5, 100) as u32;
-        if !world.rng.chance_pct(final_acc) {
-            return CommandResult::ok(format!(
-                "{} politely declined your {} proposal ({}% chance).",
-                world.full_name(target),
-                opt.label,
-                final_acc
-            ));
         }
     }
 
@@ -2560,12 +2942,26 @@ fn handle_execute_interaction(
             CommandResult::ok(format!("Swore vengeance against {}.", tname))
         }
         InteractionKind::TradeGoods => {
-            let profit = 12 + world.person(actor).map(|p| p.skills.trading as u32 / 5).unwrap_or(0);
-            if let Some(a) = world.person_mut(actor) {
-                a.wealth = a.wealth.saturating_add(profit);
-                a.skills.trading = a.skills.trading.saturating_add(2).min(100);
+            let today = world.clock.total_days;
+            if world
+                .person(actor)
+                .and_then(|p| p.cooldowns.get("trade_goods").copied())
+                .is_some_and(|exp| today < exp)
+            {
+                // Refund the 10g entry cost since trade is on cooldown
+                if let Some(a) = world.person_mut(actor) {
+                    a.wealth = a.wealth.saturating_add(opt.gold_cost);
+                }
+                return CommandResult::err("You already completed a local trade deal this season.");
             }
-            CommandResult::ok(format!("Completed trade with {} (+{}g).", tname, profit))
+            let margin = 2 + world.person(actor).map(|p| p.skills.trading as u32 / 15).unwrap_or(0);
+            let paid_margin = crate::economy::transfer_person_person_gold(world, target, actor, margin);
+            if let Some(a) = world.person_mut(actor) {
+                a.wealth = a.wealth.saturating_add(opt.gold_cost); // return principal
+                a.skills.trading = a.skills.trading.saturating_add(1).min(100);
+                a.cooldowns.insert("trade_goods".to_string(), today.saturating_add(8));
+            }
+            CommandResult::ok(format!("Completed trade with {} (+{}g net profit).", tname, paid_margin))
         }
         InteractionKind::AskToApprentice => {
             if let Some(a) = world.person_mut(actor) {
@@ -2679,7 +3075,7 @@ fn handle_execute_interaction(
             CommandResult::ok(format!("Married {}!", tname))
         }
         InteractionKind::ArrangeBetrothal => {
-            let bid = BetrothalId(world.betrothals.len() as u32);
+            let bid = world.alloc_betrothal_id();
             world.betrothals.push(Betrothal {
                 id: bid,
                 person_a: actor,
@@ -2809,7 +3205,12 @@ fn handle_execute_interaction(
                 .iter_mut()
                 .find(|s| s.active && s.owner_id == actor && s.target_id != target)
             {
-                s.agents.insert(target);
+                if !s.agents.insert(target) {
+                    if let Some(a) = world.person_mut(actor) {
+                        a.wealth = a.wealth.saturating_add(opt.gold_cost);
+                    }
+                    return CommandResult::err(format!("{} is already a co-conspirator in your scheme.", tname));
+                }
                 s.success_chance = s.success_chance.saturating_add(12).min(95);
                 CommandResult::ok(format!("Recruited {} into your scheme (+12% success).", tname))
             } else {
@@ -3011,16 +3412,34 @@ fn handle_resolve_dilemma(world: &mut SimWorld, dilemma_id: u32, choice_id: &str
     };
     world.pending_dilemma = None;
 
+    let home_town = world.person(card.person_id).map(|p| p.home_town);
     if let Some(p) = world.person_mut(card.person_id) {
         if choice.stress_delta > 0 {
             p.stress = p.stress.saturating_add(choice.stress_delta as u8).min(100);
         } else {
             p.stress = p.stress.saturating_sub((-choice.stress_delta) as u8);
         }
-        if choice.gold_delta > 0 {
-            p.wealth = p.wealth.saturating_add(choice.gold_delta as u32);
-        } else if choice.gold_delta < 0 {
-            p.wealth = p.wealth.saturating_sub((-choice.gold_delta) as u32);
+    }
+    if choice.gold_delta > 0 {
+        let amt = choice.gold_delta as u32;
+        if let Some(p) = world.person_mut(card.person_id) {
+            p.wealth = p.wealth.saturating_add(amt);
+        }
+        world.economy_ledger.total_minted_gold = world
+            .economy_ledger
+            .total_minted_gold
+            .saturating_add(amt as u64);
+    } else if choice.gold_delta < 0 {
+        let amt = (-choice.gold_delta) as u32;
+        if let Some(ht) = home_town {
+            let _ = crate::economy::transfer_person_town_gold(world, card.person_id, ht, amt, true);
+        } else if let Some(p) = world.person_mut(card.person_id) {
+            let spent = amt.min(p.wealth);
+            p.wealth -= spent;
+            world.economy_ledger.total_destroyed_gold = world
+                .economy_ledger
+                .total_destroyed_gold
+                .saturating_add(spent as u64);
         }
     }
 
@@ -3084,7 +3503,54 @@ fn handle_resolve_dilemma(world: &mut SimWorld, dilemma_id: u32, choice_id: &str
             if p.coping_traits.len() < 2 && !p.coping_traits.contains(&ct) {
                 p.coping_traits.push(ct);
             }
-            p.stress = p.stress.saturating_sub(45);
+            // Note: choice.stress_delta (-45) was already applied above!
+        }
+    }
+
+    if let Some(p_str) = choice.effect_key.strip_prefix("role_prestige:") {
+        if let Ok(pts) = p_str.parse::<i32>() {
+            if let Some(p) = world.person_mut(card.person_id) {
+                p.prestige += pts;
+            }
+            if let Some(ht) = home_town {
+                if let Some(t) = world.town_mut(ht) {
+                    t.unrest = t.unrest.saturating_sub(6);
+                }
+            }
+        }
+    } else if let Some(f_str) = choice.effect_key.strip_prefix("role_favour:") {
+        if let Ok(fav) = f_str.parse::<u32>() {
+            world.divine_favour = world.divine_favour.saturating_add(fav).min(500);
+            if let Some(p) = world.person_mut(card.person_id) {
+                p.prestige += 20;
+            }
+            if let Some(ht) = home_town {
+                if let Some(t) = world.town_mut(ht) {
+                    t.unrest = t.unrest.saturating_sub(8);
+                }
+            }
+        }
+    } else if let Some(rest) = choice.effect_key.strip_prefix("role_skill:") {
+        let mut parts = rest.split(':');
+        if let (Some(sk), Some(amt_s)) = (parts.next(), parts.next()) {
+            if let Ok(amt) = amt_s.parse::<u8>() {
+                if let Some(p) = world.person_mut(card.person_id) {
+                    match sk {
+                        "trading" => p.skills.trading = p.skills.trading.saturating_add(amt).min(100),
+                        "combat" => p.skills.combat = p.skills.combat.saturating_add(amt).min(100),
+                        "leadership" => {
+                            p.skills.leadership = p.skills.leadership.saturating_add(amt).min(100);
+                            p.prestige += 20;
+                        }
+                        "intrigue" => p.skills.intrigue = p.skills.intrigue.saturating_add(amt).min(100),
+                        "scholarship" => {
+                            p.skills.scholarship = p.skills.scholarship.saturating_add(amt).min(100);
+                            p.prestige += 15;
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 
@@ -3102,8 +3568,13 @@ fn handle_create_duchy(
     let Some(my_title) = crate::titles::primary_title(world, pid) else {
         return CommandResult::err("Only a sitting ruler can create a Duchy.");
     };
-    if towns.len() < 2 {
-        return CommandResult::err("A Duchy requires at least 2 towns.");
+    let my_top = crate::titles::top_liege(world, my_title);
+    if towns.len() < 2
+        || !towns
+            .iter()
+            .all(|&tid| crate::titles::town_top_realm(world, tid) == Some(my_top))
+    {
+        return CommandResult::err("A Duchy requires at least 2 living towns inside your realm.");
     }
     let my_tier = world.title(my_title).map(|t| t.tier).unwrap_or(TitleTier::Barony);
     let capital = towns[0];
@@ -3183,11 +3654,20 @@ fn handle_create_vassal_kingdom(
     let Some(my_title) = crate::titles::primary_title(world, pid) else {
         return CommandResult::err("Only an Emperor can create a Vassal Kingdom.");
     };
-    if duchies.len() < 2 {
-        return CommandResult::err("A Vassal Kingdom requires at least 2 Duchies.");
-    }
     if world.title(my_title).map(|t| t.tier) != Some(TitleTier::Empire) {
-        return CommandResult::err("Only an Empire can grant a Vassal Kingdom.");
+        return CommandResult::err("Only an Emperor can create a Vassal Kingdom.");
+    }
+    if duchies.len() < 2
+        || !duchies.iter().all(|&did| {
+            did != my_title
+                && world.title(did).is_some_and(|d| {
+                    d.dissolved_year.is_none()
+                        && d.tier == TitleTier::Duchy
+                        && crate::titles::top_liege(world, did) == my_title
+                })
+        })
+    {
+        return CommandResult::err("A Vassal Kingdom requires at least 2 Duchies under your Empire.");
     }
     let cap = world.title(duchies[0]).and_then(|d| d.capital_town);
     let kname = format!(

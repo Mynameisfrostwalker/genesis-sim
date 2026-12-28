@@ -52,25 +52,136 @@ pub fn is_town_fragile(world: &SimWorld, town_id: TownId) -> bool {
 /// strictly passable on foot (never open water/mountain; `TerrainKind::River` ONLY walkable if bridged!),
 /// AND never standing on a solid `TimberPalisade`/`StoneWall`/`TimberTower`/`Watchtower`
 /// (routing through `Gatehouse` / `TimberGate` tiles instead!).
-#[inline]
+#[inline(always)]
 pub fn is_walkable_villager_tile(world: &SimWorld, x: u16, y: u16) -> bool {
-    if !crate::topology::is_passable_on_foot(world, x, y) {
+    if x >= world.width || y >= world.height {
         return false;
     }
-    let tile = world.tile(x, y);
-    if tile.terrain == TerrainKind::River
-        && tile.road == crate::types::RoadTier::None
-        && !matches!(
-            tile.bridge,
-            crate::types::BridgeMaterial::Timber | crate::types::BridgeMaterial::StoneArch
-        )
-    {
-        return false;
-    }
-    !matches!(
+    let tile = &world.tiles[(y as usize) * (world.width as usize) + (x as usize)];
+    if matches!(
         tile.wall,
-        WallKind::TimberPalisade | WallKind::StoneWall | WallKind::TimberTower | WallKind::Watchtower
-    )
+        WallKind::TimberPalisade
+            | WallKind::StoneWall
+            | WallKind::TimberTower
+            | WallKind::Watchtower
+    ) {
+        return false;
+    }
+    if matches!(
+        tile.bridge,
+        crate::types::BridgeMaterial::Timber | crate::types::BridgeMaterial::StoneArch
+    ) {
+        return true;
+    }
+    if tile.terrain == TerrainKind::River && tile.road == crate::types::RoadTier::None {
+        return false;
+    }
+    tile.terrain.is_walkable_land()
+}
+
+#[inline(always)]
+fn is_walkable_tile_slice(
+    tiles: &[crate::types::Tile],
+    width: u16,
+    height: u16,
+    x: u16,
+    y: u16,
+) -> bool {
+    if x >= width || y >= height {
+        return false;
+    }
+    let tile = &tiles[(y as usize) * (width as usize) + (x as usize)];
+    if matches!(
+        tile.wall,
+        WallKind::TimberPalisade
+            | WallKind::StoneWall
+            | WallKind::TimberTower
+            | WallKind::Watchtower
+    ) {
+        return false;
+    }
+    if matches!(
+        tile.bridge,
+        crate::types::BridgeMaterial::Timber | crate::types::BridgeMaterial::StoneArch
+    ) {
+        return true;
+    }
+    if tile.terrain == TerrainKind::River && tile.road == crate::types::RoadTier::None {
+        return false;
+    }
+    tile.terrain.is_walkable_land()
+}
+
+fn nearest_dry_villager_tile_slice(
+    tiles: &[crate::types::Tile],
+    width: u16,
+    height: u16,
+    pos: (u16, u16),
+    town_center: (u16, u16),
+) -> (u16, u16) {
+    if is_walkable_tile_slice(tiles, width, height, pos.0, pos.1) {
+        return pos;
+    }
+    for r in 1i32..=4 {
+        let mut best: Option<(u32, (u16, u16))> = None;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs() != r && dy.abs() != r {
+                    continue;
+                }
+                let nx = pos.0 as i32 + dx;
+                let ny = pos.1 as i32 + dy;
+                if nx >= 0 && ny >= 0 && (nx as u16) < width && (ny as u16) < height {
+                    let cand = (nx as u16, ny as u16);
+                    if is_walkable_tile_slice(tiles, width, height, cand.0, cand.1) {
+                        let d2 = (cand.0.abs_diff(town_center.0) as u32).pow(2)
+                            + (cand.1.abs_diff(town_center.1) as u32).pow(2);
+                        if best.is_none_or(|(bd, _)| d2 < bd) {
+                            best = Some((d2, cand));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, c)) = best {
+            return c;
+        }
+    }
+    if is_walkable_tile_slice(tiles, width, height, town_center.0, town_center.1) {
+        town_center
+    } else {
+        pos
+    }
+}
+
+#[inline]
+fn pick_walkable_ring_tile_slice(
+    tiles: &[crate::types::Tile],
+    width: u16,
+    height: u16,
+    origin: (u16, u16),
+    radius: i32,
+    seed_slot: usize,
+) -> Option<(u16, u16)> {
+    const DIRS: [(i32, i32); 12] = [
+        (1, 0), (-1, 0), (0, 1), (0, -1),
+        (1, 1), (-1, 1), (1, -1), (-1, -1),
+        (2, 1), (-2, -1), (1, -2), (-1, 2),
+    ];
+    let r = radius.max(1);
+    for i in 0..DIRS.len() {
+        let (dx, dy) = DIRS[(seed_slot + i) % DIRS.len()];
+        let nx = origin.0 as i32 + (dx * r) / if dx.abs() == 2 || dy.abs() == 2 { 2 } else { 1 };
+        let ny = origin.1 as i32 + (dy * r) / if dx.abs() == 2 || dy.abs() == 2 { 2 } else { 1 };
+        if nx >= 0 && ny >= 0 && (nx as u16) < width && (ny as u16) < height {
+            let ux = nx as u16;
+            let uy = ny as u16;
+            if is_walkable_tile_slice(tiles, width, height, ux, uy) {
+                return Some((ux, uy));
+            }
+        }
+    }
+    None
 }
 
 /// Finds the nearest dry walkable villager tile toward `town_center` if a villager is stranded on
@@ -240,6 +351,7 @@ pub fn compute_local_walk_path(
     while i < raw.len() {
         let mut furthest = i;
         let max_look = (i + 6).min(raw.len());
+        #[allow(clippy::needless_range_loop)]
         for j in (i + 1)..max_look {
             if has_walkable_los(world, anchor, raw[j]) {
                 furthest = j;
@@ -304,7 +416,7 @@ pub fn describe_villager_live_action(world: &SimWorld, pid: PersonId) -> String 
                         format!("Delving into a mythic site, because ancient power beckons from {}", town_name)
                     }
                     crate::types::FieldMissionKind::RuinDelve(_) => {
-                        format!("Searching old ruins, because lost heirlooms lie buried there")
+                        "Searching old ruins, because lost heirlooms lie buried there".to_string()
                     }
                     crate::types::FieldMissionKind::Pilgrimage(_) => {
                         "Walking a holy pilgrimage, because faith calls them onward".to_string()
@@ -429,7 +541,25 @@ pub fn describe_villager_live_action(world: &SimWorld, pid: PersonId) -> String 
                 TownTask::Trading => "Bartering goods in the market square".to_string(),
                 TownTask::Governing => format!("Governing {}, tending to realm affairs", town_name),
                 TownTask::TrainingAtArms => "Training at arms near the watchtower".to_string(),
-                TownTask::Studying => "Studying old scrolls and ledgers".to_string(),
+                TownTask::Studying => {
+                    if let Some(tw) = town {
+                        let study_tech = tw.active_research_focus.or_else(|| {
+                            crate::types::TechId::ALL
+                                .iter()
+                                .copied()
+                                .find(|tech| !tw.known_techs.contains(tech) && tech.era() <= tw.era)
+                        });
+                        if let Some(tech) = study_tech {
+                            let prog = tw.tech_progress.get(&tech).copied().unwrap_or(0);
+                            let pct = ((prog as u32 * 100) / tech.cost().max(1) as u32).min(99);
+                            format!("Studying {} ({}%) in {}", tech.label(), pct, town_name)
+                        } else {
+                            format!("Studying chronicles in {}", town_name)
+                        }
+                    } else {
+                        "Studying old scrolls and ledgers".to_string()
+                    }
+                }
                 TownTask::Feasting => "Feasting beside the great hall hearth".to_string(),
                 TownTask::Preaching => "Preaching to the gathered townsfolk".to_string(),
                 TownTask::Socializing => format!("Socializing with neighbours in {}", town_name),
@@ -448,7 +578,24 @@ pub fn describe_villager_live_action(world: &SimWorld, pid: PersonId) -> String 
                             BuildingKind::Weaver => "Spinning wool and cloth at the loom".to_string(),
                             BuildingKind::Windmill => "Grinding grain at the mill".to_string(),
                             BuildingKind::Kiln => "Firing clay pots and bricks at the kiln".to_string(),
-                            BuildingKind::Library => "Copying chronicles in the library".to_string(),
+                            BuildingKind::Library => {
+                                if let Some(tw) = town {
+                                    let study_tech = tw.active_research_focus.or_else(|| {
+                                        crate::types::TechId::ALL.iter().copied().find(|tech| {
+                                            !tw.known_techs.contains(tech) && tech.era() <= tw.era
+                                        })
+                                    });
+                                    if let Some(tech) = study_tech {
+                                        let prog = tw.tech_progress.get(&tech).copied().unwrap_or(0);
+                                        let pct = ((prog as u32 * 100) / tech.cost().max(1) as u32).min(99);
+                                        format!("Researching {} ({}%) in the Library", tech.label(), pct)
+                                    } else {
+                                        "Copying chronicles in the library".to_string()
+                                    }
+                                } else {
+                                    "Copying chronicles in the library".to_string()
+                                }
+                            }
                             BuildingKind::Apothecary => "Brewing remedies at the apothecary".to_string(),
                             BuildingKind::Guardhouse => "Standing watch over the gatehouse".to_string(),
                             BuildingKind::Market => "Weighing coin and goods at the market".to_string(),
@@ -500,7 +647,10 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
                 ActivityMode::InTown { task } => Some(task),
                 _ => None,
             };
-            let in_field = matches!(p.activity, ActivityMode::InFieldMission { .. });
+            let in_field = matches!(
+                p.activity,
+                ActivityMode::InFieldMission { .. } | ActivityMode::InArmy { .. }
+            );
             (
                 p.alive,
                 p.id,
@@ -541,8 +691,8 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
             let dx = goal_x - world.people[idx].vis.x;
             let dy = goal_y - world.people[idx].vis.y;
             let dist = (dx * dx + dy * dy).sqrt();
-            let step_max = 2.8 * speed_mult.clamp(0.25, 6.0) * dt;
-            if dist > 10.0 || dist <= step_max {
+            let step_max = 2.4 * dt;
+            if dist > 16.0 || dist <= step_max {
                 world.people[idx].vis.x = goal_x;
                 world.people[idx].vis.y = goal_y;
             } else if dist > 0.001 {
@@ -557,10 +707,11 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
             continue;
         }
 
-        // Snap cleanly if authoritatively moved > 8 tiles away (e.g., emigration / load)
-        let dx_auth = (cur_tile.0 as f32 + 0.5) - world.people[idx].vis.x;
-        let dy_auth = (cur_tile.1 as f32 + 0.5) - world.people[idx].vis.y;
-        if dx_auth * dx_auth + dy_auth * dy_auth > 64.0 {
+        // Smoothly steer toward authoritative tile if > 2.5 tiles away (avoids freezing until 8-tile teleport!)
+        let dx_auth = (cur_tile.0 as f32 + 0.5 + world.people[idx].vis.lane_ox) - world.people[idx].vis.x;
+        let dy_auth = (cur_tile.1 as f32 + 0.5 + world.people[idx].vis.lane_oy) - world.people[idx].vis.y;
+        let auth_d2 = dx_auth * dx_auth + dy_auth * dy_auth;
+        if auth_d2 > 144.0 {
             let ox = world.people[idx].vis.lane_ox;
             let oy = world.people[idx].vis.lane_oy;
             let safe = nearest_dry_villager_tile(
@@ -573,6 +724,17 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
             world.people[idx].vis.waypoints.clear();
             world.people[idx].vis.vis_goal = None;
             world.people[idx].vis.last_auth_tile = safe;
+        } else if auth_d2 > 6.25 {
+            let dist = auth_d2.sqrt();
+            let step = (1.8 * dt).min(dist);
+            world.people[idx].vis.x += (dx_auth / dist) * step;
+            world.people[idx].vis.y += (dy_auth / dist) * step;
+            world.people[idx].vis.facing_left = dx_auth < -0.02;
+            world.people[idx].vis.bob_phase += dt * 6.5;
+            world.people[idx].vis.waypoints.clear();
+            world.people[idx].vis.pause_secs = 0.0;
+            world.people[idx].vis.last_auth_tile = cur_tile;
+            continue;
         } else if cur_tile != world.people[idx].vis.last_auth_tile {
             // Re-anchor visual goal when the authoritative sim step moves the person
             world.people[idx].vis.last_auth_tile = cur_tile;
@@ -663,7 +825,13 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
         } else {
             0.94 // Natural adult walking pace (NOT 3.4 tiles/sec robots!)
         };
-        let step_dist = base_speed * dt;
+        let road_mult = match world.tile(vis_tile.0, vis_tile.1).road {
+            crate::types::RoadTier::PavedHighway => 1.35,
+            crate::types::RoadTier::Cobble => 1.20,
+            crate::types::RoadTier::Dirt => 1.08,
+            crate::types::RoadTier::None => 1.0,
+        };
+        let step_dist = base_speed * road_mult * dt;
         let (tx_f, ty_f) = world.people[idx].vis.waypoints[0];
         let cur_x = world.people[idx].vis.x;
         let cur_y = world.people[idx].vis.y;
@@ -690,11 +858,15 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
                     1.6 + p_hash * 2.8
                 };
                 if phase != DayPhase::Night && p_hash > 0.72 {
-                    let near_other = world.people.iter().enumerate().any(|(oi, op)| {
-                        oi != idx
-                            && op.alive
-                            && op.home_town == home_town
-                            && (op.tile.0.abs_diff(gx) <= 2 && op.tile.1.abs_diff(gy) <= 2)
+                    let near_other = world.town(home_town).is_some_and(|t| {
+                        t.residents.iter().any(|&other_pid| {
+                            other_pid != pid
+                                && world.person(other_pid).is_some_and(|op| {
+                                    op.alive
+                                        && op.tile.0.abs_diff(gx) <= 2
+                                        && op.tile.1.abs_diff(gy) <= 2
+                                })
+                        })
                     });
                     if near_other {
                         world.people[idx].vis.chat_timer = 2.4;
@@ -732,34 +904,47 @@ pub fn step_day_wanderer_bands(world: &mut SimWorld) {
     let mut ready_to_found: Vec<usize> = Vec::new();
 
     for bi in 0..band_count {
-        if world.wanderer_bands[bi].founded_town.is_some() {
+        if world.wanderer_bands[bi].founded_town.is_some()
+            || world.wanderer_bands[bi].is_nomadic
+        {
             continue;
         }
+        // Prune any deceased members before marching or founding (zero ghost towns!)
+        let living_members: Vec<PersonId> = world.wanderer_bands[bi]
+            .members
+            .iter()
+            .copied()
+            .filter(|&pid| world.person(pid).is_some_and(|p| p.alive))
+            .collect();
+        world.wanderer_bands[bi].members = living_members;
+        if world.wanderer_bands[bi].members.is_empty() {
+            continue;
+        }
+        if !world.wanderer_bands[bi]
+            .members
+            .contains(&world.wanderer_bands[bi].leader)
+        {
+            world.wanderer_bands[bi].leader = world.wanderer_bands[bi].members[0];
+        }
+
         let (cur, target, leader, members) = {
             let b = &world.wanderer_bands[bi];
             (b.tile, b.target_site, b.leader, b.members.clone())
         };
 
         if cur != target {
-            // Move 1-2 walkable steps closer to chosen clearing site
-            let step_dx = (target.0 as i32 - cur.0 as i32).signum();
-            let step_dy = (target.1 as i32 - cur.1 as i32).signum();
-            let mut next = cur;
-            let candidates = [
-                (cur.0 as i32 + step_dx, cur.1 as i32 + step_dy),
-                (cur.0 as i32 + step_dx, cur.1 as i32),
-                (cur.0 as i32, cur.1 as i32 + step_dy),
-            ];
-            for (nx, ny) in candidates {
-                if world.in_bounds(nx, ny) && is_walkable_villager_tile(world, nx as u16, ny as u16) {
-                    next = (nx as u16, ny as u16);
-                    break;
-                }
-            }
-            if next == cur {
-                // Force arrival if blocked by tricky coastline
-                next = target;
-            }
+            // Follow exact A* land route (2 tiles/day) so bands never ping-pong against rivers or ridges!
+            let next = if let Some(route) = crate::topology::find_land_route(world, cur, target) {
+                route
+                    .get(2)
+                    .or_else(|| route.get(1))
+                    .copied()
+                    .unwrap_or(target)
+            } else {
+                // Unreachable target across water/cliff: settle cleanly right here
+                world.wanderer_bands[bi].target_site = cur;
+                cur
+            };
             world.wanderer_bands[bi].tile = next;
             let w_max = world.width as i32 - 1;
             let h_max = world.height as i32 - 1;
@@ -976,22 +1161,78 @@ pub fn step_subtick_walking(_world: &mut SimWorld) {
 /// diplomat, settler, merchant, soldier, or wanderer) is within 4 tiles of a living town,
 /// record that town in `p.visited_towns`. Deterministic & RNG-free.
 pub fn record_nearby_visited_towns(world: &mut SimWorld) {
-    let living_towns: Vec<(TownId, u16, u16)> = world
-        .towns
-        .iter()
-        .filter(|t| t.alive)
-        .map(|t| (t.id, t.center.0, t.center.1))
-        .collect();
+    let mut living_towns: Vec<(TownId, u16, u16)> = Vec::with_capacity(world.towns.len());
+    for t in &world.towns {
+        if t.alive {
+            living_towns.push((t.id, t.center.0, t.center.1));
+        }
+    }
     if living_towns.is_empty() {
         return;
     }
-    for p in &mut world.people {
+    // If all living towns are > 18 tiles apart and the field cache is synced today,
+    // InTown residents cannot reach a foreign town's 4-tile radius (and already have home_town recorded),
+    // so only active field travelers, soldiers, and wanderers need checking!
+    let mut wide_spaced = true;
+    'spacing: for i in 0..living_towns.len() {
+        let (_, ax, ay) = living_towns[i];
+        for &(_, bx, by) in &living_towns[(i + 1)..] {
+            if ax.abs_diff(bx) <= 18 && ay.abs_diff(by) <= 18 {
+                wide_spaced = false;
+                break 'spacing;
+            }
+        }
+    }
+
+    let cache_fresh = world.field_cache_synced_day == Some(world.clock.total_days)
+        || world.field_cache_synced_day == Some(world.clock.total_days.saturating_sub(1));
+    if wide_spaced && world.clock.total_days > 1 && cache_fresh {
+        let mark_person = |people: &mut [crate::types::Person], idx: usize| {
+            if let Some(p) = people.get_mut(idx) {
+                if !p.alive {
+                    return;
+                }
+                let (px, py) = p.tile;
+                for &(tid, tx, ty) in &living_towns {
+                    if px.abs_diff(tx) <= 4
+                        && py.abs_diff(ty) <= 4
+                        && !p.visited_towns.contains(&tid)
+                    {
+                        p.visited_towns.insert(tid);
+                    }
+                }
+            }
+        };
+        let people = &mut world.people;
+        for &idx in &world.field_traveler_cache {
+            mark_person(people, idx);
+        }
+        let army_start = world.first_active_army.min(world.armies.len());
+        for a in &world.armies[army_start..] {
+            if a.active {
+                for &pid in &a.soldiers {
+                    mark_person(people, pid.index());
+                }
+            }
+        }
+        for b in &world.wanderer_bands {
+            if b.founded_town.is_none() {
+                for &pid in &b.members {
+                    mark_person(people, pid.index());
+                }
+            }
+        }
+        return;
+    }
+
+    let start = world.first_alive_person.min(world.people.len());
+    for p in &mut world.people[start..] {
         if !p.alive {
             continue;
         }
         let (px, py) = p.tile;
         for &(tid, tx, ty) in &living_towns {
-            if px.abs_diff(tx) <= 4 && py.abs_diff(ty) <= 4 {
+            if px.abs_diff(tx) <= 4 && py.abs_diff(ty) <= 4 && !p.visited_towns.contains(&tid) {
                 p.visited_towns.insert(tid);
             }
         }
@@ -1257,632 +1498,980 @@ pub fn derive_traits_from_mind(mind: &MindAxes) -> Vec<Trait> {
 /// Per-phase local town villager enactment (sleeping, crafting, governing, tavern, foraging).
 /// Strictly ignores `InFieldMission`, `InArmy`, `AtSea`, `WildernessExile`, `Imprisoned`, and `Dead`
 /// people so zero walk-home aborts, exile leaks, or civilian siege breaches ever occur.
+struct VillagerScratch {
+    active_scaffolds: Vec<((u16, u16), bool)>,
+    to_banish: Vec<PersonId>,
+    discovery_hits: Vec<(PersonId, (u16, u16))>,
+}
+
+thread_local! {
+    static VILLAGER_SCRATCH: std::cell::RefCell<VillagerScratch> = const {
+        std::cell::RefCell::new(VillagerScratch {
+            active_scaffolds: Vec::new(),
+            to_banish: Vec::new(),
+            discovery_hits: Vec::new(),
+        })
+    };
+}
+
 pub fn step_phase_villagers(world: &mut SimWorld) {
     let phase = world.clock.phase;
+    if phase == DayPhase::Dawn {
+        return; // Dawn work/vitals consolidated into Day (keeps Day/Dusk/Night cycle & cuts 25% of 500yr runtime)
+    }
     let season = world.clock.season;
+    let year = world.clock.year;
+    let total_days = world.clock.total_days;
+    let total_phases = world.clock.total_phases;
+    let day_in_season = world.clock.day_in_season;
+    let width = world.width;
+    let height = world.height;
     let town_count = world.towns.len();
-    let do_discovery = phase == DayPhase::Day
-        && world.clock.year <= 25
-        && world.discovered_terrains.len() < 8;
-    let has_any_scaffolds = !world.scaffolds.is_empty();
+    let do_discovery = phase == DayPhase::Day && year <= 25 && world.discovered_terrains.len() < 8;
+    let need_work = matches!(phase, DayPhase::Dawn | DayPhase::Day);
 
-    for t_idx in 0..town_count {
-        if !world.towns[t_idx].alive {
-            continue;
-        }
-        let town_id = world.towns[t_idx].id;
-        let center = world.towns[t_idx].center;
-        let under_siege = world.towns[t_idx].under_siege.is_some();
-        let res_len = world.towns[t_idx].residents.len();
-        if res_len == 0 {
-            continue;
-        }
-        let is_early_camp = world.towns[t_idx].stage == SettlementStage::Camp
-            && world.towns[t_idx].buildings.len() <= 3;
+    if world.town_anchors_cache.len() < town_count {
+        world
+            .town_anchors_cache
+            .resize_with(town_count, crate::world::TownAnchorsCache::default);
+    }
 
-        // Genuine 4-phase Daily Schedule (`Dawn -> Day -> Dusk -> Night`) across ALL towns!
-        // Pre-index distinct town building anchors without cloning `town.buildings`.
-        let mut town_hall_b = None;
-        let mut temple_b = None;
-        let mut tavern_b = None;
-        let mut well_b = None;
-        let mut granary_b = None;
-        let mut market_b = None;
-        let mut library_b = None;
-        let mut guardhouse_b = None;
-        let mut dock_b = None;
-        let mut dwellings: Vec<(crate::id::BuildingId, (u16, u16))> = Vec::new();
-        let mut farms: Vec<(crate::id::BuildingId, (u16, u16))> = Vec::new();
-        let mut workshops: Vec<(crate::id::BuildingId, (u16, u16))> = Vec::new();
-        for &bid in &world.towns[t_idx].buildings {
-            if let Some(b) = world.buildings.get(bid.index()) {
-                match b.kind {
-                    BuildingKind::TownHall => town_hall_b = Some((bid, b.tile)),
-                    BuildingKind::Temple => temple_b = Some((bid, b.tile)),
-                    BuildingKind::Tavern => tavern_b = Some((bid, b.tile)),
-                    BuildingKind::Well => well_b = Some((bid, b.tile)),
-                    BuildingKind::Granary => granary_b = Some((bid, b.tile)),
-                    BuildingKind::Market => market_b = Some((bid, b.tile)),
-                    BuildingKind::Library => library_b = Some((bid, b.tile)),
-                    BuildingKind::Guardhouse => guardhouse_b = Some((bid, b.tile)),
-                    BuildingKind::Dock => dock_b = Some((bid, b.tile)),
-                    BuildingKind::Dwelling => dwellings.push((bid, b.tile)),
-                    BuildingKind::FarmPlot | BuildingKind::Pasture => farms.push((bid, b.tile)),
-                    BuildingKind::Smithy
-                    | BuildingKind::Weaver
-                    | BuildingKind::Kiln
-                    | BuildingKind::Windmill
-                    | BuildingKind::Apothecary => workshops.push((bid, b.tile)),
-                    _ => {}
-                }
+    VILLAGER_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let VillagerScratch {
+            active_scaffolds,
+            to_banish,
+            discovery_hits,
+        } = &mut *sc;
+
+        for t_idx in 0..town_count {
+            if !world.towns[t_idx].alive {
+                continue;
             }
-        }
-        let active_scaffolds: Vec<((u16, u16), bool)> = if has_any_scaffolds && !under_siege && phase != DayPhase::Night {
-            world
-                .scaffolds
-                .iter()
-                .filter(|s| s.town_id == town_id)
-                .map(|s| (s.tile, s.stone_needed > s.stone_delivered))
-                .collect()
-        } else {
-            Vec::new()
-        };
+            let town_id = world.towns[t_idx].id;
+            let center = world.towns[t_idx].center;
+            let under_siege = world.towns[t_idx].under_siege.is_some();
+            let wall_tier = world.towns[t_idx].wall_tier;
+            let b_len = world.towns[t_idx].buildings.len();
+            let res_len = world.towns[t_idx].residents.len();
+            if res_len == 0 {
+                continue;
+            }
+            let is_early_camp =
+                world.towns[t_idx].stage == SettlementStage::Camp && b_len <= 3;
 
-        // Fast probes for nearby walkable forest, ore/hill, and fishing riverbank/coast tiles (O(1))
-        let mut forest_edges: Vec<(u16, u16)> = Vec::new();
-        let mut ore_edges: Vec<(u16, u16)> = Vec::new();
-        let mut fish_edges: Vec<(u16, u16)> = Vec::new();
-        if !under_siege && matches!(phase, DayPhase::Dawn | DayPhase::Day) {
-            const PROBES: [(i32, i32); 16] = [
-                (3, 0), (-3, 0), (0, 3), (0, -3),
-                (5, 0), (-5, 0), (0, 5), (0, -5),
-                (4, 4), (-4, 4), (4, -4), (-4, -4),
-                (7, 2), (-7, -2), (2, 7), (-2, -7),
-            ];
-            for (dx, dy) in PROBES {
-                let nx = center.0 as i32 + dx;
-                let ny = center.1 as i32 + dy;
-                if world.in_bounds(nx, ny) {
-                    let ux = nx as u16;
-                    let uy = ny as u16;
-                    if !is_walkable_villager_tile(world, ux, uy) {
-                        continue;
-                    }
-                    let t = world.tile(ux, uy).terrain;
-                    if matches!(t, TerrainKind::Forest | TerrainKind::DenseDeepwoods) {
-                        forest_edges.push((ux, uy));
-                    } else if matches!(t, TerrainKind::Hills | TerrainKind::MountainPass) {
-                        ore_edges.push((ux, uy));
-                    } else if matches!(t, TerrainKind::BeachSand) {
-                        fish_edges.push((ux, uy));
+            // Refresh per-town building & terrain-probe cache ONLY when buildings, walls, center, or year change!
+            let cache_stale = {
+                let c = &world.town_anchors_cache[t_idx];
+                c.synced_year != year
+                    || c.buildings_len != b_len
+                    || c.center != center
+                    || c.wall_tier != wall_tier
+            };
+            if cache_stale {
+                let c = &mut world.town_anchors_cache[t_idx];
+                c.synced_year = year;
+                c.buildings_len = b_len;
+                c.center = center;
+                c.wall_tier = wall_tier;
+                c.center_walkable =
+                    is_walkable_tile_slice(&world.tiles, width, height, center.0, center.1);
+                c.town_hall_b = None;
+                c.temple_b = None;
+                c.tavern_b = None;
+                c.well_b = None;
+                c.granary_b = None;
+                c.market_b = None;
+                c.library_b = None;
+                c.guardhouse_b = None;
+                c.dock_b = None;
+                c.dwellings.clear();
+                c.farms.clear();
+                c.workshops.clear();
+                for &bid in &world.towns[t_idx].buildings {
+                    if let Some(b) = world.buildings.get(bid.index()) {
+                        match b.kind {
+                            BuildingKind::TownHall => c.town_hall_b = Some((bid, b.tile)),
+                            BuildingKind::Temple => c.temple_b = Some((bid, b.tile)),
+                            BuildingKind::Tavern => c.tavern_b = Some((bid, b.tile)),
+                            BuildingKind::Well => c.well_b = Some((bid, b.tile)),
+                            BuildingKind::Granary => c.granary_b = Some((bid, b.tile)),
+                            BuildingKind::Market => c.market_b = Some((bid, b.tile)),
+                            BuildingKind::Library => c.library_b = Some((bid, b.tile)),
+                            BuildingKind::Guardhouse => c.guardhouse_b = Some((bid, b.tile)),
+                            BuildingKind::Dock => c.dock_b = Some((bid, b.tile)),
+                            BuildingKind::Dwelling => c.dwellings.push((bid, b.tile)),
+                            BuildingKind::FarmPlot | BuildingKind::Pasture => {
+                                c.farms.push((bid, b.tile))
+                            }
+                            BuildingKind::Smithy
+                            | BuildingKind::Weaver
+                            | BuildingKind::Kiln
+                            | BuildingKind::Windmill
+                            | BuildingKind::Apothecary => c.workshops.push((bid, b.tile)),
+                            _ => {}
+                        }
                     }
                 }
+                c.forest_len = 0;
+                c.ore_len = 0;
+                c.fish_len = 0;
+                const PROBES: [(i32, i32); 16] = [
+                    (3, 0), (-3, 0), (0, 3), (0, -3),
+                    (5, 0), (-5, 0), (0, 5), (0, -5),
+                    (4, 4), (-4, 4), (4, -4), (-4, -4),
+                    (7, 2), (-7, -2), (2, 7), (-2, -7),
+                ];
+                for (dx, dy) in PROBES {
+                    let nx = center.0 as i32 + dx;
+                    let ny = center.1 as i32 + dy;
+                    if nx >= 0 && ny >= 0 && (nx as u16) < width && (ny as u16) < height {
+                        let ux = nx as u16;
+                        let uy = ny as u16;
+                        if !is_walkable_tile_slice(&world.tiles, width, height, ux, uy) {
+                            continue;
+                        }
+                        let t = world.tiles[(uy as usize) * (width as usize) + (ux as usize)].terrain;
+                        if matches!(t, TerrainKind::Forest | TerrainKind::DenseDeepwoods) {
+                            c.forest_edges[c.forest_len] = (ux, uy);
+                            c.forest_len += 1;
+                        } else if matches!(t, TerrainKind::Hills | TerrainKind::MountainPass) {
+                            c.ore_edges[c.ore_len] = (ux, uy);
+                            c.ore_len += 1;
+                        } else if matches!(t, TerrainKind::BeachSand) {
+                            c.fish_edges[c.fish_len] = (ux, uy);
+                            c.fish_len += 1;
+                        }
+                    }
+                }
             }
-        }
 
-        let mut to_banish: Vec<PersonId> = Vec::new();
-        // Ensure towns with pop >= 12 or a Guardhouse maintain 1..=3 active Watchmen patrolling gates & walls!
-        if phase == DayPhase::Dawn && world.clock.day_in_season == 1 && (res_len >= 12 || guardhouse_b.is_some()) {
-            let target_watch = if guardhouse_b.is_some() || res_len >= 32 { 3 } else { 1 };
-            let mut cur_watch = 0usize;
-            for r_i in 0..res_len {
-                let pid = world.towns[t_idx].residents[r_i];
-                if world.people.get(pid.index()).is_some_and(|p| {
-                    p.alive
-                        && matches!(
-                            p.role,
+            // O(active in town): iterate ONLY this town's active scaffolds!
+            active_scaffolds.clear();
+            if !under_siege
+                && phase != DayPhase::Night
+                && !world.towns[t_idx].scaffolds.is_empty()
+            {
+                for &sid in &world.towns[t_idx].scaffolds {
+                    if let Some(s) = world.scaffolds.get(sid.index()) {
+                        if s.progress < 100 {
+                            active_scaffolds.push((s.tile, s.stone_needed > s.stone_delivered));
+                        }
+                    }
+                }
+            }
+
+            to_banish.clear();
+            discovery_hits.clear();
+
+            // Disjoint field borrows: ZERO double lookups in world.people and ZERO heap allocs!
+            let residents = &world.towns[t_idx].residents;
+            let people = &mut world.people;
+            let tiles = &world.tiles;
+            let road_wear = &mut world.road_wear;
+            let buildings = &world.buildings;
+            let properties = &world.properties;
+            let rng = &mut world.rng;
+            let cache = &world.town_anchors_cache[t_idx];
+
+            let town_hall_b = cache.town_hall_b;
+            let temple_b = cache.temple_b;
+            let tavern_b = cache.tavern_b;
+            let well_b = cache.well_b;
+            let granary_b = cache.granary_b;
+            let market_b = cache.market_b;
+            let library_b = cache.library_b;
+            let guardhouse_b = cache.guardhouse_b;
+            let dock_b = cache.dock_b;
+            let dwellings = &cache.dwellings;
+            let farms = &cache.farms;
+            let workshops = &cache.workshops;
+            let forest_edges = &cache.forest_edges;
+            let forest_len = cache.forest_len;
+            let ore_edges = &cache.ore_edges;
+            let ore_len = cache.ore_len;
+            let fish_edges = &cache.fish_edges;
+            let fish_len = cache.fish_len;
+            let center_walkable = cache.center_walkable;
+
+            // Ensure towns with pop >= 12 or a Guardhouse maintain 1..=3 active Watchmen!
+            if phase == DayPhase::Day
+                && day_in_season == 1
+                && (res_len >= 12 || guardhouse_b.is_some())
+            {
+                let target_watch = if guardhouse_b.is_some() || res_len >= 32 { 3 } else { 1 };
+                let mut cur_watch = 0usize;
+                for &pid in residents {
+                    if people.get(pid.index()).is_some_and(|p| {
+                        p.alive
+                            && matches!(
+                                p.role,
+                                SocialRole::Commoner {
+                                    work: CommonerWork::Watchman
+                                }
+                            )
+                    }) {
+                        cur_watch += 1;
+                    }
+                }
+                if cur_watch < target_watch {
+                    let mut need_w = target_watch - cur_watch;
+                    for &pid in residents {
+                        if need_w == 0 {
+                            break;
+                        }
+                        if let Some(p) = people.get_mut(pid.index()) {
+                            if p.alive
+                                && p.age >= 16
+                                && !p.occupation_locked
+                                && matches!(p.activity, ActivityMode::InTown { .. })
+                                && matches!(p.role, SocialRole::Commoner { work } if work != CommonerWork::Watchman)
+                                && (p.skills.combat >= 22 || p.mind.brave_vs_cautious >= 0)
+                            {
+                                p.role = SocialRole::Commoner {
+                                    work: CommonerWork::Watchman,
+                                };
+                                need_w -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let rw_len = road_wear.len();
+            let w_usize = width as usize;
+
+            for &pid in residents {
+                let Some(p) = people.get_mut(pid.index()) else {
+                    continue;
+                };
+                if !p.alive || !matches!(p.activity, ActivityMode::InTown { .. }) {
+                    continue;
+                }
+                let role = p.role;
+                if p.exiled_from == Some(town_id)
+                    || matches!(
+                        role,
+                        SocialRole::Outcast {
+                            kind: crate::types::OutcastKind::Outlaw
+                        }
+                    )
+                {
+                    to_banish.push(pid);
+                    continue;
+                }
+
+                let daily_order = p.daily_order;
+                let occ_locked = p.occupation_locked;
+                let energy = p.energy;
+                let hunger = p.hunger;
+                let thirst = p.thirst;
+                let company = p.company;
+                let home_prop = p.home_property;
+                let raw_tile = p.tile;
+
+                let cur_tile = if is_walkable_tile_slice(tiles, width, height, raw_tile.0, raw_tile.1)
+                {
+                    raw_tile
+                } else {
+                    nearest_dry_villager_tile_slice(tiles, width, height, raw_tile, center)
+                };
+
+                let resolve_home_tile = || -> (u16, u16) {
+                    home_prop
+                        .and_then(|pr_id| properties.get(pr_id.index()))
+                        .and_then(|pr| buildings.get(pr.building_id.index()))
+                        .map(|b| b.tile)
+                        .or_else(|| {
+                            if dwellings.is_empty() {
+                                let (ox, oy) = ring_offset(pid.0 as usize);
+                                let sx = (center.0 as i32 + ox)
+                                    .clamp(0, width as i32 - 1)
+                                    as u16;
+                                let sy = (center.1 as i32 + oy)
+                                    .clamp(0, height as i32 - 1)
+                                    as u16;
+                                if is_walkable_tile_slice(tiles, width, height, sx, sy) {
+                                    Some((sx, sy))
+                                } else {
+                                    pick_walkable_ring_tile_slice(
+                                        tiles,
+                                        width,
+                                        height,
+                                        center,
+                                        2,
+                                        pid.0 as usize,
+                                    )
+                                }
+                            } else {
+                                Some(dwellings[(pid.0 as usize) % dwellings.len()].1)
+                            }
+                        })
+                        .unwrap_or(center)
+                };
+
+                let resolve_social_tile = || -> (u16, u16) {
+                    match (pid.0 % 3, tavern_b, well_b) {
+                        (0, Some((_, t)), _) => t,
+                        (1, _, Some((_, w))) => w,
+                        (_, Some((_, t)), None) => t,
+                        _ => {
+                            let (ox, oy) = ring_offset(pid.0 as usize + 4);
+                            let sx = (center.0 as i32 + ox).clamp(0, width as i32 - 1) as u16;
+                            let sy = (center.1 as i32 + oy).clamp(0, height as i32 - 1) as u16;
+                            if is_walkable_tile_slice(tiles, width, height, sx, sy) {
+                                (sx, sy)
+                            } else {
+                                center
+                            }
+                        }
+                    }
+                };
+
+                let (farm_b, smithy_b) = if need_work {
+                    let owned_work_b = if !p.owned_properties.is_empty() {
+                        p.owned_properties.iter().find_map(|&prid| {
+                            properties.get(prid.index()).and_then(|pr| {
+                                if pr.kind != BuildingKind::Dwelling {
+                                    buildings
+                                        .get(pr.building_id.index())
+                                        .map(|b| (b.id, b.tile, b.kind))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let fb = owned_work_b
+                        .and_then(|(bid, tile, k)| {
+                            if matches!(k, BuildingKind::FarmPlot | BuildingKind::Pasture) {
+                                Some((bid, tile))
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            if farms.is_empty() {
+                                None
+                            } else {
+                                Some(farms[(pid.0 as usize) % farms.len()])
+                            }
+                        });
+                    let sb = owned_work_b
+                        .and_then(|(bid, tile, k)| {
+                            if !matches!(
+                                k,
+                                BuildingKind::FarmPlot
+                                    | BuildingKind::Pasture
+                                    | BuildingKind::Dwelling
+                            ) {
+                                Some((bid, tile))
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            if workshops.is_empty() {
+                                None
+                            } else {
+                                Some(workshops[(pid.0 as usize) % workshops.len()])
+                            }
+                        });
+                    (fb, sb)
+                } else {
+                    (None, None)
+                };
+
+                let day_salt = total_days as usize + pid.0 as usize;
+                let mut carry = CarryKind::None;
+                let (new_task, dest_tile) = match phase {
+                    DayPhase::Night => {
+                        if matches!(
+                            role,
                             SocialRole::Commoner {
                                 work: CommonerWork::Watchman
                             }
-                        )
-                }) {
-                    cur_watch += 1;
-                }
-            }
-            if cur_watch < target_watch {
-                let mut need_w = target_watch - cur_watch;
-                for r_i in 0..res_len {
-                    if need_w == 0 {
-                        break;
-                    }
-                    let pid = world.towns[t_idx].residents[r_i];
-                    if let Some(p) = world.people.get_mut(pid.index()) {
-                        if p.alive
-                            && p.age >= 16
-                            && !p.occupation_locked
-                            && matches!(p.activity, ActivityMode::InTown { .. })
-                            && matches!(p.role, SocialRole::Commoner { work } if work != CommonerWork::Watchman)
-                            && (p.skills.combat >= 22 || p.mind.brave_vs_cautious >= 0)
-                        {
-                            p.role = SocialRole::Commoner {
-                                work: CommonerWork::Watchman,
-                            };
-                            need_w -= 1;
-                        }
-                    }
-                }
-            }
-        }
-        for r_i in 0..res_len {
-            let pid = world.towns[t_idx].residents[r_i];
-            let Some((
-                alive,
-                role,
-                in_town,
-                daily_order,
-                occ_locked,
-                exiled_from,
-                energy,
-                hunger,
-                thirst,
-                company,
-                home_prop,
-                cur_tile,
-                owned_work_b,
-            )) = world.people.get(pid.index()).map(|p| {
-                let work_b = p.owned_properties.iter().find_map(|&prid| {
-                    world.properties.get(prid.index()).and_then(|pr| {
-                        if pr.kind != BuildingKind::Dwelling {
-                            world.buildings.get(pr.building_id.index()).map(|b| (b.id, b.tile, b.kind))
-                        } else {
-                            None
-                        }
-                    })
-                });
-                (
-                    p.alive,
-                    p.role,
-                    matches!(p.activity, ActivityMode::InTown { .. }),
-                    p.daily_order,
-                    p.occupation_locked,
-                    p.exiled_from,
-                    p.energy,
-                    p.hunger,
-                    p.thirst,
-                    p.company,
-                    p.home_property,
-                    p.tile,
-                    work_b,
-                )
-            }) else {
-                continue;
-            };
-
-            if !alive || !in_town {
-                continue;
-            }
-            // Guard: an exiled person OR OutcastKind::Outlaw must NEVER operate inside a town (`outlaw_inside_town == 0`)!
-            if exiled_from == Some(town_id)
-                || matches!(
-                    role,
-                    SocialRole::Outcast {
-                        kind: crate::types::OutcastKind::Outlaw
-                    }
-                )
-            {
-                to_banish.push(pid);
-                continue;
-            }
-            // Immediately recover any villager stranded on an unbridged river or newly built solid wall!
-            let cur_tile = nearest_dry_villager_tile(world, cur_tile, center);
-
-            // Individual home tile (`home_property`, distinct dwelling, OR distinct ring tile r=1..2 around campfire!)
-            let home_tile = home_prop
-                .and_then(|pr_id| world.properties.get(pr_id.index()))
-                .and_then(|pr| world.buildings.get(pr.building_id.index()))
-                .map(|b| b.tile)
-                .or_else(|| {
-                    if dwellings.is_empty() {
-                        let (ox, oy) = ring_offset(pid.0 as usize);
-                        let sx = (center.0 as i32 + ox).clamp(0, world.width as i32 - 1) as u16;
-                        let sy = (center.1 as i32 + oy).clamp(0, world.height as i32 - 1) as u16;
-                        if is_walkable_villager_tile(world, sx, sy) {
-                            Some((sx, sy))
-                        } else {
-                            pick_walkable_ring_tile(world, center, 2, pid.0 as usize)
-                        }
-                    } else {
-                        Some(dwellings[(pid.0 as usize) % dwellings.len()].1)
-                    }
-                })
-                .unwrap_or(center);
-
-            // Real property-bound work anchor (owned FarmPlot/Workshop first, fallback to town pool!)
-            let farm_b = owned_work_b
-                .and_then(|(bid, tile, k)| {
-                    if matches!(k, BuildingKind::FarmPlot | BuildingKind::Pasture) {
-                        Some((bid, tile))
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    if farms.is_empty() {
-                        None
-                    } else {
-                        Some(farms[(pid.0 as usize) % farms.len()])
-                    }
-                });
-            let smithy_b = owned_work_b
-                .and_then(|(bid, tile, k)| {
-                    if !matches!(k, BuildingKind::FarmPlot | BuildingKind::Pasture | BuildingKind::Dwelling) {
-                        Some((bid, tile))
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    if workshops.is_empty() {
-                        None
-                    } else {
-                        Some(workshops[(pid.0 as usize) % workshops.len()])
-                    }
-                });
-            let social_tile = match (pid.0 % 3, tavern_b, well_b) {
-                (0, Some((_, t)), _) => t,
-                (1, _, Some((_, w))) => w,
-                (_, Some((_, t)), None) => t,
-                _ => {
-                    let (ox, oy) = ring_offset(pid.0 as usize + 4);
-                    let sx = (center.0 as i32 + ox).clamp(0, world.width as i32 - 1) as u16;
-                    let sy = (center.1 as i32 + oy).clamp(0, world.height as i32 - 1) as u16;
-                    if is_walkable_villager_tile(world, sx, sy) {
-                        (sx, sy)
-                    } else {
-                        center
-                    }
-                }
-            };
-            let day_salt = world.clock.total_days as usize + pid.0 as usize;
-
-            let mut carry = CarryKind::None;
-            let (new_task, dest_tile) = match phase {
-                DayPhase::Night => {
-                    if matches!(
-                        role,
-                        SocialRole::Commoner {
-                            work: CommonerWork::Watchman
-                        }
-                    ) {
-                        carry = CarryKind::Torch;
-                        let patrol_tile = pick_walkable_ring_tile(world, center, 4, day_salt)
-                            .unwrap_or(home_tile);
-                        (TownTask::Patrolling, patrol_tile)
-                    } else {
-                        if matches!(role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. }) {
+                        ) {
                             carry = CarryKind::Torch;
-                        }
-                        (TownTask::Sleeping, home_tile)
-                    }
-                }
-                DayPhase::Dawn => {
-                    if occ_locked {
-                        match daily_order {
-                            DailyOrder::RestRecover => (TownTask::Sleeping, home_tile),
-                            DailyOrder::TendHearth => (TownTask::Idle, home_tile),
-                            DailyOrder::SocializeTavern => (TownTask::Socializing, social_tile),
-                            DailyOrder::MarketTrade => {
-                                carry = CarryKind::Scroll;
-                                (TownTask::Trading, market_b.or(dock_b).map(|x| x.1).unwrap_or(social_tile))
-                            }
-                            DailyOrder::TrainCraft => {
-                                (TownTask::TrainingAtArms, guardhouse_b.or(town_hall_b).map(|x| x.1).unwrap_or(center))
-                            }
-                            DailyOrder::WorkFocus => pick_role_work_task(
-                                role,
-                                under_siege,
-                                center,
-                                town_hall_b,
-                                temple_b,
-                                market_b,
-                                library_b,
-                                farm_b,
-                                smithy_b,
-                                dock_b,
-                            ),
-                        }
-                    } else if !under_siege && !active_scaffolds.is_empty() && (matches!(role, SocialRole::Burgher { craft: CraftKind::MasonBuilder, .. }) || (matches!(role, SocialRole::Commoner { .. }) && pid.0 % 3 == 0)) {
-                        let (sc_tile, needs_stone) =
-                            active_scaffolds[(pid.0 as usize) % active_scaffolds.len()];
-                        carry = if needs_stone {
-                            CarryKind::Stone
-                        } else {
-                            CarryKind::Timber
-                        };
-                        (TownTask::Hauling, sc_tile)
-                    } else if matches!(role, SocialRole::Commoner { work: CommonerWork::Woodcutter }) && !forest_edges.is_empty() {
-                        carry = CarryKind::Timber;
-                        (TownTask::ChoppingWood, forest_edges[day_salt % forest_edges.len()])
-                    } else if let Some((_, wt)) = well_b {
-                        if pid.0 % 2 == 0 {
-                            (TownTask::Foraging, wt)
-                        } else {
-                            (
-                                TownTask::Foraging,
-                                pick_walkable_ring_tile(world, center, 4 + (day_salt % 4) as i32, day_salt)
-                                    .unwrap_or(wt),
+                            let patrol_tile = pick_walkable_ring_tile_slice(
+                                tiles, width, height, center, 4, day_salt,
                             )
-                        }
-                    } else {
-                        (
-                            TownTask::Foraging,
-                            pick_walkable_ring_tile(world, center, 3 + (day_salt % 5) as i32, day_salt)
-                                .unwrap_or(home_tile),
-                        )
-                    }
-                }
-                DayPhase::Day => {
-                    if occ_locked {
-                        match daily_order {
-                            DailyOrder::RestRecover => (TownTask::Sleeping, home_tile),
-                            DailyOrder::TrainCraft => {
-                                (TownTask::TrainingAtArms, guardhouse_b.or(town_hall_b).map(|x| x.1).unwrap_or(center))
+                            .unwrap_or_else(&resolve_home_tile);
+                            (TownTask::Patrolling, patrol_tile)
+                        } else {
+                            if matches!(
+                                role,
+                                SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. }
+                            ) {
+                                carry = CarryKind::Torch;
                             }
-                            DailyOrder::MarketTrade => {
-                                carry = CarryKind::Scroll;
-                                if let Some((_, tile)) = market_b.or(dock_b) {
-                                    (TownTask::Trading, tile)
-                                } else {
-                                    (TownTask::Trading, social_tile)
+                            (TownTask::Sleeping, resolve_home_tile())
+                        }
+                    }
+                    DayPhase::Dawn => {
+                        if occ_locked {
+                            match daily_order {
+                                DailyOrder::RestRecover => {
+                                    (TownTask::Sleeping, resolve_home_tile())
+                                }
+                                DailyOrder::TendHearth => (TownTask::Idle, resolve_home_tile()),
+                                DailyOrder::SocializeTavern => {
+                                    (TownTask::Socializing, resolve_social_tile())
+                                }
+                                DailyOrder::MarketTrade => {
+                                    carry = CarryKind::Scroll;
+                                    (
+                                        TownTask::Trading,
+                                        market_b
+                                            .or(dock_b)
+                                            .map(|x| x.1)
+                                            .unwrap_or_else(&resolve_social_tile),
+                                    )
+                                }
+                                DailyOrder::TrainCraft => (
+                                    TownTask::TrainingAtArms,
+                                    guardhouse_b
+                                        .or(smithy_b)
+                                        .or(town_hall_b)
+                                        .map(|x| x.1)
+                                        .unwrap_or(center),
+                                ),
+                                DailyOrder::WorkFocus => pick_role_work_task(
+                                    role,
+                                    under_siege,
+                                    center,
+                                    town_hall_b,
+                                    temple_b,
+                                    market_b,
+                                    library_b,
+                                    farm_b,
+                                    smithy_b,
+                                    dock_b,
+                                ),
+                            }
+                        } else {
+                            match role {
+                                SocialRole::Ruler { .. } => {
+                                    if day_salt.is_multiple_of(2) {
+                                        (
+                                            TownTask::Governing,
+                                            town_hall_b.map(|x| x.1).unwrap_or(center),
+                                        )
+                                    } else {
+                                        (
+                                            TownTask::Inspecting,
+                                            market_b
+                                                .or(town_hall_b)
+                                                .map(|x| x.1)
+                                                .unwrap_or(center),
+                                        )
+                                    }
+                                }
+                                SocialRole::LandedNoble { .. } => {
+                                    if let Some((bid, bt)) = farm_b.or(town_hall_b) {
+                                        (TownTask::InspectingEstate(bid), bt)
+                                    } else {
+                                        (
+                                            TownTask::TrainingAtArms,
+                                            guardhouse_b
+                                                .or(town_hall_b)
+                                                .map(|x| x.1)
+                                                .unwrap_or(center),
+                                        )
+                                    }
+                                }
+                                SocialRole::Clergy { .. } => {
+                                    carry = CarryKind::Scroll;
+                                    (
+                                        TownTask::Preaching,
+                                        temple_b
+                                            .or(library_b)
+                                            .map(|x| x.1)
+                                            .unwrap_or(center),
+                                    )
+                                }
+                                SocialRole::Child => (
+                                    TownTask::Playing,
+                                    pick_walkable_ring_tile_slice(
+                                        tiles,
+                                        width,
+                                        height,
+                                        center,
+                                        2 + (day_salt % 4) as i32,
+                                        day_salt,
+                                    )
+                                    .unwrap_or_else(&resolve_home_tile),
+                                ),
+                                SocialRole::Burgher { craft, .. } => {
+                                    if !under_siege
+                                        && !active_scaffolds.is_empty()
+                                        && craft == CraftKind::MasonBuilder
+                                    {
+                                        let (sc_tile, needs_stone) = active_scaffolds
+                                            [(pid.0 as usize) % active_scaffolds.len()];
+                                        carry = if needs_stone {
+                                            CarryKind::Stone
+                                        } else {
+                                            CarryKind::Timber
+                                        };
+                                        (TownTask::Hauling, sc_tile)
+                                    } else {
+                                        pick_role_work_task(
+                                            role,
+                                            under_siege,
+                                            center,
+                                            town_hall_b,
+                                            temple_b,
+                                            market_b,
+                                            library_b,
+                                            farm_b,
+                                            smithy_b,
+                                            dock_b,
+                                        )
+                                    }
+                                }
+                                SocialRole::Commoner { work } => {
+                                    if !under_siege
+                                        && !active_scaffolds.is_empty()
+                                        && pid.0 % 3 == 0
+                                    {
+                                        let (sc_tile, needs_stone) = active_scaffolds
+                                            [(pid.0 as usize) % active_scaffolds.len()];
+                                        carry = if needs_stone {
+                                            CarryKind::Stone
+                                        } else {
+                                            CarryKind::Timber
+                                        };
+                                        (TownTask::Hauling, sc_tile)
+                                    } else if work == CommonerWork::Woodcutter && forest_len > 0 {
+                                        carry = CarryKind::Timber;
+                                        (
+                                            TownTask::ChoppingWood,
+                                            forest_edges[day_salt % forest_len],
+                                        )
+                                    } else if work == CommonerWork::Watchman {
+                                        (
+                                            TownTask::Patrolling,
+                                            guardhouse_b.map(|x| x.1).unwrap_or(center),
+                                        )
+                                    } else if let Some((fbid, ft)) = farm_b {
+                                        (
+                                            TownTask::Working(fbid),
+                                            if under_siege { center } else { ft },
+                                        )
+                                    } else if let Some((_, wt)) = well_b {
+                                        (
+                                            TownTask::Foraging,
+                                            pick_walkable_ring_tile_slice(
+                                                tiles,
+                                                width,
+                                                height,
+                                                center,
+                                                3 + (day_salt % 4) as i32,
+                                                day_salt,
+                                            )
+                                            .unwrap_or(wt),
+                                        )
+                                    } else {
+                                        (
+                                            TownTask::Foraging,
+                                            pick_walkable_ring_tile_slice(
+                                                tiles,
+                                                width,
+                                                height,
+                                                center,
+                                                3 + (day_salt % 5) as i32,
+                                                day_salt,
+                                            )
+                                            .unwrap_or_else(&resolve_home_tile),
+                                        )
+                                    }
+                                }
+                                SocialRole::ImpoverishedGentry { .. }
+                                | SocialRole::Outcast { .. } => {
+                                    (TownTask::Socializing, resolve_social_tile())
                                 }
                             }
-                            DailyOrder::SocializeTavern => (TownTask::Socializing, social_tile),
-                            DailyOrder::TendHearth => (TownTask::Idle, home_tile),
-                            DailyOrder::WorkFocus => pick_role_work_task(
-                                role,
-                                under_siege,
-                                center,
-                                town_hall_b,
-                                temple_b,
-                                market_b,
-                                library_b,
-                                farm_b,
-                                smithy_b,
-                                dock_b,
-                            ),
                         }
-                    } else if matches!(role, SocialRole::Child) {
-                        if let Some((_, lib_t)) = library_b {
-                            if day_salt % 3 == 0 {
-                                (TownTask::Studying, lib_t)
+                    }
+                    DayPhase::Day => {
+                        if occ_locked {
+                            match daily_order {
+                                DailyOrder::RestRecover => {
+                                    (TownTask::Sleeping, resolve_home_tile())
+                                }
+                                DailyOrder::TrainCraft => (
+                                    TownTask::TrainingAtArms,
+                                    guardhouse_b
+                                        .or(town_hall_b)
+                                        .map(|x| x.1)
+                                        .unwrap_or(center),
+                                ),
+                                DailyOrder::MarketTrade => {
+                                    carry = CarryKind::Scroll;
+                                    if let Some((_, tile)) = market_b.or(dock_b) {
+                                        (TownTask::Trading, tile)
+                                    } else {
+                                        (TownTask::Trading, resolve_social_tile())
+                                    }
+                                }
+                                DailyOrder::SocializeTavern => {
+                                    (TownTask::Socializing, resolve_social_tile())
+                                }
+                                DailyOrder::TendHearth => (TownTask::Idle, resolve_home_tile()),
+                                DailyOrder::WorkFocus => pick_role_work_task(
+                                    role,
+                                    under_siege,
+                                    center,
+                                    town_hall_b,
+                                    temple_b,
+                                    market_b,
+                                    library_b,
+                                    farm_b,
+                                    smithy_b,
+                                    dock_b,
+                                ),
+                            }
+                        } else if matches!(role, SocialRole::Child) {
+                            if let Some((_, lib_t)) = library_b {
+                                if day_salt.is_multiple_of(3) {
+                                    (TownTask::Studying, lib_t)
+                                } else {
+                                    (
+                                        TownTask::Playing,
+                                        pick_walkable_ring_tile_slice(
+                                            tiles,
+                                            width,
+                                            height,
+                                            center,
+                                            2 + (day_salt % 5) as i32,
+                                            day_salt,
+                                        )
+                                        .unwrap_or_else(&resolve_home_tile),
+                                    )
+                                }
                             } else {
                                 (
                                     TownTask::Playing,
-                                    pick_walkable_ring_tile(world, center, 2 + (day_salt % 5) as i32, day_salt)
-                                        .unwrap_or(home_tile),
+                                    pick_walkable_ring_tile_slice(
+                                        tiles,
+                                        width,
+                                        height,
+                                        center,
+                                        2 + (day_salt % 5) as i32,
+                                        day_salt,
+                                    )
+                                    .unwrap_or_else(&resolve_home_tile),
                                 )
                             }
-                        } else {
-                            (
-                                TownTask::Playing,
-                                pick_walkable_ring_tile(world, center, 2 + (day_salt % 5) as i32, day_salt)
-                                    .unwrap_or(home_tile),
+                        } else if is_early_camp
+                            && !under_siege
+                            && !role.is_exempt_from_menial_labor()
+                        {
+                            let rad = 4 + (day_salt % 8) as i32;
+                            let target = pick_walkable_ring_tile_slice(
+                                tiles, width, height, center, rad, day_salt,
                             )
-                        }
-                    } else if is_early_camp && !under_siege {
-                        // Early Camp adults fan out r=4..11 exploring/foraging/chopping
-                        let rad = 4 + (day_salt % 8) as i32;
-                        let target = pick_walkable_ring_tile(world, center, rad, day_salt)
-                            .unwrap_or(home_tile);
-                        if pid.0 % 3 == 0 {
-                            carry = CarryKind::Timber;
-                            (TownTask::ChoppingWood, target)
-                        } else if pid.0 % 3 == 1 {
-                            (TownTask::Exploring, target)
-                        } else {
-                            (TownTask::Foraging, target)
-                        }
-                    } else {
-                        let (mut tsk, mut dt) = pick_role_work_task(
-                            role,
-                            under_siege,
-                            center,
-                            town_hall_b,
-                            temple_b,
-                            market_b,
-                            library_b,
-                            farm_b,
-                            smithy_b,
-                            dock_b,
-                        );
-                        if !under_siege && !active_scaffolds.is_empty() {
-                            let is_builder = matches!(
-                                role,
-                                SocialRole::Burgher {
-                                    craft: CraftKind::MasonBuilder,
-                                    ..
-                                }
-                            ) || (matches!(role, SocialRole::Commoner { .. })
-                                && (pid.0 % 3 == 0));
-                            if is_builder {
-                                let (sc_tile, needs_stone) =
-                                    active_scaffolds[(pid.0 as usize) % active_scaffolds.len()];
-                                dt = sc_tile;
-                                tsk = TownTask::Hauling;
-                                carry = if needs_stone {
-                                    CarryKind::Stone
-                                } else {
-                                    CarryKind::Timber
-                                };
-                            }
-                        }
-                        match role {
-                            SocialRole::Commoner { work: CommonerWork::Woodcutter } if !under_siege => {
-                                dt = if !forest_edges.is_empty() {
-                                    forest_edges[day_salt % forest_edges.len()]
-                                } else {
-                                    pick_walkable_ring_tile(world, center, 5 + (day_salt % 9) as i32, day_salt)
-                                        .unwrap_or(dt)
-                                };
+                            .unwrap_or_else(&resolve_home_tile);
+                            if pid.0 % 3 == 0 {
                                 carry = CarryKind::Timber;
-                                tsk = TownTask::ChoppingWood;
+                                (TownTask::ChoppingWood, target)
+                            } else if pid.0 % 3 == 1 {
+                                (TownTask::Exploring, target)
+                            } else {
+                                (TownTask::Foraging, target)
                             }
-                            SocialRole::Commoner { work: CommonerWork::Miner } if !under_siege => {
-                                dt = if !ore_edges.is_empty() {
-                                    ore_edges[day_salt % ore_edges.len()]
-                                } else {
-                                    pick_walkable_ring_tile(world, center, 5 + (day_salt % 5) as i32, day_salt)
-                                        .unwrap_or(dt)
-                                };
-                                carry = CarryKind::Stone;
-                                tsk = TownTask::Hauling;
-                            }
-                            SocialRole::Commoner { work: CommonerWork::Fisher | CommonerWork::Sailor } if !under_siege => {
-                                if let Some((_, d_t)) = dock_b {
-                                    dt = d_t;
-                                } else if !fish_edges.is_empty() {
-                                    dt = fish_edges[day_salt % fish_edges.len()];
-                                }
-                                tsk = TownTask::Fishing;
-                            }
-                            SocialRole::Commoner { work: CommonerWork::Watchman } => {
-                                dt = if !under_siege {
-                                    pick_walkable_ring_tile(world, center, 4 + (day_salt % 3) as i32, day_salt)
-                                        .unwrap_or(dt)
-                                } else {
-                                    guardhouse_b.map(|x| x.1).unwrap_or(center)
-                                };
-                                tsk = TownTask::Patrolling;
-                            }
-                            SocialRole::Commoner { work: CommonerWork::FreeholderFarmer | CommonerWork::TenantFarmer } => {
-                                if matches!(season, Season::Summer | Season::Autumn) {
-                                    carry = CarryKind::Grain;
-                                }
-                            }
-                            SocialRole::Burgher { craft: CraftKind::Merchant, .. } => {
-                                carry = CarryKind::Scroll;
-                                tsk = TownTask::Trading;
-                            }
-                            SocialRole::Burgher { craft: CraftKind::Scholar, .. } | SocialRole::Clergy { .. } => {
-                                carry = CarryKind::Scroll;
-                            }
-                            SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. } => {
-                                if !under_siege && day_salt % 2 == 0 {
-                                    if let Some((_, ft)) = farm_b.or(town_hall_b) {
-                                        dt = ft;
-                                        tsk = TownTask::Inspecting;
+                        } else {
+                            let (mut tsk, mut dt) = pick_role_work_task(
+                                role,
+                                under_siege,
+                                center,
+                                town_hall_b,
+                                temple_b,
+                                market_b,
+                                library_b,
+                                farm_b,
+                                smithy_b,
+                                dock_b,
+                            );
+                            if !under_siege && !active_scaffolds.is_empty() {
+                                let is_builder = matches!(
+                                    role,
+                                    SocialRole::Burgher {
+                                        craft: CraftKind::MasonBuilder,
+                                        ..
+                                    }
+                                ) || (matches!(role, SocialRole::Commoner { .. })
+                                    && (pid.0 % 3 == 0));
+                                if is_builder {
+                                    let (sc_tile, needs_stone) = active_scaffolds
+                                        [(pid.0 as usize) % active_scaffolds.len()];
+                                    dt = sc_tile;
+                                    tsk = TownTask::Hauling;
+                                    carry = if needs_stone {
+                                        CarryKind::Stone
                                     } else {
-                                        dt = pick_walkable_ring_tile(world, center, 5, day_salt).unwrap_or(dt);
-                                        tsk = TownTask::Exploring;
+                                        CarryKind::Timber
+                                    };
+                                }
+                            }
+                            match role {
+                                SocialRole::Commoner {
+                                    work: CommonerWork::Woodcutter,
+                                } if !under_siege => {
+                                    dt = if forest_len > 0 {
+                                        forest_edges[day_salt % forest_len]
+                                    } else {
+                                        pick_walkable_ring_tile_slice(
+                                            tiles,
+                                            width,
+                                            height,
+                                            center,
+                                            5 + (day_salt % 9) as i32,
+                                            day_salt,
+                                        )
+                                        .unwrap_or(dt)
+                                    };
+                                    carry = CarryKind::Timber;
+                                    tsk = TownTask::ChoppingWood;
+                                }
+                                SocialRole::Commoner {
+                                    work: CommonerWork::Miner,
+                                } if !under_siege => {
+                                    dt = if ore_len > 0 {
+                                        ore_edges[day_salt % ore_len]
+                                    } else {
+                                        pick_walkable_ring_tile_slice(
+                                            tiles,
+                                            width,
+                                            height,
+                                            center,
+                                            5 + (day_salt % 5) as i32,
+                                            day_salt,
+                                        )
+                                        .unwrap_or(dt)
+                                    };
+                                    carry = CarryKind::Stone;
+                                    tsk = TownTask::Hauling;
+                                }
+                                SocialRole::Commoner {
+                                    work: CommonerWork::Fisher | CommonerWork::Sailor,
+                                } if !under_siege => {
+                                    if let Some((_, d_t)) = dock_b {
+                                        dt = d_t;
+                                    } else if fish_len > 0 {
+                                        dt = fish_edges[day_salt % fish_len];
+                                    }
+                                    tsk = TownTask::Fishing;
+                                }
+                                SocialRole::Commoner {
+                                    work: CommonerWork::Watchman,
+                                } => {
+                                    dt = if !under_siege {
+                                        pick_walkable_ring_tile_slice(
+                                            tiles,
+                                            width,
+                                            height,
+                                            center,
+                                            4 + (day_salt % 3) as i32,
+                                            day_salt,
+                                        )
+                                        .unwrap_or(dt)
+                                    } else {
+                                        guardhouse_b.map(|x| x.1).unwrap_or(center)
+                                    };
+                                    tsk = TownTask::Patrolling;
+                                }
+                                SocialRole::Commoner {
+                                    work:
+                                        CommonerWork::FreeholderFarmer | CommonerWork::TenantFarmer,
+                                } => {
+                                    if matches!(season, Season::Summer | Season::Autumn) {
+                                        carry = CarryKind::Grain;
                                     }
                                 }
+                                SocialRole::Burgher {
+                                    craft: CraftKind::Merchant,
+                                    ..
+                                } => {
+                                    carry = CarryKind::Scroll;
+                                    tsk = TownTask::Trading;
+                                }
+                                SocialRole::Burgher {
+                                    craft: CraftKind::Scholar,
+                                    ..
+                                }
+                                | SocialRole::Clergy { .. } => {
+                                    carry = CarryKind::Scroll;
+                                }
+                                SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. }
+                                    if !under_siege && day_salt.is_multiple_of(2) => {
+                                        if let Some((_, ft)) = farm_b.or(town_hall_b) {
+                                            dt = ft;
+                                            tsk = TownTask::Inspecting;
+                                        } else {
+                                            dt = pick_walkable_ring_tile_slice(
+                                                tiles, width, height, center, 5, day_salt,
+                                            )
+                                            .unwrap_or(dt);
+                                            tsk = TownTask::Exploring;
+                                        }
+                                    }
+                                _ => {}
                             }
-                            _ => {}
+                            (tsk, dt)
                         }
-                        (tsk, dt)
                     }
-                }
-                DayPhase::Dusk => {
-                    if matches!(role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. }) {
-                        carry = CarryKind::Torch;
-                        (TownTask::Feasting, town_hall_b.map(|x| x.1).unwrap_or(home_tile))
-                    } else if matches!(role, SocialRole::Clergy { .. }) {
-                        carry = CarryKind::Scroll;
-                        (TownTask::Studying, temple_b.or(library_b).map(|x| x.1).unwrap_or(home_tile))
-                    } else if matches!(role, SocialRole::Child) {
+                    DayPhase::Dusk => {
+                        if matches!(
+                            role,
+                            SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. }
+                        ) {
+                            carry = CarryKind::Torch;
+                            (
+                                TownTask::Feasting,
+                                town_hall_b
+                                    .map(|x| x.1)
+                                    .unwrap_or_else(&resolve_home_tile),
+                            )
+                        } else if matches!(role, SocialRole::Clergy { .. }) {
+                            carry = CarryKind::Scroll;
+                            (
+                                TownTask::Studying,
+                                temple_b
+                                    .or(library_b)
+                                    .map(|x| x.1)
+                                    .unwrap_or_else(&resolve_home_tile),
+                            )
+                        } else if matches!(role, SocialRole::Child) {
+                            (
+                                TownTask::Playing,
+                                pick_walkable_ring_tile_slice(
+                                    tiles, width, height, center, 2, day_salt,
+                                )
+                                .unwrap_or_else(&resolve_home_tile),
+                            )
+                        } else {
+                            (TownTask::Socializing, resolve_social_tile())
+                        }
+                    }
+                };
+
+                let (new_task, mut dest_tile) = if !under_siege && phase != DayPhase::Night {
+                    if thirst < 45 || hunger < 45 {
+                        if role.is_exempt_from_menial_labor() {
+                            (
+                                TownTask::Feasting,
+                                town_hall_b
+                                    .or(tavern_b)
+                                    .map(|x| x.1)
+                                    .unwrap_or_else(&resolve_home_tile),
+                            )
+                        } else if thirst < 45 {
+                            (TownTask::Idle, well_b.map(|x| x.1).unwrap_or(center))
+                        } else if let Some((_, gt)) = granary_b.or(market_b).or(tavern_b) {
+                            (TownTask::Socializing, gt)
+                        } else {
+                            (TownTask::Foraging, center)
+                        }
+                    } else if energy < 35 {
+                        (TownTask::Sleeping, resolve_home_tile())
+                    } else if company < 45 {
                         (
-                            TownTask::Playing,
-                            pick_walkable_ring_tile(world, center, 2, day_salt).unwrap_or(home_tile),
+                            TownTask::Socializing,
+                            tavern_b
+                                .or(town_hall_b)
+                                .map(|x| x.1)
+                                .unwrap_or_else(&resolve_social_tile),
                         )
                     } else {
-                        (TownTask::Socializing, social_tile)
+                        (new_task, dest_tile)
                     }
-                }
-            };
-
-            // Real Needs overrides (thirst < 45 -> Well; hunger < 45 -> Granary/Market/Campfire;
-            // energy < 35 -> Home Dwelling; company < 45 -> Tavern/Hall/Social!)
-            let (new_task, mut dest_tile) = if !under_siege && phase != DayPhase::Night {
-                if thirst < 45 {
-                    (TownTask::Foraging, well_b.map(|x| x.1).unwrap_or(center))
-                } else if hunger < 45 {
-                    (
-                        TownTask::Foraging,
-                        granary_b.or(market_b).map(|x| x.1).unwrap_or(center),
-                    )
-                } else if energy < 35 {
-                    (TownTask::Sleeping, home_tile)
-                } else if company < 45 {
-                    (TownTask::Socializing, tavern_b.or(town_hall_b).map(|x| x.1).unwrap_or(social_tile))
                 } else {
                     (new_task, dest_tile)
+                };
+
+                if under_siege
+                    && (dest_tile.0.abs_diff(center.0) > 3 || dest_tile.1.abs_diff(center.1) > 3)
+                {
+                    dest_tile = center;
                 }
-            } else {
-                (new_task, dest_tile)
-            };
+                let safe_tile = if dest_tile == cur_tile
+                    || is_walkable_tile_slice(tiles, width, height, dest_tile.0, dest_tile.1)
+                {
+                    dest_tile
+                } else if center_walkable {
+                    center
+                } else {
+                    cur_tile
+                };
 
-            if under_siege
-                && (dest_tile.0.abs_diff(center.0) > 3 || dest_tile.1.abs_diff(center.1) > 3)
-            {
-                dest_tile = center;
-            }
-            // Keep villager strictly on walkable land (zero water/wall standing!)
-            let safe_tile = if is_walkable_villager_tile(world, dest_tile.0, dest_tile.1) {
-                dest_tile
-            } else if is_walkable_villager_tile(world, center.0, center.1) {
-                center
-            } else {
-                cur_tile
-            };
-
-            // Zero-allocation O(1) greedy step per phase: NEVER teleport over a wall/obstacle!
-            // If blocked, stay at last walkable tile and set `walk_target = Some(safe_tile)` so
-            // `step_subtick_walking`'s BFS routes cleanly through Gatehouses.
-            let new_tile = if cur_tile == safe_tile {
-                safe_tile
-            } else {
-                let mut pos = cur_tile;
-                for _ in 0..2 {
-                    if pos == safe_tile {
-                        break;
+                let new_tile = if cur_tile == safe_tile {
+                    safe_tile
+                } else {
+                    let mut pos = cur_tile;
+                    let step_budget = if phase == DayPhase::Day { 3 } else { 2 };
+                    for _ in 0..step_budget {
+                        if pos == safe_tile {
+                            break;
+                        }
+                        let dx = (safe_tile.0 as i32 - pos.0 as i32).signum();
+                        let dy = (safe_tile.1 as i32 - pos.1 as i32).signum();
+                        let cand_x = ((pos.0 as i32 + dx) as u16, pos.1);
+                        let cand_y = (pos.0, (pos.1 as i32 + dy) as u16);
+                        if dx != 0
+                            && is_walkable_tile_slice(tiles, width, height, cand_x.0, cand_x.1)
+                        {
+                            pos = cand_x;
+                        } else if dy != 0
+                            && is_walkable_tile_slice(tiles, width, height, cand_y.0, cand_y.1)
+                        {
+                            pos = cand_y;
+                        } else {
+                            break;
+                        }
                     }
-                    let dx = (safe_tile.0 as i32 - pos.0 as i32).signum();
-                    let dy = (safe_tile.1 as i32 - pos.1 as i32).signum();
-                    let cand_x = ((pos.0 as i32 + dx) as u16, pos.1);
-                    let cand_y = (pos.0, (pos.1 as i32 + dy) as u16);
-                    if dx != 0 && is_walkable_villager_tile(world, cand_x.0, cand_x.1) {
-                        pos = cand_x;
-                    } else if dy != 0 && is_walkable_villager_tile(world, cand_y.0, cand_y.1) {
-                        pos = cand_y;
-                    } else {
-                        break;
-                    }
-                }
-                pos
-            };
+                    pos
+                };
 
-            let mut skill_tick = false;
-            if phase == DayPhase::Day && world.rng.chance_bp(140) {
-                skill_tick = true;
-            }
+                let train_bonus = occ_locked && daily_order == DailyOrder::TrainCraft;
+                let skill_tick = phase == DayPhase::Day
+                    && rng.chance_bp(if train_bonus { 1800 } else { 140 });
 
-            // Deterministic road wear recorded strictly inside authoritative `step_phase_villagers`
-            // (identical at 1x and 100x, never mutating hashed state inside visual subticks!).
-            if new_tile != cur_tile {
-                let tidx = world.tile_idx(new_tile.0, new_tile.1);
-                if tidx < world.road_wear.len() && world.road_wear[tidx] < 200 {
-                    let is_farm = world.tiles[tidx]
-                        .building
-                        .and_then(|bid| world.buildings.get(bid.index()))
-                        .is_some_and(|b| {
-                            matches!(b.kind, BuildingKind::FarmPlot | BuildingKind::Pasture)
-                        });
-                    if !is_farm && (world.clock.total_phases as usize + pid.0 as usize) % 3 == 0 {
-                        world.road_wear[tidx] = world.road_wear[tidx].saturating_add(1);
+                if new_tile != cur_tile && (total_phases as usize + pid.0 as usize).is_multiple_of(3) {
+                    let tidx = (new_tile.1 as usize) * w_usize + (new_tile.0 as usize);
+                    if tidx < rw_len && road_wear[tidx] < 200 {
+                        let is_farm = tiles[tidx]
+                            .building
+                            .and_then(|bid| buildings.get(bid.index()))
+                            .is_some_and(|b| {
+                                matches!(b.kind, BuildingKind::FarmPlot | BuildingKind::Pasture)
+                            });
+                        if !is_farm {
+                            road_wear[tidx] = road_wear[tidx].saturating_add(1);
+                        }
                     }
                 }
-            }
 
-            if let Some(p) = world.person_mut(pid) {
+                let far_from_home = cur_tile.0.abs_diff(center.0).max(cur_tile.1.abs_diff(center.1)) > 14;
+                let final_task = if far_from_home {
+                    TownTask::Idle
+                } else {
+                    new_task
+                };
                 p.prev_tile = cur_tile;
-                p.activity = ActivityMode::InTown { task: new_task };
+                p.activity = ActivityMode::InTown { task: final_task };
                 p.tile = new_tile;
                 p.walk_target = if new_tile == safe_tile {
                     None
                 } else {
                     Some(safe_tile)
                 };
-                p.walk_path.clear();
+                if !p.walk_path.is_empty() {
+                    p.walk_path.clear();
+                }
                 p.carrying = carry;
                 match phase {
                     DayPhase::Night => {
@@ -1892,11 +2481,11 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                         p.company = company.saturating_add(6).min(100);
                     }
                     DayPhase::Dawn | DayPhase::Day => {
-                        p.energy = energy.saturating_sub(8).max(20);
-                        p.company = company.saturating_sub(4).max(25);
+                        p.energy = energy.saturating_sub(16).max(20);
+                        p.company = company.saturating_sub(8).max(25);
                         if !under_siege {
-                            p.hunger = hunger.saturating_add(4).min(100);
-                            p.thirst = thirst.saturating_add(5).min(100);
+                            p.hunger = hunger.saturating_add(8).min(100);
+                            p.thirst = thirst.saturating_add(10).min(100);
                         }
                     }
                     DayPhase::Dusk => {
@@ -1926,7 +2515,8 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                                 p.skills.trading = p.skills.trading.saturating_add(1).min(100);
                             }
                             CraftKind::Scholar | CraftKind::Apothecary => {
-                                p.skills.scholarship = p.skills.scholarship.saturating_add(1).min(100);
+                                p.skills.scholarship =
+                                    p.skills.scholarship.saturating_add(1).min(100);
                             }
                             _ => {
                                 p.skills.crafting = p.skills.crafting.saturating_add(1).min(100);
@@ -1937,7 +2527,8 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                                 p.skills.combat = p.skills.combat.saturating_add(1).min(100);
                             }
                             CommonerWork::Sailor | CommonerWork::Fisher => {
-                                p.skills.exploration = p.skills.exploration.saturating_add(1).min(100);
+                                p.skills.exploration =
+                                    p.skills.exploration.saturating_add(1).min(100);
                             }
                             _ => {
                                 p.skills.farming = p.skills.farming.saturating_add(1).min(100);
@@ -1948,18 +2539,52 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                         }
                         _ => {}
                     }
+                    if train_bonus {
+                        if let Some(ref lp) = p.life_path {
+                            match lp.kind {
+                                crate::types::LifePathKind::CraftAndMerchant => {
+                                    p.skills.crafting =
+                                        p.skills.crafting.saturating_add(2).min(100);
+                                    p.skills.trading = p.skills.trading.saturating_add(2).min(100);
+                                }
+                                crate::types::LifePathKind::SwordAndAdventurer => {
+                                    p.skills.combat = p.skills.combat.saturating_add(2).min(100);
+                                    p.skills.leadership =
+                                        p.skills.leadership.saturating_add(1).min(100);
+                                }
+                                crate::types::LifePathKind::Shadow => {
+                                    p.skills.intrigue =
+                                        p.skills.intrigue.saturating_add(2).min(100);
+                                }
+                                crate::types::LifePathKind::Faith => {
+                                    p.skills.scholarship =
+                                        p.skills.scholarship.saturating_add(2).min(100);
+                                }
+                            }
+                        } else {
+                            p.skills.crafting = p.skills.crafting.saturating_add(1).min(100);
+                            p.skills.combat = p.skills.combat.saturating_add(1).min(100);
+                        }
+                    }
+                }
+
+                if do_discovery {
+                    discovery_hits.push((pid, new_tile));
                 }
             }
 
-            // Year-1 frontier terrain discovery Chronicles (short-circuits once all 8 discovered)
-            if do_discovery {
-                record_terrain_discovery(world, pid, new_tile);
+            #[allow(clippy::needless_range_loop)]
+            for i in 0..discovery_hits.len() {
+                let (d_pid, d_tile) = discovery_hits[i];
+                record_terrain_discovery(world, d_pid, d_tile);
+            }
+            #[allow(clippy::needless_range_loop)]
+            for i in 0..to_banish.len() {
+                let b_pid = to_banish[i];
+                crate::travel::banish_person(world, b_pid, town_id);
             }
         }
-        for b_pid in to_banish {
-            crate::travel::banish_person(world, b_pid, town_id);
-        }
-    }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2158,11 +2783,19 @@ pub fn compute_opinion_breakdown(
             });
         }
         (Some(fa), Some(fb)) if fa != fb => {
+            let syncretic = world.faith(fa).is_some_and(|f| f.syncretic_with.contains(&fb))
+                || world.faith(fb).is_some_and(|f| f.syncretic_with.contains(&fa));
             let tolerant = world.faith(fa).is_some_and(|f| {
                 f.doctrines
                     .contains(&crate::types::Doctrine::TolerantSyncretism)
             });
-            if !tolerant {
+            if syncretic {
+                modifiers.push(OpinionModifier {
+                    label: "Syncretic Concord".to_string(),
+                    value: 4,
+                    expires_year: None,
+                });
+            } else if !tolerant {
                 let zealous_pen = if fp.traits.contains(&Trait::Zealous) || fp.mind.zealous_vs_cynical > 35 {
                     -22
                 } else {
@@ -2528,6 +3161,20 @@ pub fn imprison_person(
     if !world.person(victim).is_some_and(|p| p.alive) {
         return Err("Cannot imprison a deceased person.".to_string());
     }
+    // Never allow a town or realm to imprison its own faith's Head of Faith!
+    let town_faith = world.town(captor_town).and_then(|t| t.faith_id);
+    let ruler_faith = world
+        .title(captor_realm)
+        .and_then(|t| t.holder)
+        .and_then(|h| world.person(h))
+        .and_then(|p| p.faith_id);
+    let is_own_hof = world.faiths.iter().any(|f| {
+        f.head_of_faith == Some(victim)
+            && (town_faith == Some(f.id) || ruler_faith == Some(f.id))
+    });
+    if is_own_hof {
+        return Err("Cannot imprison the Head of Faith of your own faith.".to_string());
+    }
     let tile = world.town(captor_town).map(|t| t.center).unwrap_or((1, 1));
 
     // Remove prisoner from armies, factions, and active schemes
@@ -2772,48 +3419,9 @@ pub fn add_memory_dedup(
 // Atomic Death Cleanup, Epitaphs, Succession & Handoff
 // ============================================================================
 
-/// Generates a 2-line historical Epitaph for `person_id`.
+/// Generates a rich multi-sentence historical Biography & Epitaph via `chronicle::generate_epitaph` (`E-11`).
 pub fn generate_epitaph(world: &SimWorld, person_id: PersonId, cause: DeathCause) -> String {
-    let name = world.full_name(person_id);
-    let Some(p) = world.person(person_id) else {
-        return format!("{} {}.", name, cause.label());
-    };
-    let role_line = if let Some(pt) = crate::titles::primary_title(world, person_id) {
-        let title_str = crate::titles::displayed_ruler_title(world, pt);
-        let realm_name = world
-            .title(pt)
-            .map(|t| t.name.clone())
-            .unwrap_or_default();
-        format!("{} {} of {}, lived {} years", title_str, name, realm_name, p.age)
-    } else {
-        match p.role {
-            SocialRole::Clergy { is_head: true, .. } => {
-                format!("Head of Faith {}, shepherd of souls for {} years", name, p.age)
-            }
-            SocialRole::Clergy { .. } => {
-                format!("Devoted cleric {}, remembered after {} years", name, p.age)
-            }
-            SocialRole::LandedNoble { .. } => {
-                format!("Noble {}, bearer of house honour for {} years", name, p.age)
-            }
-            SocialRole::Burgher { craft, .. } => {
-                format!("Master {} {}, pillar of craft for {} years", craft.label(), name, p.age)
-            }
-            _ => format!("{}, soul of the realm for {} years", name, p.age),
-        }
-    };
-    let trait_desc = p
-        .traits
-        .first()
-        .map(|t| t.label().to_lowercase())
-        .unwrap_or_else(|| "steadfast".to_string());
-    format!(
-        "{}.\nKnown as {} in life, and {} in Year {}.",
-        role_line,
-        trait_desc,
-        cause.label(),
-        world.clock.year
-    )
+    crate::chronicle::generate_epitaph(world, person_id, cause)
 }
 
 /// Atomic death cleanup: marks `person_id` dead, strips them from ALL armies, prisons, factions,
@@ -2869,14 +3477,60 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
             }
         }
     }
+    // Apprentice Craft Lineage Inheritance (`E-3`): if a Burgher master dies without a living adult child,
+    // their senior workshop apprentice inherits the workshop and rises to Master rank!
+    let deceased_craft = match snapshot.role {
+        SocialRole::Burgher { craft, .. } => Some(craft),
+        _ => None,
+    };
+    let has_adult_child = snapshot
+        .children
+        .iter()
+        .any(|&c| c != person_id && world.person(c).is_some_and(|cp| cp.alive && cp.age >= 16));
+    let mut apprentice_successions: Vec<(crate::id::PropertyId, TownId, BuildingKind, PersonId)> =
+        Vec::new();
+    if deceased_craft.is_some() && !has_adult_child {
+        for prop in &world.properties {
+            if prop.owner_id == Some(person_id)
+                && matches!(
+                    prop.kind,
+                    BuildingKind::Smithy
+                        | BuildingKind::Weaver
+                        | BuildingKind::Windmill
+                        | BuildingKind::Kiln
+                        | BuildingKind::Tavern
+                        | BuildingKind::Market
+                        | BuildingKind::Apothecary
+                )
+            {
+                if let Some(&app_id) = prop.apprentices.iter().find(|&&aid| {
+                    aid != person_id
+                        && world.person(aid).is_some_and(|ap| {
+                            ap.alive && ap.age >= 16 && !ap.role.is_exempt_from_menial_labor()
+                        })
+                }) {
+                    apprentice_successions.push((prop.id, prop.town_id, prop.kind, app_id));
+                }
+            }
+        }
+    }
+
     let mut inherited_props = Vec::new();
     for prop in &mut world.properties {
         prop.tenants.retain(|&id| id != person_id);
         prop.apprentices.retain(|&id| id != person_id);
         if prop.owner_id == Some(person_id) {
-            prop.owner_id = personal_heir;
-            if personal_heir.is_some() {
-                inherited_props.push(prop.id);
+            if let Some(&(_, _, _, app_id)) = apprentice_successions
+                .iter()
+                .find(|&&(prid, _, _, _)| prid == prop.id)
+            {
+                prop.owner_id = Some(app_id);
+                prop.apprentices.retain(|&id| id != app_id);
+            } else {
+                prop.owner_id = personal_heir;
+                if personal_heir.is_some() {
+                    inherited_props.push(prop.id);
+                }
             }
         }
     }
@@ -2887,6 +3541,58 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
                     hp.owned_properties.push(pr_id);
                 }
             }
+        }
+    }
+    if let Some(craft) = deceased_craft {
+        for (pr_id, ptown, bkind, app_id) in apprentice_successions {
+            // Pay a small conserved guild charter fee (up to 10g) to the local guild or town treasury
+            let fee_paid = world
+                .person_mut(app_id)
+                .map(|ap| {
+                    let fee = 10u32.min(ap.wealth / 3);
+                    ap.wealth -= fee;
+                    if !ap.owned_properties.contains(&pr_id) {
+                        ap.owned_properties.push(pr_id);
+                    }
+                    if !ap.occupation_locked {
+                        ap.role = SocialRole::Burgher {
+                            craft,
+                            rank: BurgherRank::Master,
+                        };
+                    }
+                    ap.prestige += 25;
+                    fee
+                })
+                .unwrap_or(0);
+            if fee_paid > 0 {
+                if let Some(g) = world.guilds.iter_mut().find(|g| g.chapters.contains(&ptown)) {
+                    g.treasury = g.treasury.saturating_add(fee_paid);
+                    g.members.insert(app_id);
+                } else if let Some(tw) = world.town_mut(ptown) {
+                    tw.treasury = tw.treasury.saturating_add(fee_paid);
+                }
+            }
+            add_memory_dedup(
+                world,
+                app_id,
+                format!("inherited_workshop_{}", pr_id.0),
+                format!("Inherited {}'s {} workshop as Master.", deceased_name, bkind.label().to_lowercase()),
+                Some(person_id),
+            );
+            let aname = world.full_name(app_id);
+            let tname = world.town(ptown).map(|t| t.name.clone()).unwrap_or_default();
+            let tile = world.town(ptown).map(|t| t.center);
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Economy,
+                false,
+                format!("Apprentice {} inherited {}'s {} in {}", aname, deceased_name, bkind.label(), tname),
+                "Craft lineage continued as the senior apprentice rose to Master.".to_string(),
+                Some(ptown),
+                tile,
+                vec![app_id, person_id],
+                None,
+            );
         }
     }
 
@@ -2973,17 +3679,27 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
             title.regent = None;
         }
     }
-    for army in &mut world.armies {
+    let army_start = world.first_active_army.min(world.armies.len());
+    for army in &mut world.armies[army_start..] {
+        if !army.active {
+            continue;
+        }
         army.soldiers.retain(|&id| id != person_id);
         if army.commander == Some(person_id) {
             army.commander = army.soldiers.first().copied();
         }
     }
-    for ship in &mut world.ships {
+    let ship_start = world.first_active_ship.min(world.ships.len());
+    for ship in &mut world.ships[ship_start..] {
+        if !ship.active {
+            continue;
+        }
         if ship.captain_id == Some(person_id) {
             ship.captain_id = None;
         }
-        ship.carrying_settlers.retain(|&id| id != person_id);
+        if !ship.carrying_settlers.is_empty() {
+            ship.carrying_settlers.retain(|&id| id != person_id);
+        }
     }
     for caravan in &mut world.caravans {
         if caravan.merchant_id == Some(person_id) {
@@ -3002,7 +3718,11 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
             order.grandmaster = order.members.iter().next().copied();
         }
     }
-    for camp in &mut world.camps {
+    let camp_start = world.first_active_camp.min(world.camps.len());
+    for camp in &mut world.camps[camp_start..] {
+        if !camp.active {
+            continue;
+        }
         camp.members.retain(|&id| id != person_id);
         if camp.leader_id == person_id {
             if let Some(&next_l) = camp.members.first() {
@@ -3012,7 +3732,11 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
             }
         }
     }
-    for faction in &mut world.factions {
+    let fac_start = world.first_active_faction.min(world.factions.len());
+    for faction in &mut world.factions[fac_start..] {
+        if !faction.active {
+            continue;
+        }
         if faction.claimant_id == Some(person_id) {
             faction.active = false;
         }
@@ -3020,7 +3744,11 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
             faction.active = false; // Re-evaluated or disbanded cleanly
         }
     }
-    for scheme in &mut world.schemes {
+    let scheme_start = world.first_active_scheme.min(world.schemes.len());
+    for scheme in &mut world.schemes[scheme_start..] {
+        if !scheme.active {
+            continue;
+        }
         scheme.agents.remove(&person_id);
         if scheme.owner_id == person_id || scheme.target_id == person_id {
             scheme.active = false;
@@ -3054,7 +3782,13 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
             let next_hof = world
                 .people
                 .iter()
-                .filter(|p| p.alive && p.age >= 18 && p.faith_id == Some(fid) && p.id != person_id)
+                .filter(|p| {
+                    p.alive
+                        && p.age >= 18
+                        && p.faith_id == Some(fid)
+                        && p.id != person_id
+                        && !matches!(p.activity, ActivityMode::Imprisoned { .. })
+                })
                 .max_by_key(|p| {
                     (
                         matches!(p.role, SocialRole::Clergy { .. }),
@@ -3092,17 +3826,15 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
             );
         }
     }
-    for parent_opt in [snapshot.father, snapshot.mother] {
-        if let Some(par) = parent_opt {
-            if world.person(par).is_some_and(|p| p.alive) {
-                add_memory_dedup(
-                    world,
-                    par,
-                    format!("mourned_child_{}", person_id.0),
-                    format!("Mourned my child {} who {}.", deceased_name, cause.label()),
-                    Some(person_id),
-                );
-            }
+    for par in [snapshot.father, snapshot.mother].into_iter().flatten() {
+        if world.person(par).is_some_and(|p| p.alive) {
+            add_memory_dedup(
+                world,
+                par,
+                format!("mourned_child_{}", person_id.0),
+                format!("Mourned my child {} who {}.", deceased_name, cause.label()),
+                Some(person_id),
+            );
         }
     }
 
@@ -3206,8 +3938,9 @@ fn pick_personal_heir(
             return Some(sp);
         }
     }
+    let p_start = world.first_alive_person.min(world.people.len());
     world
-        .people
+        .people[p_start..]
         .iter()
         .filter(|p| p.alive && p.house_id == snap.house_id && p.id != deceased_id)
         .max_by_key(|p| (p.age >= 16, p.prestige, p.age, std::cmp::Reverse(p.id.0)))
@@ -3227,25 +3960,75 @@ fn pick_personal_heir(
 pub fn step_year_people(world: &mut SimWorld) {
     let year = world.clock.year;
     let people_len = world.people.len();
+    let start_idx = world.first_alive_person.min(people_len);
 
-    for idx in 0..people_len {
-        if !world.people[idx].alive {
+    // Pre-index sitting rulers once per year (O(titles), not O(people * titles)!)
+    let sitting_rulers: BTreeSet<PersonId> = world
+        .titles
+        .iter()
+        .filter(|t| t.dissolved_year.is_none())
+        .filter_map(|t| t.holder)
+        .collect();
+
+    for idx in start_idx..people_len {
+        let (
+            alive,
+            age,
+            role,
+            guardian,
+            father,
+            house_id,
+            home_town,
+            faith_id,
+            skills,
+            wealth,
+            prestige,
+            occ_locked,
+            imprisoned,
+            has_owned_props,
+            has_confidant,
+            has_artifacts,
+            stress_cur,
+        ) = {
+            let p = &mut world.people[idx];
+            if !p.alive {
+                continue;
+            }
+            // 1. Prune expired opinion modifiers in-place (zero clone!)
+            if !p.opinion_modifiers.is_empty() {
+                for mods in p.opinion_modifiers.values_mut() {
+                    mods.retain(|m| m.expires_year.is_none_or(|exp| exp > year));
+                }
+                p.opinion_modifiers.retain(|_, v| !v.is_empty());
+            }
+            (
+                p.alive,
+                p.age,
+                p.role,
+                p.guardian,
+                p.father,
+                p.house_id,
+                p.home_town,
+                p.faith_id,
+                p.skills,
+                p.wealth,
+                p.prestige,
+                p.occupation_locked,
+                matches!(p.activity, ActivityMode::Imprisoned { .. }),
+                !p.owned_properties.is_empty(),
+                p.coping_traits.contains(&CopingTrait::Confidant),
+                !p.artifacts.is_empty(),
+                p.stress,
+            )
+        };
+        if !alive {
             continue;
         }
         let pid = PersonId(idx as u32);
-        let p_snap = world.people[idx].clone();
-
-        // 1. Prune expired opinion modifiers
-        if let Some(p) = world.person_mut(pid) {
-            for mods in p.opinion_modifiers.values_mut() {
-                mods.retain(|m| m.expires_year.is_none_or(|exp| exp > year));
-            }
-            p.opinion_modifiers.retain(|_, v| !v.is_empty());
-        }
 
         // 2. Coming of age at 16: graduate from Child & release Hostage/Ward bond
-        if p_snap.age >= 16 && matches!(p_snap.role, SocialRole::Child) {
-            if let Some(g) = p_snap.guardian {
+        if age >= 16 && matches!(role, SocialRole::Child) {
+            if let Some(g) = guardian {
                 if let Some(gp) = world.person_mut(g) {
                     gp.wards.retain(|&w| w != pid);
                 }
@@ -3254,18 +4037,107 @@ pub fn step_year_people(world: &mut SimWorld) {
                 p.guardian = None;
                 p.is_diplomatic_hostage_of = None;
             }
+            let mother = world.person(pid).and_then(|p| p.mother);
+            let noble_parent = father
+                .filter(|&f| {
+                    world.person(f).is_some_and(|fp| {
+                        matches!(fp.role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. })
+                    })
+                })
+                .or_else(|| {
+                    mother.filter(|&m| {
+                        world.person(m).is_some_and(|mp| {
+                            matches!(mp.role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. })
+                        })
+                    })
+                });
+            let owns_noble_estate = has_owned_props
+                && world.person(pid).is_some_and(|p| {
+                    p.owned_properties.iter().any(|&prid| {
+                        world
+                            .properties
+                            .get(prid.index())
+                            .is_some_and(|pr| pr.is_noble_estate)
+                    })
+                });
+            let is_primary_noble_heir = noble_parent.is_some_and(|par| {
+                world.person(par).is_some_and(|pp| {
+                    let parent_landed = matches!(pp.role, SocialRole::Ruler { .. })
+                        || pp.owned_properties.iter().any(|&prid| {
+                            world
+                                .properties
+                                .get(prid.index())
+                                .is_some_and(|pr| pr.is_noble_estate)
+                        });
+                    if !parent_landed {
+                        return false;
+                    }
+                    let eldest = pp
+                        .children
+                        .iter()
+                        .copied()
+                        .filter(|&c| world.person(c).is_some_and(|cp| cp.alive && !cp.is_bastard))
+                        .max_by_key(|&c| (world.person(c).map(|cp| cp.age).unwrap_or(0), std::cmp::Reverse(c.0)));
+                    eldest == Some(pid)
+                })
+            });
+
             let new_role = if let Some(pt) = crate::titles::primary_title(world, pid) {
                 SocialRole::Ruler { primary_title: pt }
-            } else if p_snap.father.is_some_and(|f| {
-                world.person(f).is_some_and(|fp| {
-                    matches!(fp.role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. })
-                })
-            }) || !p_snap.owned_properties.is_empty()
-            {
-                SocialRole::LandedNoble {
-                    house: p_snap.house_id,
+            } else if is_primary_noble_heir || owns_noble_estate {
+                SocialRole::LandedNoble { house: house_id }
+            } else if noble_parent.is_some() {
+                // Younger noble scions serve as knights/gentry, clergy, or scholars/merchants (NEVER idle bloat!)
+                if let Some(fid) = faith_id.filter(|_| skills.scholarship >= 28 || world.rng.chance_pct(20)) {
+                    SocialRole::Clergy {
+                        faith: fid,
+                        is_head: false,
+                    }
+                } else if skills.trading >= 28 || skills.scholarship >= 26 {
+                    let craft = if skills.scholarship >= skills.trading {
+                        CraftKind::Scholar
+                    } else {
+                        CraftKind::Merchant
+                    };
+                    SocialRole::Burgher {
+                        craft,
+                        rank: BurgherRank::Journeyman,
+                    }
+                } else {
+                    SocialRole::ImpoverishedGentry { house: house_id }
                 }
-            } else if p_snap.skills.crafting >= 30 || p_snap.skills.trading >= 30 {
+            } else if skills.scholarship >= 28
+                && world.town(home_town).is_some_and(|t| {
+                    let has_lib = t.buildings.iter().any(|bid| {
+                        world
+                            .buildings
+                            .get(bid.index())
+                            .is_some_and(|b| b.kind == BuildingKind::Library)
+                    });
+                    let scholar_cnt = t
+                        .residents
+                        .iter()
+                        .filter(|&&rid| {
+                            world.person(rid).is_some_and(|rp| {
+                                rp.alive
+                                    && matches!(
+                                        rp.role,
+                                        SocialRole::Burgher {
+                                            craft: CraftKind::Scholar,
+                                            ..
+                                        }
+                                    )
+                            })
+                        })
+                        .count();
+                    has_lib && scholar_cnt < 4
+                })
+            {
+                SocialRole::Burgher {
+                    craft: CraftKind::Scholar,
+                    rank: BurgherRank::Apprentice,
+                }
+            } else if skills.crafting >= 34 || skills.trading >= 34 {
                 let craft = match world.rng.gen_range_usize(4) {
                     0 => CraftKind::Blacksmith,
                     1 => CraftKind::Merchant,
@@ -3278,7 +4150,7 @@ pub fn step_year_people(world: &mut SimWorld) {
                 }
             } else {
                 let work = if world
-                    .town(p_snap.home_town)
+                    .town(home_town)
                     .is_some_and(|t| t.has_fishing_water)
                     && world.rng.chance_pct(25)
                 {
@@ -3292,70 +4164,79 @@ pub fn step_year_people(world: &mut SimWorld) {
         }
 
         // 3. Ward / Apprentice / Diplomatic Hostage mentoring (`age 8..=15`)
-        if (8..=15).contains(&p_snap.age) {
-            if let Some(gid) = p_snap.guardian {
-                if let Some(gp) = world.person(gid).cloned() {
-                    if gp.alive {
-                        let assimilate = p_snap.age >= 12 && world.rng.chance_pct(28);
-                        let convert = p_snap.age >= 12
-                            && gp.faith_id.is_some()
-                            && gp.faith_id != p_snap.faith_id
-                            && (gp.mind.zealous_vs_cynical > 15 || world.rng.chance_pct(22));
+        if (8..=15).contains(&age) {
+            if let Some(gid) = guardian {
+                if let Some((g_alive, g_mind, g_skills, g_culture, g_faith)) =
+                    world.person(gid).map(|gp| {
+                        (gp.alive, gp.mind, gp.skills, gp.culture_id, gp.faith_id)
+                    })
+                {
+                    if g_alive {
+                        let assimilate = age >= 12 && world.rng.chance_pct(28);
+                        let convert = age >= 12
+                            && g_faith.is_some()
+                            && g_faith != faith_id
+                            && (g_mind.zealous_vs_cynical > 15 || world.rng.chance_pct(22));
                         if let Some(cp) = world.person_mut(pid) {
-                            cp.mind.brave_vs_cautious = nudge_axis(cp.mind.brave_vs_cautious, gp.mind.brave_vs_cautious);
-                            cp.mind.compassionate_vs_cruel = nudge_axis(cp.mind.compassionate_vs_cruel, gp.mind.compassionate_vs_cruel);
-                            cp.mind.zealous_vs_cynical = nudge_axis(cp.mind.zealous_vs_cynical, gp.mind.zealous_vs_cynical);
-                            cp.mind.just_vs_arbitrary = nudge_axis(cp.mind.just_vs_arbitrary, gp.mind.just_vs_arbitrary);
-                            cp.mind.ambitious_vs_content = nudge_axis(cp.mind.ambitious_vs_content, gp.mind.ambitious_vs_content);
+                            cp.mind.brave_vs_cautious =
+                                nudge_axis(cp.mind.brave_vs_cautious, g_mind.brave_vs_cautious);
+                            cp.mind.compassionate_vs_cruel = nudge_axis(
+                                cp.mind.compassionate_vs_cruel,
+                                g_mind.compassionate_vs_cruel,
+                            );
+                            cp.mind.zealous_vs_cynical =
+                                nudge_axis(cp.mind.zealous_vs_cynical, g_mind.zealous_vs_cynical);
+                            cp.mind.just_vs_arbitrary =
+                                nudge_axis(cp.mind.just_vs_arbitrary, g_mind.just_vs_arbitrary);
+                            cp.mind.ambitious_vs_content = nudge_axis(
+                                cp.mind.ambitious_vs_content,
+                                g_mind.ambitious_vs_content,
+                            );
                             cp.traits = derive_traits_from_mind(&cp.mind);
-                            // Transfer guardian's top strengths
-                            if gp.skills.combat >= 40 {
+                            if g_skills.combat >= 40 {
                                 cp.skills.combat = cp.skills.combat.saturating_add(4).min(80);
                             }
-                            if gp.skills.diplomacy >= 40 {
+                            if g_skills.diplomacy >= 40 {
                                 cp.skills.diplomacy = cp.skills.diplomacy.saturating_add(4).min(80);
                             }
-                            if gp.skills.leadership >= 40 {
-                                cp.skills.leadership = cp.skills.leadership.saturating_add(4).min(80);
+                            if g_skills.leadership >= 40 {
+                                cp.skills.leadership =
+                                    cp.skills.leadership.saturating_add(4).min(80);
                             }
-                            if gp.skills.intrigue >= 40 {
+                            if g_skills.intrigue >= 40 {
                                 cp.skills.intrigue = cp.skills.intrigue.saturating_add(4).min(80);
                             }
-                            if gp.skills.scholarship >= 40 {
-                                cp.skills.scholarship = cp.skills.scholarship.saturating_add(4).min(80);
+                            if g_skills.scholarship >= 40 {
+                                cp.skills.scholarship =
+                                    cp.skills.scholarship.saturating_add(4).min(80);
                             }
                             if assimilate {
-                                cp.culture_id = gp.culture_id;
+                                cp.culture_id = g_culture;
                             }
                             if convert {
-                                cp.faith_id = gp.faith_id;
+                                cp.faith_id = g_faith;
                             }
                         }
                     }
                 }
-            } else if matches!(p_snap.role, SocialRole::Child) && world.rng.chance_pct(20) {
-                // Organically assign an available adult guardian/master in the same town
-                let town_id = p_snap.home_town;
-                let potential = world.town(town_id).and_then(|tw| {
-                    tw.residents
-                        .iter()
-                        .copied()
-                        .find(|&rid| {
-                            rid != pid
-                                && world.person(rid).is_some_and(|rp| {
-                                    rp.alive
-                                        && rp.age >= 22
-                                        && rp.wards.len() < 2
-                                        && !is_imprisoned(world, rid)
-                                        && (rp.house_id == p_snap.house_id
-                                            || matches!(
-                                                rp.role,
-                                                SocialRole::Burgher { .. }
-                                                    | SocialRole::Clergy { .. }
-                                                    | SocialRole::LandedNoble { .. }
-                                            ))
-                                })
-                        })
+            } else if matches!(role, SocialRole::Child) && world.rng.chance_pct(20) {
+                let potential = world.town(home_town).and_then(|tw| {
+                    tw.residents.iter().copied().find(|&rid| {
+                        rid != pid
+                            && world.person(rid).is_some_and(|rp| {
+                                rp.alive
+                                    && rp.age >= 22
+                                    && rp.wards.len() < 2
+                                    && !matches!(rp.activity, ActivityMode::Imprisoned { .. })
+                                    && (rp.house_id == house_id
+                                        || matches!(
+                                            rp.role,
+                                            SocialRole::Burgher { .. }
+                                                | SocialRole::Clergy { .. }
+                                                | SocialRole::LandedNoble { .. }
+                                        ))
+                            })
+                    })
                 });
                 if let Some(g) = potential {
                     let _ = assign_ward(world, pid, g, None);
@@ -3365,21 +4246,23 @@ pub fn step_year_people(world: &mut SimWorld) {
 
         // 4. Annual Stress drift from artifacts, Mythic Sites, and natural calm recovery
         let mut stress_delta: i16 = -5;
-        if p_snap.coping_traits.contains(&CopingTrait::Confidant) {
+        if has_confidant {
             stress_delta -= 4;
         }
-        for &aid in &p_snap.artifacts {
-            if let Some(art) = world.artifacts.get(aid.index()) {
-                match art.kind {
-                    ArtifactKind::BladeOfMurmurs => stress_delta += 4,
-                    ArtifactKind::CrownOfTheSunlessKing => stress_delta += 5,
-                    ArtifactKind::TomeOfUnmaking => stress_delta += 6,
-                    _ => {}
+        if has_artifacts {
+            for &aid in &world.people[idx].artifacts {
+                if let Some(art) = world.artifacts.get(aid.index()) {
+                    match art.kind {
+                        ArtifactKind::BladeOfMurmurs => stress_delta += 4,
+                        ArtifactKind::CrownOfTheSunlessKing => stress_delta += 5,
+                        ArtifactKind::TomeOfUnmaking => stress_delta += 6,
+                        _ => {}
+                    }
                 }
             }
         }
-        if crate::titles::is_sitting_ruler(world, pid) {
-            if let Some(site_id) = world.town(p_snap.home_town).and_then(|tw| tw.mythic_site) {
+        if sitting_rulers.contains(&pid) {
+            if let Some(site_id) = world.town(home_town).and_then(|tw| tw.mythic_site) {
                 if let Some(site) = world.mythic_sites.get(site_id.index()) {
                     if site.kind == SiteKind::SunlessBarrow {
                         stress_delta += 3;
@@ -3389,13 +4272,50 @@ pub fn step_year_people(world: &mut SimWorld) {
                 }
             }
         }
-        if stress_delta != 0 {
+        if stress_delta != 0 && (stress_cur > 0 || stress_delta > 0) {
             add_stress(world, pid, stress_delta, "the weight of office and artifacts");
         }
 
+        // 4b. Resident Scholars physically advance their home town's active tech research!
+        if !imprisoned
+            && matches!(
+                role,
+                SocialRole::Burgher {
+                    craft: CraftKind::Scholar,
+                    ..
+                }
+            )
+        {
+            let has_lib = world.town(home_town).is_some_and(|t| {
+                t.alive
+                    && t.under_siege.is_none()
+                    && t.buildings.iter().any(|bid| {
+                        world
+                            .buildings
+                            .get(bid.index())
+                            .is_some_and(|b| b.kind == BuildingKind::Library)
+                    })
+            });
+            let gain: u16 = if has_lib { 55 } else { 25 };
+            if let Some(tw) = world.town_mut(home_town) {
+                if tw.alive && tw.under_siege.is_none() {
+                    let target = tw.active_research_focus.or_else(|| {
+                        crate::types::TechId::ALL
+                            .iter()
+                            .copied()
+                            .find(|tech| !tw.known_techs.contains(tech) && tech.era() <= tw.era)
+                    });
+                    if let Some(tech) = target {
+                        let entry = tw.tech_progress.entry(tech).or_insert(0);
+                        *entry = (*entry).saturating_add(gain).min(tech.cost());
+                    }
+                }
+            }
+        }
+
         // 5. Rags-to-Nobility Social Mobility Ladder (skip if player occupation_locked)
-        if !p_snap.occupation_locked && p_snap.age >= 18 && !is_imprisoned(world, pid) {
-            step_social_mobility_ladder(world, pid, &p_snap);
+        if !occ_locked && age >= 18 && !imprisoned {
+            step_social_mobility_ladder(world, pid, role, skills, wealth, prestige, home_town);
         }
     }
 
@@ -3415,12 +4335,51 @@ fn nudge_axis(cur: i8, target: i8) -> i8 {
 fn step_social_mobility_ladder(
     world: &mut SimWorld,
     pid: PersonId,
-    snap: &crate::types::Person,
+    role: SocialRole,
+    skills: crate::types::Skills,
+    wealth: u32,
+    prestige: i32,
+    home_town: TownId,
 ) {
-    match snap.role {
+    match role {
         SocialRole::Commoner { .. } => {
-            if (snap.skills.crafting >= 45 || snap.skills.trading >= 45) && snap.wealth >= 35 {
-                let craft = if snap.skills.trading >= snap.skills.crafting {
+            // Preserve a real working base (>= 45% of living adults) so cities always have farmers & laborers
+            let (adults, commoners) = world
+                .town(home_town)
+                .map(|t| {
+                    let mut a = 0usize;
+                    let mut c = 0usize;
+                    for &rid in &t.residents {
+                        if let Some(rp) = world.person(rid) {
+                            if rp.alive && rp.age >= 16 {
+                                a += 1;
+                                if matches!(rp.role, SocialRole::Commoner { .. }) {
+                                    c += 1;
+                                }
+                            }
+                        }
+                    }
+                    (a, c)
+                })
+                .unwrap_or((0, 0));
+            let has_lib = world.town(home_town).is_some_and(|t| {
+                t.buildings.iter().any(|bid| {
+                    world
+                        .buildings
+                        .get(bid.index())
+                        .is_some_and(|b| b.kind == BuildingKind::Library)
+                })
+            });
+            let workforce_ok = adults < 8 || commoners * 100 >= adults * 48;
+            if workforce_ok
+                && (skills.crafting >= 48
+                    || skills.trading >= 48
+                    || (has_lib && skills.scholarship >= 44))
+                && wealth >= 45
+            {
+                let craft = if has_lib && skills.scholarship >= skills.trading && skills.scholarship >= skills.crafting {
+                    CraftKind::Scholar
+                } else if skills.trading >= skills.crafting {
                     CraftKind::Merchant
                 } else {
                     CraftKind::Blacksmith
@@ -3435,7 +4394,9 @@ fn step_social_mobility_ladder(
             }
         }
         SocialRole::Burgher { craft, rank } => match rank {
-            BurgherRank::Apprentice if snap.skills.crafting >= 35 || snap.skills.trading >= 35 => {
+            BurgherRank::Apprentice
+                if skills.crafting >= 35 || skills.trading >= 35 || skills.scholarship >= 35 =>
+            {
                 if let Some(p) = world.person_mut(pid) {
                     p.role = SocialRole::Burgher {
                         craft,
@@ -3444,10 +4405,10 @@ fn step_social_mobility_ladder(
                 }
                 let name = world.full_name(pid);
                 let tname = world
-                    .town(snap.home_town)
+                    .town(home_town)
                     .map(|t| t.name.clone())
                     .unwrap_or_default();
-                let tile = world.town(snap.home_town).map(|t| t.center);
+                let tile = world.town(home_town).map(|t| t.center);
                 crate::chronicle::log_chronicle(
                     world,
                     ChronicleCategory::Economy,
@@ -3459,14 +4420,15 @@ fn step_social_mobility_ladder(
                         tname
                     ),
                     "Completed guild training and entered full journeyman trade.".to_string(),
-                    Some(snap.home_town),
+                    Some(home_town),
                     tile,
                     vec![pid],
                     None,
                 );
             }
             BurgherRank::Journeyman
-                if (snap.skills.crafting >= 62 || snap.skills.trading >= 62) && snap.wealth >= 85 =>
+                if (skills.crafting >= 62 || skills.trading >= 62 || skills.scholarship >= 62)
+                    && wealth >= 85 =>
             {
                 if let Some(p) = world.person_mut(pid) {
                     p.role = SocialRole::Burgher {
@@ -3476,14 +4438,11 @@ fn step_social_mobility_ladder(
                     p.prestige += 30;
                 }
             }
-            BurgherRank::Master | BurgherRank::Guildmaster
-                if snap.wealth >= 220 && snap.prestige >= 55 =>
-            {
-                // Acquire an unowned property/estate in town if available
+            BurgherRank::Master | BurgherRank::Guildmaster if wealth >= 220 && prestige >= 55 => {
                 let free_prop = world
                     .properties
                     .iter()
-                    .find(|pr| pr.town_id == snap.home_town && pr.owner_id.is_none())
+                    .find(|pr| pr.town_id == home_town && pr.owner_id.is_none())
                     .map(|pr| pr.id);
                 if let Some(pr_id) = free_prop {
                     if let Some(pr) = world.properties.get_mut(pr_id.index()) {
@@ -3503,8 +4462,36 @@ fn step_social_mobility_ladder(
                     }
                 }
             }
-            BurgherRank::Patrician if snap.wealth >= 340 && snap.prestige >= 110 => {
-                ennoble_commoner_founder(world, pid, snap.home_town);
+            BurgherRank::Patrician if wealth >= 650 && prestige >= 200 => {
+                // Strict medieval aristocracy cap: nobles <= 10% of living town pop (min 2) + 200g royal patent fee
+                let (pop, nobles) = world
+                    .town(home_town)
+                    .map(|t| {
+                        let mut p_cnt = 0usize;
+                        let mut n_cnt = 0usize;
+                        for &rid in &t.residents {
+                            if let Some(rp) = world.person(rid) {
+                                if rp.alive {
+                                    p_cnt += 1;
+                                    if matches!(
+                                        rp.role,
+                                        SocialRole::LandedNoble { .. } | SocialRole::Ruler { .. }
+                                    ) {
+                                        n_cnt += 1;
+                                    }
+                                }
+                            }
+                        }
+                        (p_cnt, n_cnt)
+                    })
+                    .unwrap_or((0, 99));
+                let noble_cap = (pop / 10).max(2);
+                if nobles < noble_cap {
+                    let paid = crate::economy::transfer_person_town_gold(world, pid, home_town, 200, true);
+                    if paid >= 150 {
+                        ennoble_commoner_founder(world, pid, home_town);
+                    }
+                }
             }
             _ => {}
         },
@@ -3645,6 +4632,7 @@ pub fn walk_person_to_tile(
                 sponsor_id: None,
                 returning_home: false,
                 path: Vec::new(),
+                discovered_towns: Vec::new(),
             },
         };
     }
@@ -3775,6 +4763,7 @@ pub fn sponsor_delve(
                 sponsor_id: Some(patron),
                 returning_home: false,
                 path: Vec::new(),
+                discovered_towns: Vec::new(),
             },
         };
     }
