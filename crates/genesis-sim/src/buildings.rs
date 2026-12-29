@@ -258,6 +258,7 @@ pub fn queue_scaffold(
     });
     if let Some(t) = world.town_mut(town_id) {
         t.scaffolds.push(sid);
+        t.buildings_rev = t.buildings_rev.wrapping_add(1);
     }
     Ok(sid)
 }
@@ -330,13 +331,24 @@ pub fn build_wooden_pier_immediate(world: &mut SimWorld, town_id: TownId) -> Opt
     });
     let wt = world.tile_mut(tile.0, tile.1);
     wt.building = Some(bid);
+    let mut cleared_wall = false;
     if wt.wall != WallKind::None {
         wt.wall = WallKind::None;
         wt.wall_owner_town = None;
+        cleared_wall = true;
     }
+    let mut reseal_wall_stone: Option<bool> = None;
     if let Some(t) = world.town_mut(town_id) {
         t.buildings.push(bid);
         t.dock_tier = t.dock_tier.max(1);
+        t.wall_tiles.retain(|&wpos| wpos != tile);
+        t.buildings_rev = t.buildings_rev.wrapping_add(1);
+        if cleared_wall && t.wall_tier > 0 {
+            reseal_wall_stone = Some(t.wall_tier >= 2);
+        }
+    }
+    if let Some(stone) = reseal_wall_stone {
+        apply_wall_ring(world, town_id, stone);
     }
     Some(bid)
 }
@@ -420,6 +432,7 @@ pub fn upgrade_town_walls(world: &mut SimWorld, town_id: TownId, stone: bool) ->
     });
     if let Some(t) = world.town_mut(town_id) {
         t.scaffolds.push(sid);
+        t.buildings_rev = t.buildings_rev.wrapping_add(1);
     }
     Ok(sid)
 }
@@ -598,6 +611,7 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
     };
     if let Some(t) = world.town_mut(sc.town_id) {
         t.scaffolds.retain(|&id| id != scaffold_id);
+        t.buildings_rev = t.buildings_rev.wrapping_add(1);
     }
 
     // Re-check strict tech gates at completion (defense-in-depth!)
@@ -651,6 +665,7 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
         }
         if let Some(t) = world.town_mut(sc.town_id) {
             t.development = t.development.saturating_add(4);
+            t.buildings_rev = t.buildings_rev.wrapping_add(1);
         }
         return false;
     }
@@ -807,21 +822,30 @@ fn finalize_scaffold(world: &mut SimWorld, scaffold_id: ScaffoldId) -> bool {
     if world.in_bounds(build_tile.0 as i32, build_tile.1 as i32) {
         world.tile_mut(build_tile.0, build_tile.1).building = Some(bid);
     }
+    let mut reseal_wall_stone: Option<bool> = None;
     if let Some(t) = world.town_mut(sc.town_id) {
         t.buildings.push(bid);
         t.development = t.development.saturating_add(3);
+        t.buildings_rev = t.buildings_rev.wrapping_add(1);
         if sc.kind == BuildingKind::Dock {
             t.dock_tier = t.dock_tier.max(sc.target_tier);
             t.wall_tiles.retain(|&wt| wt != build_tile);
+            let wall_tier = t.wall_tier;
             // Guarantee shoreline dock is never trapped behind a wall!
             if world.in_bounds(build_tile.0 as i32, build_tile.1 as i32) {
                 let wtile = world.tile_mut(build_tile.0, build_tile.1);
                 if wtile.wall != WallKind::None {
                     wtile.wall = WallKind::None;
                     wtile.wall_owner_town = None;
+                    if wall_tier > 0 {
+                        reseal_wall_stone = Some(wall_tier >= 2);
+                    }
                 }
             }
         }
+    }
+    if let Some(stone) = reseal_wall_stone {
+        apply_wall_ring(world, sc.town_id, stone);
     }
     if sc.kind == BuildingKind::Dwelling {
         sync_household_housing(world, sc.town_id);
@@ -944,7 +968,8 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         })
     });
 
-    let is_excluded_outside = |ux: u16, uy: u16| -> bool {
+    // Hard terrain/ownership/site exclusions shared by interior and wall tiles (never wall water, mountains, mythic sites, docks, or another town's wall).
+    let is_hard_excluded = |ux: u16, uy: u16| -> bool {
         let tile = world.tile(ux, uy);
         if matches!(
             tile.terrain,
@@ -957,16 +982,6 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         }
         if tile.wall != WallKind::None && tile.wall_owner_town.is_some_and(|ot| ot != town_id) {
             return true; // NEVER overwrite a neighbouring town's wall ring!
-        }
-        let my_d2 = (ux.abs_diff(center.0) as u32).pow(2) + (uy.abs_diff(center.1) as u32).pow(2);
-        if world.towns.iter().any(|ot| {
-            ot.alive && ot.id != town_id && {
-                let od2 = (ux.abs_diff(ot.center.0) as u32).pow(2)
-                    + (uy.abs_diff(ot.center.1) as u32).pow(2);
-                od2 <= my_d2.saturating_add(40)
-            }
-        }) {
-            return true; // Preserve a clean corridor between neighbouring walled cities!
         }
         if let Some(bid) = tile.building {
             if world.buildings.get(bid.index()).is_some_and(|b| {
@@ -988,6 +1003,21 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         false
     };
 
+    // Soft neighbor-corridor margin for `interior` ONLY so the wall ring closes cleanly on our side of the Voronoi midline!
+    let is_excluded_interior = |ux: u16, uy: u16| -> bool {
+        if is_hard_excluded(ux, uy) {
+            return true;
+        }
+        let my_d2 = (ux.abs_diff(center.0) as u32).pow(2) + (uy.abs_diff(center.1) as u32).pow(2);
+        world.towns.iter().any(|ot| {
+            ot.alive && ot.id != town_id && {
+                let od2 = (ux.abs_diff(ot.center.0) as u32).pow(2)
+                    + (uy.abs_diff(ot.center.1) as u32).pow(2);
+                od2 <= my_d2.saturating_add(48)
+            }
+        })
+    };
+
     // Organic curved fortification footprint: rounded circular core + rounded halos around inner buildings
     // (curves gracefully around docks, farms & mythic sites instead of forcing rigid squares!)
     let inner_r = (radius - 1).max(3);
@@ -1004,7 +1034,7 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
                 continue;
             }
             let (ux, uy) = (wx as u16, wy as u16);
-            if !is_excluded_outside(ux, uy) {
+            if !is_excluded_interior(ux, uy) {
                 interior.insert((ux, uy));
             }
         }
@@ -1023,7 +1053,7 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
                 continue;
             }
             let (ux, uy) = (wx as u16, wy as u16);
-            if !is_excluded_outside(ux, uy) {
+            if !is_excluded_interior(ux, uy) {
                 interior.insert((ux, uy));
             }
         }
@@ -1064,7 +1094,7 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
                     continue;
                 }
                 let pos = (wx as u16, wy as u16);
-                if connected_interior.contains(&pos) || is_excluded_outside(pos.0, pos.1) {
+                if connected_interior.contains(&pos) || is_excluded_interior(pos.0, pos.1) {
                     continue;
                 }
                 if world.tile(pos.0, pos.1).building.is_some() {
@@ -1084,64 +1114,175 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
         .map(|s| s.tile)
         .collect();
 
-    // Step 3: Build strictly 4-connected outer wall ring around `connected_interior` (`B-7`)
-    let mut boundary_set: std::collections::BTreeSet<(u16, u16)> = std::collections::BTreeSet::new();
-    let can_wall_tile = |pos: (u16, u16)| -> bool {
-        !connected_interior.contains(&pos)
-            && !is_excluded_outside(pos.0, pos.1)
-            && world.tile(pos.0, pos.1).building.is_none()
-            && !active_scaffold_tiles.contains(&pos)
+    // Step 3: Build strictly 4-connected outer wall ring around `connected_interior` (`B-7`).
+    // Notice we allow boundary tiles up to the Voronoi midline (`od2 >= my_d2`) so neighbor corridors
+    // never carve C-shaped dry-land breaches!
+    let can_wall_tile = |interior_set: &std::collections::BTreeSet<(u16, u16)>,
+                         pos: (u16, u16)|
+     -> bool {
+        if interior_set.contains(&pos)
+            || is_hard_excluded(pos.0, pos.1)
+            || world.tile(pos.0, pos.1).building.is_some()
+            || active_scaffold_tiles.contains(&pos)
+        {
+            return false;
+        }
+        let my_d2 =
+            (pos.0.abs_diff(center.0) as u32).pow(2) + (pos.1.abs_diff(center.1) as u32).pow(2);
+        !world.towns.iter().any(|ot| {
+            ot.alive && ot.id != town_id && {
+                let od2 = (pos.0.abs_diff(ot.center.0) as u32).pow(2)
+                    + (pos.1.abs_diff(ot.center.1) as u32).pow(2);
+                od2 < my_d2
+            }
+        })
     };
-    for &(ix, iy) in &connected_interior {
-        for dy in -1i32..=1 {
-            for dx in -1i32..=1 {
-                if dx == 0 && dy == 0 {
-                    continue;
-                }
-                let wx = ix as i32 + dx;
-                let wy = iy as i32 + dy;
-                if !world.in_bounds(wx, wy) {
-                    continue;
-                }
-                let pos = (wx as u16, wy as u16);
-                if can_wall_tile(pos) {
-                    boundary_set.insert(pos);
+
+    // Unified fixed-point wall ring builder:
+    // Guarantees BOTH:
+    //   (1) ZERO isolated 0-cardinal-neighbor wall stubs (`wave4_closed_walls_no_stubs_no_building_clip_and_valid_exits`)
+    //   (2) ZERO open dry-land C-shaped breaches from `connected_interior` to unwallable passable dry land
+    //   (3) ZERO walls on mythic sites, docks, water, mountains, buildings, scaffolds, or neighbor towns
+    let mut boundary_set: std::collections::BTreeSet<(u16, u16)> = std::collections::BTreeSet::new();
+    for _iter in 0..24 {
+        boundary_set.clear();
+        for &(ix, iy) in &connected_interior {
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let wx = ix as i32 + dx;
+                    let wy = iy as i32 + dy;
+                    if !world.in_bounds(wx, wy) {
+                        continue;
+                    }
+                    let pos = (wx as u16, wy as u16);
+                    if can_wall_tile(&connected_interior, pos) {
+                        boundary_set.insert(pos);
+                    }
                 }
             }
         }
-    }
 
-    // Step 3b: Seal diagonal staircase steps with orthogonal elbow tiles so N/E/S/W walls never leave gaps!
-    let mut elbows: Vec<(u16, u16)> = Vec::new();
-    for &(ux, uy) in &boundary_set {
-        for (dx, dy) in [(1i32, 1), (1, -1), (-1, 1), (-1, -1)] {
-            let nx = ux as i32 + dx;
-            let ny = uy as i32 + dy;
-            if !world.in_bounds(nx, ny) {
-                continue;
-            }
-            let diag = (nx as u16, ny as u16);
-            if !boundary_set.contains(&diag) {
-                continue;
-            }
-            let e1 = (nx as u16, uy);
-            let e2 = (ux, ny as u16);
-            if boundary_set.contains(&e1) || boundary_set.contains(&e2) {
-                continue;
-            }
-            if can_wall_tile(e1) {
-                elbows.push(e1);
-            } else if can_wall_tile(e2) {
-                elbows.push(e2);
+        // Seal diagonal staircase steps with orthogonal elbow tiles so N/E/S/W walls never leave gaps!
+        // If neither elbow is currently wallable (e.g. outer elbow is a FarmPlot/Dock and inner elbow
+        // is in `connected_interior`), peel the inner elbow from `connected_interior` so the next iteration
+        // seals the corner cleanly with a 4-connected wall tile!
+        let mut elbows: Vec<(u16, u16)> = Vec::new();
+        let mut diag_peel: Vec<(u16, u16)> = Vec::new();
+        for &(ux, uy) in &boundary_set {
+            for (dx, dy) in [(1i32, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let nx = ux as i32 + dx;
+                let ny = uy as i32 + dy;
+                if !world.in_bounds(nx, ny) {
+                    continue;
+                }
+                let diag = (nx as u16, ny as u16);
+                if !boundary_set.contains(&diag) {
+                    continue;
+                }
+                let e1 = (nx as u16, uy);
+                let e2 = (ux, ny as u16);
+                if boundary_set.contains(&e1) || boundary_set.contains(&e2) {
+                    continue;
+                }
+                if can_wall_tile(&connected_interior, e1) {
+                    elbows.push(e1);
+                } else if can_wall_tile(&connected_interior, e2) {
+                    elbows.push(e2);
+                } else if e1 != center
+                    && connected_interior.contains(&e1)
+                    && world.tile(e1.0, e1.1).building.is_none()
+                    && !active_scaffold_tiles.contains(&e1)
+                {
+                    diag_peel.push(e1);
+                } else if e2 != center
+                    && connected_interior.contains(&e2)
+                    && world.tile(e2.0, e2.1).building.is_none()
+                    && !active_scaffold_tiles.contains(&e2)
+                {
+                    diag_peel.push(e2);
+                }
             }
         }
-    }
-    for e in elbows {
-        boundary_set.insert(e);
+        for e in elbows {
+            boundary_set.insert(e);
+        }
+
+        // Identify isolated 0-cardinal-neighbor wall stubs and remove them from `boundary_set`.
+        let stubs: Vec<(u16, u16)> = boundary_set
+            .iter()
+            .copied()
+            .filter(|&(ux, uy)| {
+                ![(1i32, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+                    let nx = ux as i32 + dx;
+                    let ny = uy as i32 + dy;
+                    world.in_bounds(nx, ny) && boundary_set.contains(&(nx as u16, ny as u16))
+                })
+            })
+            .collect();
+        for s in &stubs {
+            boundary_set.remove(s);
+        }
+
+        // Peel any `connected_interior` tile (other than `center`) that borders a non-water tile
+        // (dry land OR mountain foothill edge) outside BOTH `connected_interior` and `boundary_set`.
+        let mut peel: Vec<(u16, u16)> = diag_peel;
+        for &(ix, iy) in &connected_interior {
+            if (ix, iy) == center {
+                continue;
+            }
+            let has_open_land_breach =
+                [(1i32, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+                    let nx = ix as i32 + dx;
+                    let ny = iy as i32 + dy;
+                    if !world.in_bounds(nx, ny) {
+                        return false;
+                    }
+                    let np = (nx as u16, ny as u16);
+                    !connected_interior.contains(&np)
+                        && !boundary_set.contains(&np)
+                        && !world.tile(np.0, np.1).terrain.is_water()
+                });
+            if has_open_land_breach {
+                peel.push((ix, iy));
+            }
+        }
+        if peel.is_empty() {
+            break;
+        }
+        // Only peel if there is another iteration to rebuild `boundary_set` cleanly!
+        if _iter == 23 {
+            break;
+        }
+        for pos in peel {
+            connected_interior.remove(&pos);
+        }
+        // Keep only the 4-connected component containing `center` after peeling.
+        if connected_interior.contains(&center) {
+            let mut kept: std::collections::BTreeSet<(u16, u16)> = std::collections::BTreeSet::new();
+            let mut rq = std::collections::VecDeque::new();
+            kept.insert(center);
+            rq.push_back(center);
+            while let Some((cx, cy)) = rq.pop_front() {
+                for (ox, oy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = cx as i32 + ox;
+                    let ny = cy as i32 + oy;
+                    if world.in_bounds(nx, ny) {
+                        let np = (nx as u16, ny as u16);
+                        if connected_interior.contains(&np) && kept.insert(np) {
+                            rq.push_back(np);
+                        }
+                    }
+                }
+            }
+            connected_interior = kept;
+        }
     }
 
-    // Step 4: Prune isolated 0-cardinal-neighbor floating wall stubs!
-    let pruned: std::collections::BTreeSet<(u16, u16)> = boundary_set
+    // Final guarantee: prune any remaining 0-cardinal-neighbor wall stubs cleanly.
+    let boundary_set: std::collections::BTreeSet<(u16, u16)> = boundary_set
         .iter()
         .copied()
         .filter(|&(ux, uy)| {
@@ -1152,7 +1293,52 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
             })
         })
         .collect();
-    let boundary_set = if pruned.is_empty() { boundary_set } else { pruned };
+
+    // Verify 4-connected dry-land closure from `center` before committing walls: if `center` itself
+    // still leaks past `max_wall_r + 2` (unwallable terrain/site directly adjacent to center),
+    // do not commit a broken C-shaped wall fragment.
+    let max_enclosed_r = boundary_set
+        .iter()
+        .map(|&(wx, wy)| wx.abs_diff(center.0).max(wy.abs_diff(center.1)))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(2);
+    let mut bfs_vis = std::collections::BTreeSet::new();
+    let mut bfs_q = std::collections::VecDeque::new();
+    bfs_vis.insert(center);
+    bfs_q.push_back(center);
+    let mut ring_leaks = false;
+    while let Some((x, y)) = bfs_q.pop_front() {
+        if x.abs_diff(center.0).max(y.abs_diff(center.1)) > max_enclosed_r {
+            ring_leaks = true;
+            break;
+        }
+        for (dx, dy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = x as i32 + dx;
+            let ny = y as i32 + dy;
+            if !world.in_bounds(nx, ny) {
+                continue;
+            }
+            let np = (nx as u16, ny as u16);
+            if bfs_vis.contains(&np) || boundary_set.contains(&np) {
+                continue;
+            }
+            let tile = world.tile(np.0, np.1);
+            if tile.wall != WallKind::None || tile.terrain.is_water() {
+                continue;
+            }
+            bfs_vis.insert(np);
+            bfs_q.push_back(np);
+        }
+    }
+    if ring_leaks || boundary_set.is_empty() {
+        if let Some(t) = world.town_mut(town_id) {
+            t.wall_tiles.clear();
+            t.wall_tier = 0;
+            t.buildings_rev = t.buildings_rev.wrapping_add(1);
+        }
+        return;
+    }
 
     let boundary_tiles: Vec<(u16, u16)> = boundary_set.iter().copied().collect();
     let mut new_walls = Vec::new();
@@ -1270,6 +1456,7 @@ fn apply_wall_ring(world: &mut SimWorld, town_id: TownId, stone: bool) {
     if let Some(t) = world.town_mut(town_id) {
         t.wall_tiles = new_walls;
         t.wall_tier = if stone { 2 } else { 1 };
+        t.buildings_rev = t.buildings_rev.wrapping_add(1);
         if stone {
             t.wall_expanded_once = true;
             t.development = t.development.saturating_add(6);
@@ -1414,10 +1601,26 @@ pub fn sync_household_housing(world: &mut SimWorld, town_id: TownId) {
     };
 
     for &pid in &residents {
-        let Some((alive, home_opt)) = world.person(pid).map(|p| (p.alive, p.home_property)) else {
+        let Some((alive, home_opt, is_outcast)) = world.person(pid).map(|p| {
+            (
+                p.alive,
+                p.home_property,
+                matches!(p.role, SocialRole::Outcast { .. })
+                    || matches!(p.activity, ActivityMode::WildernessExile { .. })
+                    || p.exiled_from.is_some(),
+            )
+        }) else {
             continue;
         };
         if !alive {
+            continue;
+        }
+        if is_outcast {
+            if home_opt.is_some() {
+                if let Some(p) = world.person_mut(pid) {
+                    p.home_property = None;
+                }
+            }
             continue;
         }
         if let Some(prid) = home_opt {
@@ -1434,13 +1637,24 @@ pub fn sync_household_housing(world: &mut SimWorld, town_id: TownId) {
     }
 
     for &pid in &residents {
-        let Some((alive, home_opt, spouse, father, mother)) = world
+        let Some((alive, home_opt, spouse, father, mother, is_outcast)) = world
             .person(pid)
-            .map(|p| (p.alive, p.home_property, p.spouse, p.father, p.mother))
+            .map(|p| {
+                (
+                    p.alive,
+                    p.home_property,
+                    p.spouse,
+                    p.father,
+                    p.mother,
+                    matches!(p.role, SocialRole::Outcast { .. })
+                        || matches!(p.activity, ActivityMode::WildernessExile { .. })
+                        || p.exiled_from.is_some(),
+                )
+            })
         else {
             continue;
         };
-        if !alive || home_opt.is_some() {
+        if !alive || is_outcast || home_opt.is_some() {
             continue;
         }
         let family_home = spouse
@@ -1460,10 +1674,18 @@ pub fn sync_household_housing(world: &mut SimWorld, town_id: TownId) {
     }
 
     for &pid in &residents {
-        let Some((alive, home_opt)) = world.person(pid).map(|p| (p.alive, p.home_property)) else {
+        let Some((alive, home_opt, is_outcast)) = world.person(pid).map(|p| {
+            (
+                p.alive,
+                p.home_property,
+                matches!(p.role, SocialRole::Outcast { .. })
+                    || matches!(p.activity, ActivityMode::WildernessExile { .. })
+                    || p.exiled_from.is_some(),
+            )
+        }) else {
             continue;
         };
-        if !alive || home_opt.is_some() {
+        if !alive || is_outcast || home_opt.is_some() {
             continue;
         }
         if let Some(slot) = dwellings.iter().position(|d| d.3 < d.2) {
@@ -1528,7 +1750,11 @@ pub fn sync_property_workers_and_tenants(world: &mut SimWorld, town_id: TownId) 
         let Some(p) = world.person(pid) else {
             continue;
         };
-        if !p.alive {
+        if !p.alive
+            || matches!(p.role, SocialRole::Outcast { .. })
+            || matches!(p.activity, ActivityMode::WildernessExile { .. })
+            || p.exiled_from.is_some()
+        {
             continue;
         }
         let exempt = p.role.is_exempt_from_menial_labor() || exempt_officials.contains(&pid);
@@ -1542,6 +1768,53 @@ pub fn sync_property_workers_and_tenants(world: &mut SimWorld, town_id: TownId) 
             youth_candidates.push(pid);
         }
     }
+
+    // 0. Scrub any dangling properties whose underlying building was sacked, razed, or decayed (`condition == 0`).
+    let mut dead_props: Vec<PropertyId> = Vec::new();
+    for &prid in &prop_ids {
+        let dead = world.properties.get(prid.index()).is_none_or(|pr| {
+            world
+                .buildings
+                .get(pr.building_id.index())
+                .is_none_or(|b| b.condition == 0 || b.town_id != town_id)
+        });
+        if dead {
+            dead_props.push(prid);
+        }
+    }
+    if !dead_props.is_empty() {
+        for &prid in &dead_props {
+            let owner_opt = world.properties.get(prid.index()).and_then(|pr| pr.owner_id);
+            if let Some(oid) = owner_opt {
+                if let Some(op) = world.person_mut(oid) {
+                    op.owned_properties.retain(|&id| id != prid);
+                    if op.home_property == Some(prid) {
+                        op.home_property = None;
+                    }
+                }
+            }
+            if let Some(pr) = world.properties.get_mut(prid.index()) {
+                pr.owner_id = None;
+                pr.tenants.clear();
+                pr.apprentices.clear();
+            }
+        }
+        for &pid in &residents {
+            if let Some(p) = world.person_mut(pid) {
+                if p.home_property.is_some_and(|hp| dead_props.contains(&hp)) {
+                    p.home_property = None;
+                }
+            }
+        }
+        if let Some(t) = world.town_mut(town_id) {
+            t.properties.retain(|id| !dead_props.contains(id));
+            t.buildings_rev = t.buildings_rev.wrapping_add(1);
+        }
+    }
+    let prop_ids: Vec<PropertyId> = prop_ids
+        .into_iter()
+        .filter(|id| !dead_props.contains(id))
+        .collect();
 
     // 1. Scrub invalid/dead/exempt entries from all properties in town & count existing workloads
     let mut work_load: std::collections::BTreeMap<PersonId, u8> = std::collections::BTreeMap::new();
@@ -1684,29 +1957,57 @@ fn step_seasonal_crop_stages(world: &mut SimWorld) {
         match season {
             Season::Spring => {
                 if !under_siege {
-                    b.crop_growth = b.crop_growth.max(30);
+                    if !has_rot && b.soil_health <= 38 {
+                        // Exhausted soil rests fallow for the year instead of sowing a failing crop.
+                        b.crop_growth = 0;
+                        b.soil_health = b.soil_health.saturating_add(6).min(100);
+                    } else {
+                        b.crop_growth = b.crop_growth.max(30);
+                    }
                 }
             }
             Season::Summer => {
                 if !under_siege {
-                    let boost = if b.soil_health >= 60 { 40 } else { 28 };
-                    b.crop_growth = b.crop_growth.saturating_add(boost).min(85);
+                    if b.crop_growth == 0 {
+                        // Fallow summer recovery
+                        b.soil_health = b.soil_health.saturating_add(6).min(100);
+                    } else {
+                        let boost = if b.soil_health >= 60 { 40 } else { 28 };
+                        b.crop_growth = b.crop_growth.saturating_add(boost).min(85);
+                    }
                 }
             }
             Season::Autumn => {
-                if !under_siege {
+                if !under_siege && b.crop_growth > 0 {
                     b.crop_growth = b.crop_growth.saturating_add(30).min(100);
                     if b.crop_growth >= 95 {
                         harvest_bonus = 6 + (b.soil_health as u32 / 15);
                         if !has_rot {
-                            b.soil_health = b.soil_health.saturating_sub(4).max(35);
+                            // Intensive monoculture genuinely depletes soil health (flax heaviest, wheat/rice heavy, barley/rye moderate)
+                            let drain = match b.crop_kind {
+                                CropKind::Flax => 12,
+                                CropKind::Wheat | CropKind::Rice => 10,
+                                CropKind::Barley | CropKind::Rye => 8,
+                            };
+                            b.soil_health = b.soil_health.saturating_sub(drain).max(25);
+                        } else {
+                            // Crop rotation softens depletion so winter rest keeps soil fertile
+                            b.soil_health = b.soil_health.saturating_sub(4).max(45);
                         }
                     }
                 }
             }
             Season::Winter => {
+                let was_fallow = b.crop_growth < 50;
                 b.crop_growth = 0;
-                b.soil_health = b.soil_health.saturating_add(if has_rot { 8 } else { 4 }).min(100);
+                let recover = if was_fallow {
+                    12
+                } else if has_rot {
+                    8
+                } else {
+                    3
+                };
+                b.soil_health = b.soil_health.saturating_add(recover).min(100);
             }
         }
         if harvest_bonus > 0 {
@@ -2582,6 +2883,29 @@ pub fn step_year_ecology_and_ruins(world: &mut SimWorld) {
                     world.tile_mut(bx, by).building = None;
                 }
                 world.buildings[bid.index()].condition = 0;
+                if let Some(prid) = prop_opt {
+                    let owner_opt = world.properties.get(prid.index()).and_then(|pr| pr.owner_id);
+                    if let Some(oid) = owner_opt {
+                        if let Some(op) = world.person_mut(oid) {
+                            op.owned_properties.retain(|&id| id != prid);
+                            if op.home_property == Some(prid) {
+                                op.home_property = None;
+                            }
+                        }
+                    }
+                    if let Some(pr) = world.properties.get_mut(prid.index()) {
+                        pr.owner_id = None;
+                        pr.tenants.clear();
+                        pr.apprentices.clear();
+                    }
+                }
+                if let Some(t) = world.town_mut(tid) {
+                    t.buildings.retain(|&id| id != bid);
+                    if let Some(prid) = prop_opt {
+                        t.properties.retain(|&id| id != prid);
+                    }
+                    t.buildings_rev = t.buildings_rev.wrapping_add(1);
+                }
             }
         }
     }
@@ -2595,7 +2919,19 @@ pub fn step_year_ecology_and_ruins(world: &mut SimWorld) {
 /// Converts a depopulated town into a persistent `HistoricalRuin` preserving buried gold,
 /// cut stonework, lost tech fragments, and unowned heirlooms for future delves/resettlement.
 pub fn decay_town_into_ruin(world: &mut SimWorld, town_id: TownId, cause: &str) {
-    let Some((name, center, founded, treasury, stone, techs, barony)) = world.town(town_id).map(|t| {
+    let Some((
+        name,
+        center,
+        founded,
+        treasury,
+        stone,
+        techs,
+        barony,
+        old_buildings,
+        old_walls,
+        old_props,
+        old_residents,
+    )) = world.town(town_id).map(|t| {
         (
             t.name.clone(),
             t.center,
@@ -2604,10 +2940,55 @@ pub fn decay_town_into_ruin(world: &mut SimWorld, town_id: TownId, cause: &str) 
             t.stockpiles[GoodKind::Stone as usize],
             t.known_techs.clone(),
             t.barony_title,
+            t.buildings.clone(),
+            t.wall_tiles.clone(),
+            t.properties.clone(),
+            t.residents.clone(),
         )
     }) else {
         return;
     };
+
+    // Clear all dead building footprints & wall ownership so future settlers can resettle cleanly
+    for bid in old_buildings {
+        if let Some(b) = world.buildings.get_mut(bid.index()) {
+            let (bx, by) = b.tile;
+            b.condition = 0;
+            if world.in_bounds(bx as i32, by as i32)
+                && world.tile(bx, by).building == Some(bid)
+            {
+                world.tile_mut(bx, by).building = None;
+            }
+        }
+    }
+    if world.in_bounds(center.0 as i32, center.1 as i32) {
+        world.tile_mut(center.0, center.1).building = None;
+    }
+    for (wx, wy) in old_walls {
+        if world.in_bounds(wx as i32, wy as i32) {
+            let tile = world.tile_mut(wx, wy);
+            if tile.wall_owner_town == Some(town_id) {
+                tile.wall = WallKind::None;
+                tile.wall_owner_town = None;
+            }
+        }
+    }
+    for prid in old_props {
+        let owner_opt = world.properties.get(prid.index()).and_then(|pr| pr.owner_id);
+        if let Some(oid) = owner_opt {
+            if let Some(op) = world.person_mut(oid) {
+                op.owned_properties.retain(|&id| id != prid);
+                if op.home_property == Some(prid) {
+                    op.home_property = None;
+                }
+            }
+        }
+        if let Some(pr) = world.properties.get_mut(prid.index()) {
+            pr.owner_id = None;
+            pr.tenants.clear();
+            pr.apprentices.clear();
+        }
+    }
 
     let year = world.clock.year;
     if let Some(t) = world.town_mut(town_id) {
@@ -2616,6 +2997,12 @@ pub fn decay_town_into_ruin(world: &mut SimWorld, town_id: TownId, cause: &str) 
         t.under_siege = None;
         t.blockaded_by = None;
         t.residents.clear();
+        t.buildings.clear();
+        t.wall_tiles.clear();
+        t.scaffolds.clear();
+        t.properties.clear();
+        t.wall_tier = 0;
+        t.buildings_rev = t.buildings_rev.wrapping_add(1);
     }
     if let Some(ti) = world.title_mut(barony) {
         ti.dissolved_year = Some(year);
@@ -2625,6 +3012,27 @@ pub fn decay_town_into_ruin(world: &mut SimWorld, town_id: TownId, cause: &str) 
 
     let lost_techs: Vec<TechId> = techs.into_iter().rev().take(4).collect();
     let rid = RuinId(world.ruins.len() as u32);
+    let old_res_set: std::collections::BTreeSet<PersonId> = old_residents.into_iter().collect();
+    let mut buried_artifacts = Vec::new();
+    let dead_town_owners: std::collections::BTreeSet<PersonId> = world
+        .people
+        .iter()
+        .filter(|p| !p.alive && p.home_town == town_id)
+        .map(|p| p.id)
+        .collect();
+    for art in &mut world.artifacts {
+        if art.buried_in_ruin.is_some() {
+            continue;
+        }
+        let belongs_to_fallen = art
+            .owner_id
+            .is_some_and(|oid| old_res_set.contains(&oid) || dead_town_owners.contains(&oid));
+        if belongs_to_fallen {
+            art.owner_id = None;
+            art.buried_in_ruin = Some(rid);
+            buried_artifacts.push(art.id);
+        }
+    }
     world.ruins.push(HistoricalRuin {
         id: rid,
         old_town_name: name.clone(),
@@ -2635,7 +3043,7 @@ pub fn decay_town_into_ruin(world: &mut SimWorld, town_id: TownId, cause: &str) 
         buried_gold: treasury,
         buried_stone: (stone as u16).saturating_add(15),
         lost_techs,
-        buried_artifacts: Vec::new(),
+        buried_artifacts,
         delved_count: 0,
         resettled: false,
     });
@@ -2960,7 +3368,11 @@ fn pick_property_owner(world: &SimWorld, town_id: TownId, kind: BuildingKind) ->
         let Some(p) = world.person(pid) else {
             continue;
         };
-        if !p.alive || matches!(p.role, SocialRole::Child) {
+        if !p.alive
+            || matches!(p.role, SocialRole::Child | SocialRole::Outcast { .. })
+            || matches!(p.activity, ActivityMode::WildernessExile { .. })
+            || p.exiled_from.is_some()
+        {
             continue;
         }
         let bonus = match (kind, p.role) {

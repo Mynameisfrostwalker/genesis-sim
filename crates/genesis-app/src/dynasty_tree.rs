@@ -469,7 +469,7 @@ pub fn draw_dynasty_tree_modal(app: &mut GenesisApp, ctx: &egui::Context, house_
                     format!("Spouse ({})", sh)
                 } else {
                     titles::primary_title(&app.world, p.id)
-                        .map(|tid| titles::displayed_ruler_title(&app.world, tid).to_string())
+                        .map(|tid| crate::inspector::displayed_person_title(&app.world, p.id, tid))
                         .unwrap_or_else(|| if p.alive { "Living".to_string() } else { "Deceased".to_string() })
                 };
                 painter.text(

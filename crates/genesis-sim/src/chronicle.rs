@@ -44,6 +44,36 @@ pub fn step_year_history(world: &mut SimWorld) {
 /// - 5: First Grand Cathedral or Grand Monument
 /// - 6: First Empire or Era IV Dawn
 pub fn update_milestones(world: &mut SimWorld) {
+    // O(active_field_travelers) end-of-day Outlaw & WildernessExile property hygiene (`outlaw_owned_properties == 0`):
+    // avoids scanning all living people every day (full sweep + hostage reconciliation run in `reconcile_all_titles`).
+    let mut strip_outlaws: Vec<PersonId> = Vec::new();
+    let mut strip_exiles: Vec<(PersonId, TownId)> = Vec::new();
+    for &idx in &world.field_traveler_cache {
+        let Some(p) = world.people.get(idx) else {
+            continue;
+        };
+        if !p.alive || (p.home_property.is_none() && p.owned_properties.is_empty()) {
+            continue;
+        }
+        if matches!(
+            p.role,
+            crate::types::SocialRole::Outcast {
+                kind: crate::types::OutcastKind::Outlaw
+            }
+        ) {
+            strip_outlaws.push(p.id);
+        } else if let crate::types::ActivityMode::WildernessExile { banished_from, .. } = p.activity
+        {
+            strip_exiles.push((p.id, banished_from));
+        }
+    }
+    for oid in strip_outlaws {
+        crate::politics::strip_outlaw_properties(world, oid);
+    }
+    for (eid, bt) in strip_exiles {
+        crate::travel::enforce_exile_integrity_for_person(world, eid, bt);
+    }
+
     if world.milestones.iter().all(|&b| b) {
         return; // O(1) fast path once all 7 milestones are unlocked!
     }
@@ -754,17 +784,10 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
                 if let Some(f) = world.faiths.get_mut(fid.index()) {
                     f.fervor = f.fervor.saturating_add(3).min(100);
                 }
-                let cur_bal = world
-                    .economy_ledger
-                    .faith_treasuries
-                    .get(&fid)
-                    .copied()
-                    .unwrap_or(0);
-                let headroom = 4_000u32.saturating_sub(cur_bal);
                 let offering = world
                     .town_mut(host_town)
                     .map(|t| {
-                        let o = 10u32.min(t.treasury / 6).min(headroom);
+                        let o = 10u32.min(t.treasury / 6);
                         t.treasury -= o;
                         o
                     })

@@ -9,6 +9,167 @@ use crate::types::{
 };
 use crate::world::SimWorld;
 
+/// Returns a guaranteed foot-passable land tile strictly OUTSIDE `town_id`'s outer wall ring
+/// and directly adjacent (`chebyshev_dist == 1`) to a tile in `town.wall_tiles`, preferring the
+/// side closest to `preferred`. Falls back to distance 2 outside the ring, then
+/// `travel::find_outside_town_walkable_tile`.
+pub fn find_adjacent_outer_wall_tile(
+    world: &SimWorld,
+    town_id: TownId,
+    preferred: (u16, u16),
+) -> (u16, u16) {
+    let Some((center, town_lm, wall_tiles)) = world
+        .town(town_id)
+        .map(|t| (t.center, t.landmass_id, t.wall_tiles.clone()))
+    else {
+        return crate::travel::find_outside_town_walkable_tile(world, town_id, 1);
+    };
+    if wall_tiles.is_empty() {
+        return crate::travel::find_outside_town_walkable_tile(world, town_id, 1);
+    }
+
+    let true_wall_r = wall_tiles
+        .iter()
+        .map(|&wt| crate::travel::chebyshev_dist(center, wt))
+        .max()
+        .unwrap_or(4);
+
+    let is_valid_outer = |ux: u16, uy: u16| -> bool {
+        if !crate::topology::is_passable_on_foot(world, ux, uy) {
+            return false;
+        }
+        if crate::travel::is_inside_town_perimeter(world, town_id, (ux, uy)) {
+            return false;
+        }
+        if crate::travel::chebyshev_dist(center, (ux, uy)) <= true_wall_r {
+            return false;
+        }
+        if wall_tiles.contains(&(ux, uy)) {
+            return false;
+        }
+        let lm = world
+            .topology
+            .landmass_id
+            .get(world.tile_idx(ux, uy))
+            .copied()
+            .unwrap_or(0);
+        town_lm == 0 || lm == 0 || lm == town_lm
+    };
+
+    // Pass 1: directly adjacent (dist == 1) to an outer wall tile, strictly outside the wall ring!
+    let mut best: Option<(u16, (u16, u16))> = None;
+    for &(wx, wy) in &wall_tiles {
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = wx as i32 + dx;
+                let ny = wy as i32 + dy;
+                if !world.in_bounds(nx, ny) {
+                    continue;
+                }
+                let cand = (nx as u16, ny as u16);
+                if !is_valid_outer(cand.0, cand.1) {
+                    continue;
+                }
+                let d = crate::travel::chebyshev_dist(cand, preferred);
+                if best.is_none_or(|(bd, bp)| d < bd || (d == bd && cand < bp)) {
+                    best = Some((d, cand));
+                }
+            }
+        }
+    }
+    if let Some((_, tile)) = best {
+        return tile;
+    }
+
+    // Pass 2: within distance 2 of an outer wall tile, strictly outside the wall ring.
+    for &(wx, wy) in &wall_tiles {
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                if dx.abs().max(dy.abs()) != 2 {
+                    continue;
+                }
+                let nx = wx as i32 + dx;
+                let ny = wy as i32 + dy;
+                if !world.in_bounds(nx, ny) {
+                    continue;
+                }
+                let cand = (nx as u16, ny as u16);
+                if !is_valid_outer(cand.0, cand.1) {
+                    continue;
+                }
+                let d = crate::travel::chebyshev_dist(cand, preferred);
+                if best.is_none_or(|(bd, bp)| d < bd || (d == bd && cand < bp)) {
+                    best = Some((d, cand));
+                }
+            }
+        }
+    }
+    if let Some((_, tile)) = best {
+        return tile;
+    }
+
+    crate::travel::find_outside_town_walkable_tile(world, town_id, 1)
+}
+
+/// Returns `true` if `tile` is properly camped strictly outside `town_id`'s outer wall ring
+/// and adjacent (`<= 2` tiles from a wall tile, or `true_wall_r + 1` when wall_tiles is empty).
+fn is_besieger_well_positioned(world: &SimWorld, town_id: TownId, tile: (u16, u16)) -> bool {
+    if !crate::topology::is_passable_on_foot(world, tile.0, tile.1)
+        || crate::travel::is_inside_town_perimeter(world, town_id, tile)
+    {
+        return false;
+    }
+    let Some(t) = world.town(town_id) else {
+        return false;
+    };
+    if t.wall_tiles.is_empty() {
+        return crate::travel::chebyshev_dist(t.center, tile) <= 6;
+    }
+    let true_wall_r = t
+        .wall_tiles
+        .iter()
+        .map(|&wt| crate::travel::chebyshev_dist(t.center, wt))
+        .max()
+        .unwrap_or(4);
+    crate::travel::chebyshev_dist(t.center, tile) > true_wall_r
+        && !t.wall_tiles.contains(&tile)
+        && t.wall_tiles
+            .iter()
+            .any(|&wt| crate::travel::chebyshev_dist(tile, wt) <= 2)
+}
+
+fn place_besieger_at_outer_wall(world: &mut SimWorld, army_id: ArmyId, town_id: TownId) {
+    let Some(atile) = world.armies.get(army_id.index()).map(|a| a.tile) else {
+        return;
+    };
+    if is_besieger_well_positioned(world, town_id, atile) {
+        return;
+    }
+    let outside = find_adjacent_outer_wall_tile(world, town_id, atile);
+    let soldiers = world
+        .armies
+        .get(army_id.index())
+        .map(|a| a.soldiers.clone())
+        .unwrap_or_default();
+    if let Some(a) = world.armies.get_mut(army_id.index()) {
+        a.prev_tile = a.tile;
+        a.tile = outside;
+        a.target_tile = outside;
+        a.path.clear();
+    }
+    for pid in soldiers {
+        if let Some(p) = world.person_mut(pid) {
+            if p.alive {
+                p.prev_tile = p.tile;
+                p.tile = outside;
+            }
+        }
+    }
+}
+
 /// Begins a formal siege on `town_id` by `besieger_army` in `war_id`.
 /// Enforces hard perimeter lockdown, computes calibrated Granary siege stores
 /// (`18..=45d` normal, `50..=75d` upgraded Granary + Deep Cistern + skilled Steward),
@@ -22,19 +183,20 @@ pub fn start_siege(
     is_amphibious: bool,
 ) -> bool {
     // Never allow a siege if the war is not active or if belligerents share an active truce!
-    let Some(war) = world.active_wars.iter().find(|w| w.id == war_id) else {
+    let Some(war) = world.active_wars.iter().find(|w| w.id == war_id).cloned() else {
         return false;
     };
-    let defender_top = world
-        .town(town_id)
-        .map(|t| crate::titles::top_liege(world, t.barony_title));
-    if let Some(dt) = defender_top {
-        if crate::war::have_active_truce(world, attacker_realm, dt) {
-            return false;
-        }
-        if !war.involves(attacker_realm) {
-            return false;
-        }
+    if !war.involves(attacker_realm) {
+        return false;
+    }
+    let defender_belligerent = crate::war::town_war_belligerent(world, &war, town_id);
+    if crate::war::have_active_truce(world, attacker_realm, defender_belligerent) {
+        return false;
+    }
+    let (held_by_enemy, is_liberation) =
+        crate::war::is_town_held_by_enemy(world, &war, attacker_realm, town_id);
+    if !held_by_enemy {
+        return false;
     }
     if world.sieges.iter().any(|s| s.town_id == town_id) {
         return true;
@@ -63,34 +225,15 @@ pub fn start_siege(
     }
     // Unwalled settlements do not undergo multi-week sieges; they fall via immediate garrison clash!
     if world.town(town_id).is_some_and(|t| t.wall_tier == 0) {
-        crate::war::resolve_unwalled_garrison_assault(world, besieger_army, town_id);
+        if is_liberation {
+            crate::war::resolve_liberation_assault(world, besieger_army, town_id);
+        } else {
+            crate::war::resolve_unwalled_garrison_assault(world, besieger_army, town_id);
+        }
         return false;
     }
-    // Guarantee the besieging army camps strictly OUTSIDE the fortification ring!
-    if let Some(atile) = world.armies.get(besieger_army.index()).map(|a| a.tile) {
-        if crate::travel::is_inside_town_perimeter(world, town_id, atile) {
-            let outside = crate::travel::find_outside_town_walkable_tile(world, town_id, 1);
-            let soldiers = world
-                .armies
-                .get(besieger_army.index())
-                .map(|a| a.soldiers.clone())
-                .unwrap_or_default();
-            if let Some(a) = world.armies.get_mut(besieger_army.index()) {
-                a.prev_tile = a.tile;
-                a.tile = outside;
-                a.target_tile = outside;
-                a.path.clear();
-            }
-            for pid in soldiers {
-                if let Some(p) = world.person_mut(pid) {
-                    if p.alive {
-                        p.prev_tile = p.tile;
-                        p.tile = outside;
-                    }
-                }
-            }
-        }
-    }
+    // Guarantee the besieging army camps directly adjacent to (and strictly OUTSIDE) the outer wall ring!
+    place_besieger_at_outer_wall(world, besieger_army, town_id);
 
     let granary_tier = world
         .buildings
@@ -194,14 +337,22 @@ pub fn start_siege(
         realm_color: atk_color,
         participants: Vec::new(),
         ttl_subticks: 20,
-        label: format!("Siege of {}", tname),
+        label: if is_liberation {
+            format!("Liberation siege of {}", tname)
+        } else {
+            format!("Siege of {}", tname)
+        },
     });
 
     crate::chronicle::log_chronicle(
         world,
         ChronicleCategory::War,
         false,
-        format!("{} laid siege to {}", aname, tname),
+        if is_liberation {
+            format!("{} began a liberation siege of {}", aname, tname)
+        } else {
+            format!("{} laid siege to {}", aname, tname)
+        },
         format!(
             "Gates locked ({} days of granary stores{}; {}).",
             stores_days,
@@ -241,22 +392,39 @@ pub fn step_day_sieges(world: &mut SimWorld) {
         };
 
         // 1. Invariant Guard: zero active siege if war ended, town fell, army gone, or truce active!
-        let war_active = world.active_wars.iter().any(|w| w.id == war_id);
+        let war_opt = world.active_wars.iter().find(|w| w.id == war_id).cloned();
         let town_alive = world.town(town_id).is_some_and(|t| t.alive);
         let army_ok = world
             .armies
             .get(army_id.index())
             .is_some_and(|a| a.active && !a.soldiers.is_empty() && a.embarked_ship.is_none());
-        let defender_top = world
-            .town(town_id)
-            .map(|t| crate::titles::top_liege(world, t.barony_title));
-        let truce_exists = defender_top
-            .is_some_and(|dt| crate::war::have_active_truce(world, attacker_realm, dt));
+        let (still_valid_target, is_liberation, truce_exists) = if let Some(ref war) = war_opt {
+            let def_b = crate::war::town_war_belligerent(world, war, town_id);
+            let (held, lib) = crate::war::is_town_held_by_enemy(world, war, attacker_realm, town_id);
+            let truce = crate::war::have_active_truce(world, attacker_realm, def_b);
+            (held, lib, truce)
+        } else {
+            (false, false, false)
+        };
 
-        if !war_active || !town_alive || !army_ok || truce_exists {
+        if war_opt.is_none() || !town_alive || !army_ok || truce_exists || !still_valid_target {
             invalid_towns.push(town_id);
             continue;
         }
+
+        // Unwalled settlements skip formal siege waiting: resolve immediately via garrison clash!
+        if world.town(town_id).is_some_and(|t| t.wall_tier == 0) {
+            invalid_towns.push(town_id);
+            if is_liberation {
+                crate::war::resolve_liberation_assault(world, army_id, town_id);
+            } else {
+                crate::war::resolve_unwalled_garrison_assault(world, army_id, town_id);
+            }
+            continue;
+        }
+
+        // Keep besieging army strictly adjacent to and outside the outer wall ring!
+        place_besieger_at_outer_wall(world, army_id, town_id);
 
         // Sync besieger army's Siegecraft engines and Naval Blockade status.
         // Era II+ besiegers (Engineering / Siegecraft / Masonry) construct on-map catapults & rams after 2 days!
@@ -314,10 +482,19 @@ pub fn step_day_sieges(world: &mut SimWorld) {
         let stores_left = if let Some(t) = world.town_mut(town_id) {
             if burn_today && t.siege_stores_days > 0 {
                 t.siege_stores_days -= 1;
+                if !open_sea_supply {
+                    t.granary_food = t.granary_food.saturating_sub(1);
+                }
             }
-            // Open unblockaded harbours receive sea food runs from fishing boats & friendly cogs!
-            if open_sea_supply && days_elapsed.is_multiple_of(4) && t.siege_stores_days < 12 {
-                t.siege_stores_days = t.siege_stores_days.saturating_add(2).min(14);
+            // Open unblockaded harbours receive steady sea food runs from fishing boats & friendly cogs!
+            if open_sea_supply {
+                if days_elapsed.is_multiple_of(4) && t.siege_stores_days <= 12 {
+                    t.siege_stores_days = t.siege_stores_days.saturating_add(2).min(14);
+                }
+                if t.siege_stores_days == 0 {
+                    t.siege_stores_days = 2;
+                }
+                t.granary_food = t.granary_food.max(10);
             }
             if port_blockaded {
                 t.blockaded_by = Some(attacker_realm);
@@ -372,8 +549,12 @@ pub fn step_day_sieges(world: &mut SimWorld) {
         if open_sea_supply {
             daily_progress = daily_progress.saturating_sub(1).max(1);
         }
-        if has_aegis {
+        if has_aegis && !is_liberation {
             daily_progress = ((daily_progress as u16 * 75) / 100).max(1) as u8;
+        }
+        if is_liberation {
+            // Sympathetic citizens inside an enemy-occupied friendly town aid the liberators!
+            daily_progress = daily_progress.saturating_add(4);
         }
 
         // Maintain active VisualSceneKind::SiegeAssault on every active siege tile!
@@ -400,7 +581,8 @@ pub fn step_day_sieges(world: &mut SimWorld) {
         }
 
         // 4. Starvation, Siege Plague & Bread Riots once Granary Stores hit 0!
-        if stores_left == 0 {
+        // (During a Liberation Siege of a friendly town, citizens resist the enemy garrison rather than starving!)
+        if stores_left == 0 && !is_liberation {
             daily_progress = daily_progress.saturating_add(4);
             world.sieges[si].bread_riot_pressure =
                 world.sieges[si].bread_riot_pressure.saturating_add(12).min(100);
@@ -541,18 +723,178 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         None => return,
     };
 
+    let is_liberation = world
+        .active_wars
+        .iter()
+        .find(|w| w.id == siege.war_id)
+        .is_some_and(|w| {
+            crate::war::is_town_held_by_enemy(world, w, siege.attacker_realm, siege.town_id).1
+        });
+    let occupier_realm_opt = world
+        .active_wars
+        .iter()
+        .find(|w| w.id == siege.war_id)
+        .and_then(|w| w.occupied_by.get(&siege.town_id).copied());
+
     if let Some(t) = world.town_mut(siege.town_id) {
         t.under_siege = None;
         t.blockaded_by = None;
         t.in_riot = false;
         t.siege_stores_days = 0;
-        t.war_scar_seasons = t.war_scar_seasons.max(8);
-        t.garrison_strength = (t.garrison_strength / 3).max(2);
+        if !is_liberation {
+            t.war_scar_seasons = t.war_scar_seasons.max(8);
+            t.garrison_strength = (t.garrison_strength / 3).max(2);
+        } else {
+            t.garrison_strength = t.garrison_strength.max(4);
+        }
     }
     for ship in &mut world.ships {
         if ship.active && ship.blockading_town == Some(siege.town_id) {
             ship.blockading_town = None;
         }
+    }
+
+    if is_liberation {
+        // Friendly Liberation Siege victory: restore control cleanly without looting or sacking own city!
+        let atk_name = world
+            .title(siege.attacker_realm)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "Liberators".to_string());
+        let occ_name = occupier_realm_opt
+            .and_then(|r| world.title(r))
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "Occupying Garrison".to_string());
+        let atk_gear = world
+            .armies
+            .get(siege.besieger_army.index())
+            .map(|a| a.gear_tier)
+            .unwrap_or(crate::types::GearTier::Tier0);
+        let atk_count = world
+            .armies
+            .get(siege.besieger_army.index())
+            .map(|a| (a.soldiers.len() as u16).max(1))
+            .unwrap_or(6);
+        let atk_comp = world
+            .armies
+            .get(siege.besieger_army.index())
+            .map(|a| a.composition)
+            .unwrap_or(crate::types::ArmyComposition {
+                infantry: atk_count,
+                cavalry: 0,
+                archers_marines: 0,
+            });
+        let mut atk_losses = 0u16;
+        if atk_count >= 5 {
+            if let Some(s_id) = world
+                .armies
+                .get(siege.besieger_army.index())
+                .and_then(|a| {
+                    a.soldiers
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&pid| Some(pid) != world.inhabited_person && world.person(pid).is_some_and(|p| p.alive))
+                })
+            {
+                crate::people::on_person_died(world, s_id, DeathCause::Battle);
+                if let Some(a) = world.armies.get_mut(siege.besieger_army.index()) {
+                    a.soldiers.retain(|&id| id != s_id);
+                    a.horses_mounted =
+                        a.horses_mounted.min(a.soldiers.len().min(u16::MAX as usize) as u16);
+                }
+                atk_losses = 1;
+            }
+        }
+        let def_garrison_cnt = world
+            .town(siege.town_id)
+            .map(|t| t.garrison_strength.max(4))
+            .unwrap_or(4);
+        let def_losses = (def_garrison_cnt / 2).clamp(1, 4);
+        let terrain = world.tile(center.0, center.1).terrain;
+        let real_atk_power = world
+            .armies
+            .get(siege.besieger_army.index())
+            .map(|a| crate::war::compute_army_power(world, a, terrain, 0))
+            .filter(|&p| p > 0)
+            .unwrap_or((atk_count as u32) * 140);
+        let real_def_power = ((def_garrison_cnt as f32 * 18.0 * def_gear.multiplier()) * 10.0)
+            .round()
+            .max(10.0) as u32;
+
+        world.active_scenes.retain(|sc| {
+            !(sc.kind == VisualSceneKind::SiegeAssault
+                && crate::travel::chebyshev_dist(sc.tile, center) <= 5)
+        });
+
+        let battle_rec = BattleRecord {
+            year: world.clock.year,
+            season: world.clock.season,
+            location: center,
+            town_id: Some(siege.town_id),
+            attacker_name: atk_name.clone(),
+            defender_name: occ_name.clone(),
+            attacker_count: atk_count,
+            defender_count: def_garrison_cnt,
+            attacker_inf: atk_comp.infantry,
+            attacker_cav: atk_comp.cavalry,
+            attacker_arch: atk_comp.archers_marines,
+            defender_inf: def_garrison_cnt,
+            defender_cav: 0,
+            defender_arch: 0,
+            attacker_power_x10: real_atk_power,
+            defender_power_x10: real_def_power,
+            attacker_gear: atk_gear,
+            defender_gear: def_gear,
+            attacker_cmd_bonus_pct: 10,
+            defender_cmd_bonus_pct: 0,
+            wall_bonus_pct: 0,
+            terrain_bonus_pct: 0,
+            attacker_roll_pct: 8,
+            defender_roll_pct: -6,
+            attacker_casualties: atk_losses,
+            defender_casualties: def_losses,
+            prisoners_taken: 0,
+            attacker_won: true,
+            summary_line: format!(
+                "{} liberated {} from {} after {} days of siege — losses {}-{}.",
+                atk_name, town_name, occ_name, siege.days_elapsed, atk_losses, def_losses
+            ),
+        };
+        if let Some(war) = world.active_wars.iter_mut().find(|w| w.id == siege.war_id) {
+            war.battles.push(battle_rec.clone());
+        }
+        let decisive_peace = crate::war::apply_liberation_war_score(
+            world,
+            siege.war_id,
+            siege.town_id,
+            siege.attacker_realm,
+        );
+        if let Some(t) = world.town_mut(siege.town_id) {
+            t.last_battle = Some(battle_rec);
+        }
+        world.counters.sieges_fallen = world.counters.sieges_fallen.saturating_add(1);
+        if let Some(a) = world.armies.get_mut(siege.besieger_army.index()) {
+            a.camped_tonight = false;
+            a.target_town = None;
+        }
+        crate::chronicle::log_chronicle(
+            world,
+            ChronicleCategory::War,
+            true,
+            format!(
+                "{} liberated {} from {} after {} days of siege",
+                atk_name, town_name, occ_name, siege.days_elapsed
+            ),
+            "Citizens threw open the gates as the occupying garrison was driven out.".to_string(),
+            Some(siege.town_id),
+            Some(center),
+            Vec::new(),
+            None,
+        );
+        if let Some(outcome) = decisive_peace {
+            crate::war::end_war(world, siege.war_id, outcome);
+        }
+        return;
     }
 
     // Transfer conserved siege loot to attacker's capital town!
@@ -561,35 +903,33 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         .and_then(|t| t.capital_town.or(t.town_id));
     if let Some(cap) = atk_capital {
         if cap != siege.town_id && loot_gold > 0 {
-            let moved = crate::economy::transfer_town_gold(world, siege.town_id, cap, loot_gold);
-            if moved == 0 {
-                if let Some(dt) = world.town_mut(siege.town_id) {
-                    dt.treasury = dt.treasury.saturating_sub(loot_gold);
-                }
-                if let Some(at) = world.town_mut(cap) {
-                    at.treasury = at.treasury.saturating_add(loot_gold);
-                }
-            }
+            let _ = crate::economy::transfer_town_gold(world, siege.town_id, cap, loot_gold);
         }
     }
 
-    // Final assault / surrender casualties (guaranteed >= 1 so zero bloodless assault logs; protect small towns <= 10!).
+    // Final assault / surrender casualties (proportional to breach violence; protect small towns <= 10!).
     let mut def_losses = 0u16;
     let mut atk_losses = 0u16;
-    let defender_victim = world.town(siege.town_id).and_then(|t| {
-        if t.residents.len() <= 10 {
-            return None;
+    let def_kill_cap: usize = if siege.breach_level >= 2 { 3 } else { 1 };
+    for _ in 0..def_kill_cap {
+        let defender_victim = world.town(siege.town_id).and_then(|t| {
+            if t.residents.len() <= 10 {
+                return None;
+            }
+            t.residents.iter().copied().find(|&pid| {
+                Some(pid) != world.inhabited_person
+                    && !crate::titles::is_sitting_ruler(world, pid)
+                    && world.person(pid).is_some_and(|p| p.alive && p.age >= 16)
+            })
+        });
+        if let Some(v) = defender_victim {
+            crate::people::on_person_died(world, v, DeathCause::Battle);
+            def_losses += 1;
+        } else {
+            break;
         }
-        t.residents.iter().copied().find(|&pid| {
-            Some(pid) != world.inhabited_person
-                && !crate::titles::is_sitting_ruler(world, pid)
-                && world.person(pid).is_some_and(|p| p.alive && p.age >= 16)
-        })
-    });
-    if let Some(v) = defender_victim {
-        crate::people::on_person_died(world, v, DeathCause::Battle);
-        def_losses += 1;
-    } else {
+    }
+    if def_losses == 0 {
         def_losses = 1;
     }
 
@@ -603,14 +943,29 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         .get(siege.besieger_army.index())
         .map(|a| (a.soldiers.len() as u16).max(1))
         .unwrap_or(6);
-    if atk_count > 3 && world.rng.chance_pct(45) {
+    let atk_kill_cap: usize = if siege.breach_level >= 2 && atk_count >= 8 {
+        2
+    } else if atk_count > 3 && world.rng.chance_pct(55) {
+        1
+    } else {
+        0
+    };
+    for _ in 0..atk_kill_cap {
         if let Some(s_id) = world
             .armies
             .get(siege.besieger_army.index())
-            .and_then(|a| a.soldiers.last().copied())
-            .filter(|&pid| Some(pid) != world.inhabited_person)
+            .and_then(|a| {
+                a.soldiers
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&pid| Some(pid) != world.inhabited_person && world.person(pid).is_some_and(|p| p.alive))
+            })
         {
             crate::people::on_person_died(world, s_id, DeathCause::Battle);
+            if let Some(a) = world.armies.get_mut(siege.besieger_army.index()) {
+                a.soldiers.retain(|&id| id != s_id);
+            }
             atk_losses += 1;
         }
     }
@@ -907,7 +1262,20 @@ pub fn lift_sieges_for_war(world: &mut SimWorld, war_id: WarId) {
         if town.under_siege == Some(war_id) || affected_towns.contains(&town.id) {
             town.under_siege = None;
             town.blockaded_by = None;
+            town.in_riot = false;
         }
+    }
+    let centers: Vec<(u16, u16)> = affected_towns
+        .iter()
+        .filter_map(|tid| world.town(*tid).map(|t| t.center))
+        .collect();
+    if !centers.is_empty() {
+        world.active_scenes.retain(|sc| {
+            !(sc.kind == VisualSceneKind::SiegeAssault
+                && centers
+                    .iter()
+                    .any(|&c| crate::travel::chebyshev_dist(sc.tile, c) <= 5))
+        });
     }
     crate::maritime::lift_blockades_for_war(world, war_id);
 }

@@ -452,6 +452,14 @@ fn draw_places_realms(app: &mut GenesisApp, ui: &mut egui::Ui, close: &mut bool)
                         } else {
                             ui.label(RichText::new(&holder_name).color(theme::TEXT_MUTED).size(11.5));
                         }
+                        if let Some(reg) = &title.regent {
+                            if title.holder != Some(reg.regent_id) {
+                                ui.label(RichText::new("| Regent:").color(theme::WARN_AMBER).size(11.5));
+                                if ui.link(RichText::new(app.world.full_name(reg.regent_id)).size(11.5)).clicked() {
+                                    jump_person = Some(reg.regent_id);
+                                }
+                            }
+                        }
                         ui.label(
                             RichText::new(format!(
                                 "| {} | Pop {} | Legitimacy {}%",
@@ -2310,6 +2318,7 @@ fn draw_target_picker_modal(app: &mut GenesisApp, ctx: &egui::Context, kind: Tar
                         let sel_town = app
                             .target_picker_state
                             .signature_target_town
+                            .filter(|tid| towns.iter().any(|(id, _)| id == tid))
                             .or_else(|| towns.first().map(|(id, _)| *id));
                         app.target_picker_state.signature_target_town = sel_town;
 
@@ -2327,22 +2336,22 @@ fn draw_target_picker_modal(app: &mut GenesisApp, ctx: &egui::Context, kind: Tar
                                     }
                                 });
                         });
-                        let people: Vec<(PersonId, String)> = app
-                            .world
-                            .people
+                        let p_start = app.world.first_alive_person.min(app.world.people.len());
+                        let people: Vec<(PersonId, String)> = app.world.people[p_start..]
                             .iter()
                             .filter(|p| p.alive && p.age >= 16 && p.id != actor_id)
                             .take(40)
                             .map(|p| (p.id, app.world.full_name(p.id)))
                             .collect();
-                        if app.target_picker_state.signature_target_person.is_none() {
-                            app.target_picker_state.signature_target_person = people.first().map(|(id, _)| *id);
-                        }
+                        let sel_person = app
+                            .target_picker_state
+                            .signature_target_person
+                            .filter(|pid| people.iter().any(|(id, _)| id == pid))
+                            .or_else(|| people.first().map(|(id, _)| *id));
+                        app.target_picker_state.signature_target_person = sel_person;
                         ui.horizontal(|ui| {
                             ui.label("Target Person:");
-                            let cur_p = app
-                                .target_picker_state
-                                .signature_target_person
+                            let cur_p = sel_person
                                 .map(|id| app.world.full_name(id))
                                 .unwrap_or_else(|| "None".to_string());
                             egui::ComboBox::from_id_salt("sig_order_person_combo")
@@ -3189,11 +3198,49 @@ fn draw_quick_search_modal(app: &mut GenesisApp, ctx: &egui::Context) {
             ui.add_space(6.0);
 
             let q = app.quick_search_query.trim().to_ascii_lowercase();
+            let fog_town_id = if app.opts.show_fog_of_war {
+                app.opts.selected_town.or_else(|| {
+                    app.world
+                        .inhabited_person
+                        .and_then(|pid| app.world.person(pid))
+                        .map(|p| p.home_town)
+                })
+            } else {
+                app.world
+                    .inhabited_person
+                    .and_then(|pid| app.world.person(pid))
+                    .map(|p| p.home_town)
+            };
+            let fog_town = fog_town_id.and_then(|tid| app.world.town(tid));
+            let is_town_known = |tid: TownId| -> bool {
+                match (fog_town_id, fog_town) {
+                    (Some(ftid), Some(ft)) => tid == ftid || ft.known_towns.contains(&tid),
+                    _ => true,
+                }
+            };
+            let is_tile_known = |tile: (u16, u16)| -> bool {
+                let Some(ft) = fog_town else {
+                    return true;
+                };
+                let vis_r2: i32 = 22 * 22;
+                let check = |c: (u16, u16)| -> bool {
+                    let dx = tile.0 as i32 - c.0 as i32;
+                    let dy = tile.1 as i32 - c.1 as i32;
+                    dx * dx + dy * dy <= vis_r2
+                };
+                if check(ft.center) {
+                    return true;
+                }
+                ft.known_towns
+                    .iter()
+                    .filter_map(|&kid| app.world.town(kid))
+                    .any(|kt| kt.alive && check(kt.center))
+            };
             let mut hits: Vec<SearchHit> = Vec::new();
 
-            // 1. Living Towns
+            // 1. Living Towns (respecting Fog of War / known_towns)
             for t in &app.world.towns {
-                if t.alive && (q.is_empty() || t.name.to_ascii_lowercase().contains(&q)) {
+                if t.alive && is_town_known(t.id) && (q.is_empty() || t.name.to_ascii_lowercase().contains(&q)) {
                     let pop = t.residents.iter().filter(|&&p| app.world.person(p).is_some_and(|x| x.alive)).count();
                     hits.push(SearchHit::Town(t.id, format!("[Town] {} ({} of {})", t.name, t.stage.label(), pop)));
                     if hits.len() >= 12 && q.is_empty() {
@@ -3201,13 +3248,28 @@ fn draw_quick_search_modal(app: &mut GenesisApp, ctx: &egui::Context) {
                     }
                 }
             }
-            // 2. Active Sovereign Realms
+            // 2. Active Sovereign Realms (only realms with at least one known town)
             for t in &app.world.titles {
                 if t.dissolved_year.is_none()
                     && t.de_facto_liege.is_none()
                     && (q.is_empty() || t.name.to_ascii_lowercase().contains(&q))
                 {
-                    if let Some(cap) = t.capital_town.or(t.town_id) {
+                    let jump_tid = t
+                        .capital_town
+                        .or(t.town_id)
+                        .filter(|&cap| is_town_known(cap))
+                        .or_else(|| {
+                            app.world
+                                .towns
+                                .iter()
+                                .find(|tw| {
+                                    tw.alive
+                                        && is_town_known(tw.id)
+                                        && titles::top_liege(&app.world, tw.barony_title) == t.id
+                                })
+                                .map(|tw| tw.id)
+                        });
+                    if let Some(cap) = jump_tid {
                         hits.push(SearchHit::Realm(cap, format!("[Realm] {} ({})", t.name, t.tier.label())));
                     }
                 }
@@ -3218,7 +3280,12 @@ fn draw_quick_search_modal(app: &mut GenesisApp, ctx: &egui::Context) {
             if !q.is_empty() {
                 // 3. Houses
                 for h in &app.world.houses {
-                    if h.name.to_ascii_lowercase().contains(&q) {
+                    let house_known = h
+                        .head_id
+                        .or(Some(h.founder_id))
+                        .and_then(|pid| app.world.person(pid))
+                        .is_some_and(|p| is_town_known(p.home_town));
+                    if house_known && h.name.to_ascii_lowercase().contains(&q) {
                         hits.push(SearchHit::House(h.id, format!("[House] House {} (Prestige {})", h.name, h.prestige)));
                         if hits.len() >= 36 {
                             break;
@@ -3228,7 +3295,7 @@ fn draw_quick_search_modal(app: &mut GenesisApp, ctx: &egui::Context) {
                 // 4. Living People
                 let p_start = app.world.first_alive_person.min(app.world.people.len());
                 for p in &app.world.people[p_start..] {
-                    if !p.alive {
+                    if !p.alive || !is_town_known(p.home_town) {
                         continue;
                     }
                     let full = app.world.full_name(p.id);
@@ -3243,7 +3310,7 @@ fn draw_quick_search_modal(app: &mut GenesisApp, ctx: &egui::Context) {
                 // 5. Mythic Sites
                 for s in &app.world.mythic_sites {
                     let nm = s.kind.name();
-                    if nm.to_ascii_lowercase().contains(&q) {
+                    if is_tile_known(s.tile) && nm.to_ascii_lowercase().contains(&q) {
                         hits.push(SearchHit::Site(s.tile, format!("[Mythic Site] {}", nm)));
                     }
                 }
@@ -3254,11 +3321,20 @@ fn draw_quick_search_modal(app: &mut GenesisApp, ctx: &egui::Context) {
                             .buried_in_ruin
                             .and_then(|rid| app.world.ruins.get(rid.index()))
                             .map(|r| r.tile);
-                        hits.push(SearchHit::Artifact(
-                            a.owner_id,
-                            ruin_tile,
-                            format!("[Artifact] {}", a.name),
-                        ));
+                        let art_known = if let Some(oid) = a.owner_id {
+                            app.world.person(oid).is_some_and(|p| is_town_known(p.home_town))
+                        } else if let Some(rt) = ruin_tile {
+                            is_tile_known(rt)
+                        } else {
+                            fog_town.is_none()
+                        };
+                        if art_known {
+                            hits.push(SearchHit::Artifact(
+                                a.owner_id,
+                                ruin_tile,
+                                format!("[Artifact] {}", a.name),
+                            ));
+                        }
                     }
                 }
             }
@@ -3317,7 +3393,7 @@ fn draw_battle_breakdown_modal(ctx: &egui::Context) {
     };
 
     let mut close = false;
-    if draw_backdrop(ctx, "battle_breakdown_backdrop") {
+    if draw_backdrop_on(ctx, "battle_breakdown_backdrop", Order::Foreground) {
         close = true;
     }
 
@@ -3572,6 +3648,14 @@ fn draw_realm_hierarchy_tree_modal(app: &mut GenesisApp, ctx: &egui::Context) {
                                             ui.label(RichText::new(format!("{}:", r_title)).color(theme::TEXT_MUTED).size(11.0));
                                             if ui.link(RichText::new(app.world.full_name(hid)).size(11.0)).clicked() {
                                                 *jump_person = Some(hid);
+                                            }
+                                            if let Some(reg) = &title.regent {
+                                                if reg.regent_id != hid {
+                                                    ui.label(RichText::new("| Regent:").color(theme::WARN_AMBER).size(11.0));
+                                                    if ui.link(RichText::new(app.world.full_name(reg.regent_id)).size(11.0)).clicked() {
+                                                        *jump_person = Some(reg.regent_id);
+                                                    }
+                                                }
                                             }
                                             // Show contract & loyalty to direct liege!
                                             if depth > 0 && !is_crown_held {

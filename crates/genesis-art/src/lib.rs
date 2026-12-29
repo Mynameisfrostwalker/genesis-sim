@@ -385,7 +385,8 @@ mod tests {
         }
 
         // Place sample buildings inside & outside the walls (incl. 4 crop stages, overgrown cottage, Great Work)
-        let bldg_defs: [(BuildingKind, u8, (u16, u16), u8, u8, Option<GreatWorkKind>); 18] = [
+        type TestBldgDef = (BuildingKind, u8, (u16, u16), u8, u8, Option<GreatWorkKind>);
+        let bldg_defs: [TestBldgDef; 18] = [
             (BuildingKind::TownHall, 4, (18, 16), 0, 0, None),
             (BuildingKind::Temple, 4, (16, 15), 0, 0, Some(GreatWorkKind::GreatCathedral)),
             (BuildingKind::Dwelling, 3, (15, 16), 0, 0, None),
@@ -914,6 +915,7 @@ mod tests {
             colonial_charter_vassal: false,
             food_price_bp: 120,
             dynamic_wage_bp: 100,
+            buildings_rev: 0,
             senate_last_vote: Some("Senate approved Granary expansion (5 yea, 1 nay)".to_string()),
         }];
 
@@ -921,7 +923,7 @@ mod tests {
         let road_wear = vec![0u8; tiles.len()];
 
         SimWorld {
-            save_version: 1,
+            save_version: genesis_sim::save::SAVE_VERSION,
             first_alive_person: 0,
             first_active_ship: 0,
             first_active_army: 0,
@@ -1251,7 +1253,7 @@ mod tests {
             };
             let buf = engine.render_world(&world, &cam, &opts, 256, 192);
             assert_eq!(buf.pixels.len(), 256 * 192 * 4);
-            assert!(buf.pixels.chunks_exact(4).all(|px| px[3] == 255));
+            assert!(buf.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         }
     }
 
@@ -1271,7 +1273,9 @@ mod tests {
         // Verify yellow camera viewport rectangle pixels exist
         assert!(
             mm.pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|px| px[0] >= 240 && px[1] >= 200 && px[2] <= 90),
             "Minimap must draw the yellow camera viewport box"
         );
@@ -1473,8 +1477,10 @@ mod tests {
             center_y: 18.0,
             zoom: 1.5,
         };
-        let mut opts = RenderOptions::default();
-        opts.map_mode = MapMode::Faiths;
+        let opts = RenderOptions {
+            map_mode: MapMode::Faiths,
+            ..Default::default()
+        };
         let frame = engine.render_world(&world, &cam, &opts, 320, 240);
         assert_eq!(frame.width, 320);
         assert_eq!(frame.height, 240);

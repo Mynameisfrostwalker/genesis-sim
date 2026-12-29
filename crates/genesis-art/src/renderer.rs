@@ -1690,6 +1690,47 @@ pub fn render_world_into(
 
     // 4j. Visual Street Scene FX (`world.active_scenes`: Clashes, Riots, Sieges, Duels, Miracles!)
     for scene in &world.active_scenes {
+        if scene.ttl_subticks == 0 {
+            continue;
+        }
+        if scene.kind == VisualSceneKind::FieldClash {
+            // Stop FieldClash battle cloud VFX immediately when an army battle has ended.
+            let mut has_army_context = false;
+            let mut any_army_engaged = false;
+            for &pid in &scene.participants {
+                if let Some(p) = world.person(pid) {
+                    if let ActivityMode::InArmy { army_id } = p.activity {
+                        has_army_context = true;
+                        if world
+                            .armies
+                            .get(army_id.index())
+                            .is_some_and(|a| a.active && a.engaged_with.is_some())
+                        {
+                            any_army_engaged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !any_army_engaged {
+                let army_start = world.first_active_army.min(world.armies.len());
+                for army in &world.armies[army_start..] {
+                    if !army.active {
+                        continue;
+                    }
+                    if army.tile.0.abs_diff(scene.tile.0) <= 2 && army.tile.1.abs_diff(scene.tile.1) <= 2 {
+                        has_army_context = true;
+                        if army.engaged_with.is_some() {
+                            any_army_engaged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if has_army_context && !any_army_engaged {
+                continue;
+            }
+        }
         let (tx, ty) = (scene.tile.0 as i32, scene.tile.1 as i32);
         if tx + 4 < min_tx || tx - 4 >= max_tx || ty + 4 < min_ty || ty - 4 >= max_ty {
             continue;

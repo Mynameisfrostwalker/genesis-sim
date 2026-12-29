@@ -5,20 +5,20 @@
 //! Owned in Wave 2B by `sim-war-mystic`.
 
 use crate::id::{
-    BuildingId, CampId, CultureId, HookId, LoanId, OrderId,
-    PersonId, PropertyId, SchemeId, SecretId, ShipId, TitleId, TownId,
+    CampId, CultureId, HookId, LoanId, OrderId, PersonId, PropertyId, SchemeId, SecretId, ShipId,
+    TitleId, TownId,
 };
 use crate::types::{
-    ActivityMode, AuthorityLevel, Betrothal, Building, BuildingKind, BurgherRank, CampKind,
-    ChronicleCategory, CommandResult, CommonerWork, CopingTrait, CouncilSeat, CropKind,
-    CulturalTradition, Culture, DeathCause, DebtLoan, DilemmaCard, DilemmaChoice, DiplomaticPact,
-    FeudalContract, FieldMission, FieldMissionKind, FoundingOrigin, GovernmentForm,
-    HeirCandidate, HolyOrder, HookStrength, InhabitGateAction, InteractionKind, InteractionOption,
-    LandlessCamp, LifePathKind, LifePathProgress, ObligationLevel, OpinionModifier, OrderKind,
-    OutcastKind, PactKind, PlayerCommand, Property, RelationshipKind, RoleBarKind, SchemeKind,
-    Secret, SecretKind, Ship, ShipKind, SignatureOrderKind, SocialRole, SuccessionHandoff,
-    SuccessionLaw, TechId, TerrainKind, Title, TitleTier, TownTask, Trait, WarDirective,
-    WarOutcome, WayOfLife, CULTURE_HYBRID_MIN_ACCEPTANCE, LIFE_PATH_TOTAL_STEPS, MIN_TOWN_SPACING,
+    ActivityMode, AuthorityLevel, Betrothal, BuildingKind, BurgherRank, CampKind,
+    ChronicleCategory, CommandResult, CommonerWork, CopingTrait, CouncilSeat, CulturalTradition,
+    Culture, DeathCause, DebtLoan, DilemmaCard, DilemmaChoice, FeudalContract, FieldMission,
+    FieldMissionKind, FoundingOrigin, GovernmentForm, HeirCandidate, HolyOrder, HookStrength,
+    InhabitGateAction, InteractionKind, InteractionOption, LandlessCamp, LifePathKind,
+    LifePathProgress, ObligationLevel, OpinionModifier, OrderKind, OutcastKind, PactKind,
+    PlayerCommand, RelationshipKind, RoleBarKind, SchemeKind, Secret, SecretKind, Ship, ShipKind,
+    SignatureOrderKind, SocialRole, SuccessionHandoff, SuccessionLaw, TechId, TerrainKind, Title,
+    TitleTier, TownTask, Trait, WarDirective, WarOutcome, WayOfLife,
+    CULTURE_HYBRID_MIN_ACCEPTANCE, LIFE_PATH_TOTAL_STEPS, MIN_TOWN_SPACING,
 };
 use crate::world::SimWorld;
 use std::collections::{BTreeMap, BTreeSet};
@@ -547,6 +547,37 @@ const ALL_INTERACTIONS: [(InteractionKind, &str, &str, u32); 39] = [
     (InteractionKind::EnnobleOrKnight, "Ennoble / Dub Knight", "Feudal & Civic", 20),
 ];
 
+fn matching_betrothal_ids(
+    world: &SimWorld,
+    actor: PersonId,
+    target: PersonId,
+) -> Vec<crate::id::BetrothalId> {
+    let mut ids = Vec::new();
+    if let (Some(a), Some(t)) = (world.person(actor), world.person(target)) {
+        if let Some(bid) = a.betrothal {
+            if t.betrothal == Some(bid) {
+                ids.push(bid);
+            }
+        }
+    }
+    for b in &world.betrothals {
+        let direct = (b.person_a == actor && b.person_b == target)
+            || (b.person_a == target && b.person_b == actor);
+        let parent_of_a = world
+            .person(b.person_a)
+            .is_some_and(|p| p.father == Some(actor) || p.mother == Some(actor));
+        let parent_of_b = world
+            .person(b.person_b)
+            .is_some_and(|p| p.father == Some(actor) || p.mother == Some(actor));
+        let matches_parent =
+            (parent_of_a && b.person_b == target) || (parent_of_b && b.person_a == target);
+        if (direct || matches_parent) && !ids.contains(&b.id) {
+            ids.push(b.id);
+        }
+    }
+    ids
+}
+
 /// Returns ALL 39 targeted click-any-NPC interactions between `actor` and `target`
 /// with live opinion/acceptance % math, Hook availability, child `< 16` gate,
 /// `SwearVengeance` deduplication, and strictly trait-matched Stress preview!
@@ -566,8 +597,9 @@ pub fn get_targeted_interactions(
     let is_child = a.age < 16;
     let is_imprisoned = matches!(a.activity, ActivityMode::Imprisoned { .. });
     let actor_primary = crate::titles::primary_title(world, actor);
-    let actor_is_ruler = matches!(a.role, SocialRole::Ruler { .. })
-        && (actor_primary.is_some() || crate::titles::regency_title(world, actor).is_some());
+    let actor_ruler_title = actor_primary;
+    let actor_is_ruler =
+        matches!(a.role, SocialRole::Ruler { .. }) && actor_primary.is_some();
     let target_imprisoned = matches!(t.activity, ActivityMode::Imprisoned { .. });
     let already_sworn = a.relations.get(&target) == Some(&RelationshipKind::SwornVengeance);
 
@@ -618,15 +650,16 @@ pub fn get_targeted_interactions(
             continue;
         }
         // 3. STRICT Live Target Validity Filtering (zero dead/impossible actions cluttering panels)
-        let on_actor_council = actor_primary
+        let on_actor_council = actor_ruler_title
             .and_then(|pt| world.title(pt))
             .is_some_and(|ti| ti.council.contains(target));
-        let target_is_my_vassal = actor_primary.is_some_and(|ap| {
+        let target_is_my_vassal = actor_ruler_title.is_some_and(|ap| {
             crate::titles::primary_title(world, target).is_some_and(|tt| {
-                let my_top = crate::titles::top_liege(world, ap);
-                tt != my_top && crate::titles::top_liege(world, tt) == my_top
+                tt != ap && crate::titles::title_is_under_or_eq(world, tt, ap)
             })
         });
+        let close_kin = is_close_kin(a, t);
+        let has_betrothal_link = !matching_betrothal_ids(world, actor, target).is_empty();
         let hide_for_target = match kind {
             InteractionKind::Execute | InteractionKind::Pardon => !target_imprisoned,
             InteractionKind::Imprison | InteractionKind::BanishExile => {
@@ -640,7 +673,7 @@ pub fn get_targeted_interactions(
             InteractionKind::EnnobleOrKnight => {
                 t.age < 16 || crate::titles::is_sitting_ruler(world, target)
             }
-            InteractionKind::BreakBetrothal => a.betrothal.is_none() || a.betrothal != t.betrothal,
+            InteractionKind::BreakBetrothal => !has_betrothal_link,
             InteractionKind::LegitimizeBastard => {
                 !t.is_bastard || (t.father != Some(actor) && t.mother != Some(actor))
             }
@@ -653,10 +686,21 @@ pub fn get_targeted_interactions(
             }
             InteractionKind::RecruitSchemeAgent => !has_active_scheme,
             InteractionKind::ProposeMarriage => {
-                t.age < 16 || a.spouse.is_some() || t.spouse.is_some()
+                t.age < 16
+                    || a.spouse.is_some()
+                    || t.spouse.is_some()
+                    || close_kin
+                    || a.gender == t.gender
+                    || (a.betrothal.is_some() && a.betrothal != t.betrothal)
+                    || (t.betrothal.is_some() && a.betrothal != t.betrothal)
             }
             InteractionKind::ArrangeBetrothal => {
-                a.spouse.is_some() || t.spouse.is_some() || a.betrothal.is_some() || t.betrothal.is_some()
+                a.spouse.is_some()
+                    || t.spouse.is_some()
+                    || a.betrothal.is_some()
+                    || t.betrothal.is_some()
+                    || close_kin
+                    || a.gender == t.gender
             }
             InteractionKind::SwearVengeance => already_sworn,
             _ => false,
@@ -668,10 +712,15 @@ pub fn get_targeted_interactions(
         let mut enabled = true;
         let mut disabled_reason: Option<String> = None;
 
-        if is_child {
+        if is_child && kind != InteractionKind::BreakBetrothal {
             enabled = false;
             disabled_reason = Some("Too young (under 16)".to_string());
-        } else if is_imprisoned && !matches!(kind, InteractionKind::Sway | InteractionKind::GiftGold) {
+        } else if is_imprisoned
+            && !matches!(
+                kind,
+                InteractionKind::Sway | InteractionKind::GiftGold | InteractionKind::BreakBetrothal
+            )
+        {
             enabled = false;
             disabled_reason = Some("Cannot act while imprisoned.".to_string());
         } else if a.wealth < gold_cost {
@@ -690,6 +739,12 @@ pub fn get_targeted_interactions(
                     if t.age < 16 || a.spouse.is_some() || t.spouse.is_some() {
                         enabled = false;
                         disabled_reason = Some("Both must be unmarried adults (16+).".to_string());
+                    } else if close_kin {
+                        enabled = false;
+                        disabled_reason = Some("Cannot marry close kin.".to_string());
+                    } else if a.gender == t.gender {
+                        enabled = false;
+                        disabled_reason = Some("Dynastic marriage requires an eligible match.".to_string());
                     }
                 }
                 InteractionKind::ArrangeBetrothal => {
@@ -699,7 +754,7 @@ pub fn get_targeted_interactions(
                     }
                 }
                 InteractionKind::BreakBetrothal => {
-                    if a.betrothal.is_none() || a.betrothal != t.betrothal {
+                    if !has_betrothal_link {
                         enabled = false;
                         disabled_reason = Some("No active betrothal with this person.".to_string());
                     }
@@ -1123,20 +1178,8 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
                 if !crate::diplomacy::can_towns_interact(world, ac, dc, true, false) {
                     return CommandResult::err("Target realm is not yet known or reachable.");
                 }
-                let already = world.pacts.iter().any(|p| {
-                    p.kind == pact_kind
-                        && ((p.realm_a == my_top && p.realm_b == target_top)
-                            || (p.realm_a == target_top && p.realm_b == my_top))
-                });
-                if !already {
-                    let id = world.alloc_pact_id();
-                    world.pacts.push(DiplomaticPact {
-                        id,
-                        kind: pact_kind,
-                        realm_a: my_top,
-                        realm_b: target_top,
-                        created_year: world.clock.year,
-                    });
+                if let Err(e) = crate::diplomacy::form_pact(world, my_top, target_top, pact_kind) {
+                    return CommandResult::err(e);
                 }
                 // Dispatch a visible DiplomaticEnvoy walker from capital to target capital!
                 if let Some(dest_tile) = world.town(dc).map(|t| t.center) {
@@ -1541,6 +1584,33 @@ fn advance_life_path_step(
     }
 }
 
+fn is_close_kin(a: &crate::types::Person, b: &crate::types::Person) -> bool {
+    if a.id == b.id {
+        return true;
+    }
+    if a.father == Some(b.id)
+        || a.mother == Some(b.id)
+        || b.father == Some(a.id)
+        || b.mother == Some(a.id)
+        || a.children.contains(&b.id)
+        || b.children.contains(&a.id)
+    {
+        return true;
+    }
+    (a.father.is_some() && a.father == b.father) || (a.mother.is_some() && a.mother == b.mother)
+}
+
+fn global_fleet_cap(world: &SimWorld) -> usize {
+    match world.rules.map_size {
+        crate::types::WorldSize::Small => 24,
+        crate::types::WorldSize::Standard => 36,
+        crate::types::WorldSize::Grand => 56,
+        crate::types::WorldSize::Vast => 80,
+        crate::types::WorldSize::Colossal => 110,
+        crate::types::WorldSize::Titanic => 140,
+    }
+}
+
 fn can_govern_town(world: &SimWorld, town_id: TownId) -> bool {
     let Some(actor) = world.inhabited_person else {
         return true; // God Mode
@@ -1554,10 +1624,14 @@ fn can_govern_town(world: &SimWorld, town_id: TownId) -> bool {
     let Some(barony) = world.town(town_id).map(|t| t.barony_title) else {
         return false;
     };
-    let top = crate::titles::top_liege(world, barony);
-    world.title(barony).is_some_and(|t| t.holder == Some(actor))
-        || world.title(top).is_some_and(|t| t.holder == Some(actor))
-        || crate::titles::regency_title(world, actor).is_some_and(|rt| rt == barony || rt == top)
+    // Walk full de facto hierarchy (Barony -> Duchy -> Vassal Kingdom -> Kingdom -> Empire)
+    // so Vassal Dukes, Vassal Kings, Sovereign Rulers, and active Regents can all govern their own towns!
+    world.titles.iter().any(|t| {
+        t.dissolved_year.is_none()
+            && (t.holder == Some(actor)
+                || t.regent.as_ref().is_some_and(|r| r.regent_id == actor))
+            && crate::titles::title_is_under_or_eq(world, barony, t.id)
+    })
 }
 
 fn target_in_ruler_jurisdiction(world: &SimWorld, ruler: PersonId, target: PersonId) -> bool {
@@ -1586,6 +1660,7 @@ fn find_local_property_tile(world: &SimWorld, town_id: TownId, kind: BuildingKin
     let town = world.town(town_id)?;
     let center = town.center;
     let land_id = town.landmass_id;
+    let has_scaffold_at = |ux: u16, uy: u16| world.scaffolds.iter().any(|s| s.tile == (ux, uy));
     if kind == BuildingKind::Dock {
         let (px, py) = town.port_tile?;
         for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
@@ -1598,6 +1673,7 @@ fn find_local_property_tile(world: &SimWorld, town_id: TownId, kind: BuildingKin
                     && tile.building.is_none()
                     && tile.wall == crate::types::WallKind::None
                     && tile.site.is_none()
+                    && !has_scaffold_at(ux, uy)
                 {
                     return Some((ux, uy));
                 }
@@ -1619,6 +1695,7 @@ fn find_local_property_tile(world: &SimWorld, town_id: TownId, kind: BuildingKin
                         && tile.building.is_none()
                         && tile.wall == crate::types::WallKind::None
                         && tile.site.is_none()
+                        && !has_scaffold_at(ux, uy)
                     {
                         return Some((ux, uy));
                     }
@@ -1655,6 +1732,14 @@ fn handle_buy_or_commission_property(
             return CommandResult::err("That property is not located in the selected town.");
         }
         if prop.owner_id == Some(pid) {
+            let today = world.clock.total_days;
+            if world
+                .person(pid)
+                .and_then(|p| p.cooldowns.get("prop_upgrade").copied())
+                .is_some_and(|exp| today < exp)
+            {
+                return CommandResult::err("Already upgraded a property this season (1-season cooldown).");
+            }
             let cur_tier = world
                 .buildings
                 .get(prop.building_id.index())
@@ -1663,29 +1748,52 @@ fn handle_buy_or_commission_property(
             if cur_tier >= 4 {
                 return CommandResult::err("Property is already at maximum Tier 4.");
             }
+            let next_tier = cur_tier + 1;
+            if let Err(reason) = crate::buildings::can_build(world, town_id, prop.kind, next_tier, true) {
+                return CommandResult::err(reason);
+            }
+            if world.scaffolds.iter().any(|s| s.target_building == Some(prop.building_id)) {
+                return CommandResult::err("An upgrade scaffold is already underway for this property.");
+            }
             let upgrade_cost = 40u32 * (cur_tier as u32);
             if wealth < upgrade_cost {
                 return CommandResult::err(format!("Upgrading requires {}g (have {}g).", upgrade_cost, wealth));
             }
-            if let Some(p) = world.person_mut(pid) {
-                p.wealth = p.wealth.saturating_sub(upgrade_cost);
-                p.prestige += 15;
+            // Conserve gold: transfer upgrade fee into town treasury, then queue real scaffold with material costs!
+            let moved = crate::economy::transfer_person_town_gold(world, pid, town_id, upgrade_cost, true);
+            if moved < upgrade_cost {
+                return CommandResult::err("Unable to pay upgrade fee.");
             }
-            if let Some(b) = world.buildings.get_mut(prop.building_id.index()) {
-                b.tier = (b.tier + 1).min(4);
+            if let Err(reason) = crate::buildings::queue_scaffold(
+                world,
+                town_id,
+                prop.kind,
+                next_tier,
+                Some(prop.building_id),
+            ) {
+                // Refund on failure — validate-before-cost guarantee!
+                let _ = crate::economy::transfer_person_town_gold(world, pid, town_id, moved, false);
+                return CommandResult::err(reason);
+            }
+            if let Some(tw) = world.town_mut(town_id) {
+                tw.buildings_rev = tw.buildings_rev.wrapping_add(1);
+            }
+            if let Some(p) = world.person_mut(pid) {
+                p.prestige += 15;
+                p.cooldowns.insert("prop_upgrade".to_string(), today.saturating_add(8));
             }
             if let Some(mp) = world.properties.get_mut(prop_id.index()) {
                 mp.estimated_value = mp.estimated_value.saturating_add(upgrade_cost);
                 mp.rent_per_season = mp.rent_per_season.saturating_add(4);
-                if cur_tier + 1 >= 4 {
+                if next_tier >= 4 {
                     mp.is_noble_estate = true;
                 }
             }
             advance_life_path_step(world, pid, LifePathKind::CraftAndMerchant, 2);
             return CommandResult::ok(format!(
-                "Upgraded {} to Tier {} for {}g!",
+                "Queued Tier {} upgrade scaffold for {} ({}g)!",
+                next_tier,
                 prop.kind.label(),
-                cur_tier + 1,
                 upgrade_cost
             ));
         }
@@ -1693,17 +1801,26 @@ fn handle_buy_or_commission_property(
         if wealth < price {
             return CommandResult::err(format!("Buying this property requires {}g (have {}g).", price, wealth));
         }
-        if let Some(p) = world.person_mut(pid) {
-            p.wealth = p.wealth.saturating_sub(price);
-            if !p.owned_properties.contains(&prop_id) {
-                p.owned_properties.push(prop_id);
-            }
-            p.prestige += 15;
-        }
         if let Some(prev) = prop.owner_id {
+            if let Some(p) = world.person_mut(pid) {
+                p.wealth = p.wealth.saturating_sub(price);
+                if !p.owned_properties.contains(&prop_id) {
+                    p.owned_properties.push(prop_id);
+                }
+                p.prestige += 15;
+            }
             if let Some(pp) = world.person_mut(prev) {
                 pp.wealth = pp.wealth.saturating_add(price);
                 pp.owned_properties.retain(|&id| id != prop_id);
+            }
+        } else {
+            // Unowned civic property: pay into town treasury so 100% of gold is conserved!
+            let _ = crate::economy::transfer_person_town_gold(world, pid, town_id, price, true);
+            if let Some(p) = world.person_mut(pid) {
+                if !p.owned_properties.contains(&prop_id) {
+                    p.owned_properties.push(prop_id);
+                }
+                p.prestige += 15;
             }
         }
         if let Some(mp) = world.properties.get_mut(prop_id.index()) {
@@ -1713,7 +1830,7 @@ fn handle_buy_or_commission_property(
         return CommandResult::ok(format!("Purchased {} for {}g!", prop.kind.label(), price));
     }
 
-    // Case B: Commission a new building/property in this visited town (strictly respects can_build!)
+    // Case B: Commission a new building/property in this visited town via real scaffold & material costs!
     if let Err(reason) = crate::buildings::can_build(world, town_id, kind, 1, false) {
         return CommandResult::err(reason);
     }
@@ -1734,56 +1851,31 @@ fn handle_buy_or_commission_property(
             wealth
         ));
     }
-    let Some(tile) = find_local_property_tile(world, town_id, kind) else {
+    if find_local_property_tile(world, town_id, kind).is_none() {
         return CommandResult::err("No free buildable tile available in this town.");
-    };
-    let bid = BuildingId(world.buildings.len() as u32);
-    let prop_id = PropertyId(world.properties.len() as u32);
-    world.buildings.push(Building {
-        id: bid,
-        town_id,
-        kind,
-        tier: 1,
-        tile,
-        condition: 100,
-        property_id: Some(prop_id),
-        crop_growth: 0,
-        crop_kind: CropKind::Wheat,
-        soil_health: 100,
-        abandoned_years: 0,
-        great_work: None,
-    });
-    let tidx = world.tile_idx(tile.0, tile.1);
-    if tidx < world.tiles.len() {
-        world.tiles[tidx].building = Some(bid);
     }
-    world.properties.push(Property {
-        id: prop_id,
-        town_id,
-        building_id: bid,
-        kind,
-        owner_id: Some(pid),
-        tenants: Vec::new(),
-        apprentices: Vec::new(),
-        estimated_value: cost,
-        rent_per_season: (cost / 8).max(4),
-        is_noble_estate: false,
-    });
-    if let Some(p) = world.person_mut(pid) {
-        p.wealth = p.wealth.saturating_sub(cost);
-        p.owned_properties.push(prop_id);
-        p.prestige += 18;
+    let moved = crate::economy::transfer_person_town_gold(world, pid, town_id, cost, true);
+    if moved < cost {
+        return CommandResult::err("Insufficient gold to commission property.");
+    }
+    if let Err(reason) = crate::buildings::queue_scaffold(world, town_id, kind, 1, None) {
+        let _ = crate::economy::transfer_person_town_gold(world, pid, town_id, moved, false);
+        return CommandResult::err(reason);
     }
     if let Some(tw) = world.town_mut(town_id) {
-        tw.buildings.push(bid);
-        tw.properties.push(prop_id);
-        if kind == BuildingKind::Dock && tw.dock_tier == 0 {
-            tw.dock_tier = 1;
-        }
+        tw.buildings_rev = tw.buildings_rev.wrapping_add(1);
+    }
+    if let Some(p) = world.person_mut(pid) {
+        p.prestige += 18;
     }
     advance_life_path_step(world, pid, LifePathKind::CraftAndMerchant, 2);
     let tname = world.town(town_id).map(|t| t.name.clone()).unwrap_or_default();
-    CommandResult::ok(format!("Commissioned a new {} in {} for {}g!", kind.label(), tname, cost))
+    CommandResult::ok(format!(
+        "Commissioned a {} scaffold in {} for {}g (awaiting timber/stone builders)!",
+        kind.label(),
+        tname,
+        cost
+    ))
 }
 
 fn find_adjacent_sea_tile(world: &SimWorld, town_id: TownId) -> Option<(u16, u16)> {
@@ -1793,11 +1885,10 @@ fn find_adjacent_sea_tile(world: &SimWorld, town_id: TownId) -> Option<(u16, u16
             for dy in -r..=r {
                 let nx = center.0 as i32 + dx;
                 let ny = center.1 as i32 + dy;
-                if world.in_bounds(nx, ny) {
-                    let t = world.tile(nx as u16, ny as u16).terrain;
-                    if matches!(t, TerrainKind::ShallowWater | TerrainKind::DeepOcean) {
-                        return Some((nx as u16, ny as u16));
-                    }
+                if world.in_bounds(nx, ny)
+                    && crate::topology::is_ocean_tile(world, nx as u16, ny as u16)
+                {
+                    return Some((nx as u16, ny as u16));
                 }
             }
         }
@@ -1818,13 +1909,16 @@ fn handle_buy_personal_trade_ship(world: &mut SimWorld, town_id: TownId) -> Comm
     if !has_ocean {
         return CommandResult::err("This inland town has no sea access.");
     }
+    if world.ships.iter().filter(|s| s.active).count() >= global_fleet_cap(world) {
+        return CommandResult::err("World fleet cap reached; cannot commission another ship right now.");
+    }
     let cost = 75u32;
     let wealth = world.person(pid).map(|p| p.wealth).unwrap_or(0);
     if wealth < cost {
         return CommandResult::err(format!("Buying a Trade Cog requires {}g (have {}g).", cost, wealth));
     }
     let Some(sea_tile) = find_adjacent_sea_tile(world, town_id) else {
-        return CommandResult::err("No navigable coastal water near this port.");
+        return CommandResult::err("No navigable ocean water near this port.");
     };
     let realm_id = crate::titles::town_top_realm(world, town_id);
     let sid = ShipId(world.ships.iter().map(|s| s.id.0).max().map_or(0, |m| m + 1));
@@ -1848,8 +1942,9 @@ fn handle_buy_personal_trade_ship(world: &mut SimWorld, town_id: TownId) -> Comm
         returning: false,
         active: true,
     });
+    // Conserve gold: pay shipwright fee into the port town's treasury!
+    let _ = crate::economy::transfer_person_town_gold(world, pid, town_id, cost, true);
     if let Some(p) = world.person_mut(pid) {
-        p.wealth = p.wealth.saturating_sub(cost);
         p.prestige += 25;
     }
     if let Some(tw) = world.town_mut(town_id) {
@@ -1974,10 +2069,20 @@ fn handle_found_adventurer_or_merc_band(world: &mut SimWorld, kind: CampKind) ->
                 },
             };
         }
+        crate::travel::register_field_traveler(world, mid);
         if outcast_kind == OutcastKind::Outlaw {
+            crate::politics::strip_outlaw_properties(world, mid);
             if let Some(tw) = world.town_mut(home) {
                 tw.residents.retain(|&r| r != mid);
             }
+        }
+    }
+    // Conserve 100% of gold: 30g into camp treasury, remaining 10g to home town outfitters!
+    let camp_seed = 30u32.min(cost);
+    let outfitter_fee = cost.saturating_sub(camp_seed);
+    if outfitter_fee > 0 {
+        if let Some(tw) = world.town_mut(home) {
+            tw.treasury = tw.treasury.saturating_add(outfitter_fee);
         }
     }
     let band_name = format!("{}'s Company", world.full_name(pid));
@@ -1989,7 +2094,7 @@ fn handle_found_adventurer_or_merc_band(world: &mut SimWorld, kind: CampKind) ->
         members,
         tile: camp_tile,
         target_tile: camp_tile,
-        treasury: 30,
+        treasury: camp_seed,
         rations_days: 24,
         hired_by: None,
         unpaid_seasons: 0,
@@ -2015,8 +2120,8 @@ fn handle_buy_mayor_charter_or_ennoblement(world: &mut SimWorld, town_id: TownId
     if wealth < cost {
         return CommandResult::err(format!("Charter / Ennoblement requires {}g (have {}g).", cost, wealth));
     }
+    let _ = crate::economy::transfer_person_town_gold(world, pid, town_id, cost, true);
     if let Some(p) = world.person_mut(pid) {
-        p.wealth = p.wealth.saturating_sub(cost);
         p.prestige += 50;
     }
     if !crate::titles::is_sitting_ruler(world, pid) {
@@ -2031,6 +2136,26 @@ fn handle_go_on_pilgrimage(world: &mut SimWorld, target_town: TownId) -> Command
     let Some(pid) = require_adult_inhabited(world) else {
         return CommandResult::err("Too young (under 16) or not inhabiting a character.");
     };
+    let today = world.clock.total_days;
+    if world
+        .person(pid)
+        .and_then(|p| p.cooldowns.get("pilgrimage").copied())
+        .is_some_and(|exp| today < exp)
+    {
+        return CommandResult::err("You recently embarked on a pilgrimage (1-year cooldown).");
+    }
+    let Some((home, in_town)) = world
+        .person(pid)
+        .map(|p| (p.home_town, matches!(p.activity, ActivityMode::InTown { .. })))
+    else {
+        return CommandResult::err("Inhabited character not found.");
+    };
+    if !in_town {
+        return CommandResult::err("You must be in town before departing on a pilgrimage.");
+    }
+    if target_town == home {
+        return CommandResult::err("Choose another town as your pilgrimage destination.");
+    }
     let Some((dest_center, dest_name)) = world
         .town(target_town)
         .filter(|t| t.alive)
@@ -2038,7 +2163,6 @@ fn handle_go_on_pilgrimage(world: &mut SimWorld, target_town: TownId) -> Command
     else {
         return CommandResult::err("Pilgrimage destination is not a living town.");
     };
-    let home = world.person(pid).map(|p| p.home_town).unwrap_or(TownId(0));
     if !crate::travel::start_field_mission(
         world,
         pid,
@@ -2051,6 +2175,7 @@ fn handle_go_on_pilgrimage(world: &mut SimWorld, target_town: TownId) -> Command
     }
     if let Some(p) = world.person_mut(pid) {
         p.prestige += 15;
+        p.cooldowns.insert("pilgrimage".to_string(), today.saturating_add(32));
     }
     world.divine_favour = world.divine_favour.saturating_add(4).min(500);
     advance_life_path_step(world, pid, LifePathKind::Faith, 1);
@@ -2128,6 +2253,10 @@ fn handle_found_or_join_order(world: &mut SimWorld, town_id: TownId) -> CommandR
     let oid = OrderId(world.orders.len() as u32);
     let mut members = BTreeSet::new();
     members.insert(pid);
+    world.economy_ledger.total_minted_gold = world
+        .economy_ledger
+        .total_minted_gold
+        .saturating_add(50);
     world.orders.push(HolyOrder {
         id: oid,
         name: oname.clone(),
@@ -2211,6 +2340,9 @@ fn handle_found_inland_colony(
     }
 
     if is_overseas {
+        if world.ships.iter().filter(|s| s.active).count() >= global_fleet_cap(world) {
+            return CommandResult::err("World fleet cap reached; cannot launch another colonial ship.");
+        }
         let port_ok = world
             .town(home)
             .is_some_and(|t| t.has_ocean_access && t.dock_tier >= 1 && t.known_techs.contains(&TechId::Sailing));
@@ -2227,13 +2359,20 @@ fn handle_found_inland_colony(
         let Some(goal_sea) = crate::maritime::find_nearby_sea_tile(world, site) else {
             return CommandResult::err("Selected overseas site has no adjacent navigable coast.");
         };
-        if paid_personal {
-            if let Some(p) = world.person_mut(pid) {
-                p.wealth = p.wealth.saturating_sub(cost);
-            }
-        } else if let Some(tw) = world.town_mut(home) {
-            tw.treasury = tw.treasury.saturating_sub(cost);
+        let port_wb = crate::topology::water_body_at(world, port_sea.0, port_sea.1);
+        let goal_wb = crate::topology::water_body_at(world, goal_sea.0, goal_sea.1);
+        if port_wb == 0
+            || goal_wb == 0
+            || port_wb != goal_wb
+            || !crate::topology::is_ocean_tile(world, port_sea.0, port_sea.1)
+            || !crate::topology::is_ocean_tile(world, goal_sea.0, goal_sea.1)
+        {
+            return CommandResult::err("Target coast lies on a disconnected water body or inland lake.");
         }
+        if paid_personal {
+            let _ = crate::economy::transfer_person_town_gold(world, pid, home, cost, true);
+        }
+        crate::economy::destroy_gold_from_town(world, home, cost);
         let realm_id = crate::titles::town_top_realm(world, home);
         let sid = ShipId(world.ships.len() as u32);
         for &vid in &volunteers {
@@ -2292,11 +2431,9 @@ fn handle_found_inland_colony(
         return CommandResult::err("Could not dispatch settler expedition (town may be under siege).");
     }
     if paid_personal {
-        if let Some(p) = world.person_mut(pid) {
-            p.wealth = p.wealth.saturating_sub(cost);
-        }
-    } else if let Some(tw) = world.town_mut(home) {
-        tw.treasury = tw.treasury.saturating_sub(cost);
+        let _ = crate::economy::transfer_person_town_gold(world, pid, home, cost, true);
+    } else {
+        crate::economy::destroy_gold_from_town(world, home, cost);
     }
     if let Some(tw) = world.town_mut(home) {
         if !tw.charted_inland_sites.iter().any(|&(sx, sy, _)| sx == site.0 && sy == site.1) {
@@ -2321,33 +2458,69 @@ fn handle_signature_realm_order(
     let Some(pid) = require_adult_inhabited(world) else {
         return CommandResult::err("Too young (under 16) or not inhabiting a ruler.");
     };
-    let Some(my_title) = crate::titles::primary_title(world, pid) else {
-        return CommandResult::err("Only a sitting ruler can issue Signature Realm Orders.");
+    let Some(my_title) = crate::titles::primary_title(world, pid)
+        .or_else(|| crate::titles::regency_title(world, pid))
+    else {
+        return CommandResult::err("Only a sitting ruler or regent can issue Signature Realm Orders.");
     };
     let my_top = crate::titles::top_liege(world, my_title);
     let Some(cap) = crate::titles::realm_capital_town(world, my_top) else {
         return CommandResult::err("Your realm has no living capital.");
     };
-    let cost: u32 = match order {
-        SignatureOrderKind::HonorDuelLeadership => 25,
-        SignatureOrderKind::SponsorMissionaryVoyage => 35,
-        SignatureOrderKind::SenateElectionBribe => 40,
-        SignatureOrderKind::ExcommunicateRuler => 45,
-        SignatureOrderKind::CharterTradeEnclave | SignatureOrderKind::ClanRaidingExpedition => 50,
-        SignatureOrderKind::HirePrivateers => 60,
+    let (cost, cd_key, cd_days): (u32, &'static str, u32) = match order {
+        SignatureOrderKind::HonorDuelLeadership => (25, "sig_honor_duel", 16),
+        SignatureOrderKind::SponsorMissionaryVoyage => (35, "sig_missionary", 16),
+        SignatureOrderKind::SenateElectionBribe => (40, "senate_bribe", 32),
+        SignatureOrderKind::ExcommunicateRuler => (45, "sig_excommunicate", 32),
+        SignatureOrderKind::CharterTradeEnclave => (50, "sig_trade_enclave", 16),
+        SignatureOrderKind::ClanRaidingExpedition => (50, "sig_clan_raid", 24),
+        SignatureOrderKind::HirePrivateers => (60, "sig_privateers", 24),
     };
+    let today = world.clock.total_days;
+    if world
+        .person(pid)
+        .and_then(|p| p.cooldowns.get(cd_key).copied())
+        .is_some_and(|exp| today < exp)
+    {
+        return CommandResult::err(format!(
+            "{} is on cooldown (try again next season/year).",
+            order.label()
+        ));
+    }
     let cap_treasury = world.town(cap).map(|t| t.treasury).unwrap_or(0);
     let p_wealth = world.person(pid).map(|p| p.wealth).unwrap_or(0);
     if cap_treasury < cost && p_wealth < cost {
         return CommandResult::err(format!("{} requires {}g in crown treasury or personal gold.", order.label(), cost));
     }
-    let deduct_cost = |w: &mut SimWorld| {
-        if w.town(cap).is_some_and(|t| t.treasury >= cost) {
+    // Strictly conserved gold deduction (`compute_world_gold_totals` zero leak!):
+    // any un-transferred sink is recorded in `world.economy_ledger.total_destroyed_gold`.
+    let deduct_cost_sink = |w: &mut SimWorld, amt: u32| {
+        if amt == 0 {
+            return;
+        }
+        if w.town(cap).is_some_and(|t| t.treasury >= amt) {
+            crate::economy::destroy_gold_from_town(w, cap, amt);
+        } else if let Some(p) = w.person_mut(pid) {
+            let spent = amt.min(p.wealth);
+            p.wealth -= spent;
+            w.economy_ledger.total_destroyed_gold = w
+                .economy_ledger
+                .total_destroyed_gold
+                .saturating_add(spent as u64);
+        }
+    };
+    let deduct_cost_raw = |w: &mut SimWorld, amt: u32| {
+        if w.town(cap).is_some_and(|t| t.treasury >= amt) {
             if let Some(tw) = w.town_mut(cap) {
-                tw.treasury = tw.treasury.saturating_sub(cost);
+                tw.treasury = tw.treasury.saturating_sub(amt);
             }
         } else if let Some(p) = w.person_mut(pid) {
-            p.wealth = p.wealth.saturating_sub(cost);
+            p.wealth = p.wealth.saturating_sub(amt);
+        }
+    };
+    let stamp_cd = |w: &mut SimWorld| {
+        if let Some(p) = w.person_mut(pid) {
+            p.cooldowns.insert(cd_key.to_string(), today.saturating_add(cd_days));
         }
     };
     let cap_tile = world.town(cap).map(|t| t.center).unwrap_or((4, 4));
@@ -2365,18 +2538,39 @@ fn handle_signature_realm_order(
             if !has_assembly {
                 return CommandResult::err("Senate Patronage requires a Republic, Free City, or Parliamentarism.");
             }
-            let today = world.clock.total_days;
-            if world
-                .person(pid)
-                .and_then(|p| p.cooldowns.get("senate_bribe").copied())
-                .is_some_and(|exp| today < exp)
-            {
-                return CommandResult::err("Senate patronage already distributed this year (1-year cooldown).");
+            let voters: Vec<PersonId> = world
+                .town(cap)
+                .map(|t| {
+                    t.residents
+                        .iter()
+                        .copied()
+                        .filter(|&r| r != pid && world.person(r).is_some_and(|p| p.alive))
+                        .take(8)
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Conserve gold: distribute patronage directly to senators/voters (any remainder to sink)!
+            deduct_cost_raw(world, cost);
+            let mut rem = cost;
+            if !voters.is_empty() {
+                let per = (cost / voters.len() as u32).max(1);
+                for &v in &voters {
+                    let give = per.min(rem);
+                    if give == 0 {
+                        break;
+                    }
+                    if let Some(vp) = world.person_mut(v) {
+                        vp.wealth = vp.wealth.saturating_add(give);
+                        rem -= give;
+                    }
+                }
             }
-            deduct_cost(world);
-            if let Some(p) = world.person_mut(pid) {
-                p.cooldowns.insert("senate_bribe".to_string(), today.saturating_add(32));
+            if rem > 0 {
+                if let Some(tw) = world.town_mut(cap) {
+                    tw.treasury = tw.treasury.saturating_add(rem);
+                }
             }
+            stamp_cd(world);
             if let Some(rt) = world.title_mut(my_top) {
                 rt.legitimacy = rt.legitimacy.saturating_add(12).min(100);
             }
@@ -2384,10 +2578,6 @@ fn handle_signature_realm_order(
                 tw.unrest = tw.unrest.saturating_sub(10);
             }
             let expires = Some(world.clock.year + 10);
-            let voters: Vec<PersonId> = world
-                .town(cap)
-                .map(|t| t.residents.iter().copied().filter(|&r| r != pid).take(8).collect())
-                .unwrap_or_default();
             for v in voters {
                 push_opinion(world, v, pid, "Senate Patronage", 15, expires);
             }
@@ -2408,7 +2598,12 @@ fn handle_signature_realm_order(
             let same_land = world.town(cap).zip(world.town(dest)).is_some_and(|(a, b)| {
                 a.landmass_id != 0 && a.landmass_id == b.landmass_id
             });
-            deduct_cost(world);
+            // Conserve gold: transfer charter endowment to the partner town's treasury!
+            deduct_cost_raw(world, cost);
+            if let Some(tw) = world.town_mut(dest) {
+                tw.treasury = tw.treasury.saturating_add(cost);
+            }
+            stamp_cd(world);
             if let Some(dest_realm) = crate::titles::town_top_realm(world, dest) {
                 if dest_realm != my_top {
                     let _ = crate::diplomacy::form_pact(world, my_top, dest_realm, PactKind::TradeCharter);
@@ -2433,10 +2628,14 @@ fn handle_signature_realm_order(
             }
         }
         SignatureOrderKind::HirePrivateers => {
+            if world.ships.iter().filter(|s| s.active).count() >= global_fleet_cap(world) {
+                return CommandResult::err("World fleet cap reached; cannot commission privateers right now.");
+            }
             let Some(sea_tile) = find_adjacent_sea_tile(world, cap) else {
-                return CommandResult::err("Requires a coastal capital with sea access to launch privateers.");
+                return CommandResult::err("Requires a coastal capital with ocean access to launch privateers.");
             };
-            deduct_cost(world);
+            deduct_cost_sink(world, cost);
+            stamp_cd(world);
             let target_tile = target_town
                 .and_then(|t| find_adjacent_sea_tile(world, t))
                 .unwrap_or(sea_tile);
@@ -2471,6 +2670,7 @@ fn handle_signature_realm_order(
             let Some(camp_tile) = crate::politics::find_wilderness_offroad_camp_tile(world, cap) else {
                 return CommandResult::err("No staging ground available outside capital.");
             };
+            // Strictly filter raid candidates by `ActivityMode::InTown` (never snatching soldiers, prisoners, or travelers!)
             let fighters: Vec<PersonId> = world
                 .town(cap)
                 .map(|t| {
@@ -2480,23 +2680,46 @@ fn handle_signature_realm_order(
                         .filter(|&r| {
                             r != pid
                                 && !crate::titles::is_sitting_ruler(world, r)
-                                && world.person(r).is_some_and(|p| p.alive && p.age >= 16)
+                                && !crate::people::is_imprisoned(world, r)
+                                && !world.camps.iter().any(|c| c.active && c.members.contains(&r))
+                                && world.person(r).is_some_and(|p| {
+                                    p.alive
+                                        && p.age >= 16
+                                        && matches!(p.activity, ActivityMode::InTown { .. })
+                                })
                         })
                         .take(3)
                         .collect()
                 })
                 .unwrap_or_default();
             if fighters.len() < 2 {
-                return CommandResult::err("Not enough free fighters in capital to form a raiding band.");
+                return CommandResult::err("Not enough free in-town fighters in capital to form a raiding band.");
             }
-            deduct_cost(world);
-            let dest_tile = world.town(dest).map(|t| t.center).unwrap_or(camp_tile);
+            // Conserve gold: 30g into raiding camp treasury, remaining 20g recorded cleanly as outfitting sink!
+            deduct_cost_raw(world, cost);
+            let camp_seed = 30u32.min(cost);
+            let sink = cost.saturating_sub(camp_seed);
+            if sink > 0 {
+                world.economy_ledger.total_destroyed_gold = world
+                    .economy_ledger
+                    .total_destroyed_gold
+                    .saturating_add(sink as u64);
+            }
+            stamp_cd(world);
+            let dest_tile = crate::travel::find_outside_town_walkable_tile(world, dest, 3);
             let cid = CampId(world.camps.len() as u32);
             let leader = fighters[0];
             let raid_path =
                 crate::topology::find_land_route(world, camp_tile, dest_tile).unwrap_or_default();
             for &fid in &fighters {
+                crate::politics::strip_outlaw_properties(world, fid);
+                for tw in &mut world.towns {
+                    tw.residents.retain(|&id| id != fid);
+                }
                 if let Some(p) = world.person_mut(fid) {
+                    p.role = SocialRole::Outcast {
+                        kind: OutcastKind::Outlaw,
+                    };
                     p.tile = camp_tile;
                     p.prev_tile = camp_tile;
                     p.activity = ActivityMode::InFieldMission {
@@ -2513,17 +2736,18 @@ fn handle_signature_realm_order(
                         },
                     };
                 }
+                crate::travel::register_field_traveler(world, fid);
             }
             let dname = world.town(dest).map(|t| t.name.clone()).unwrap_or_default();
             world.camps.push(LandlessCamp {
                 id: cid,
                 name: format!("Clan Raiders of {}", dname),
-                kind: CampKind::AdventurerBand,
+                kind: CampKind::OutlawBand,
                 leader_id: leader,
                 members: fighters,
                 tile: camp_tile,
                 target_tile: dest_tile,
-                treasury: 30,
+                treasury: camp_seed,
                 rations_days: 24,
                 hired_by: Some(my_top),
                 unpaid_seasons: 0,
@@ -2545,7 +2769,8 @@ fn handle_signature_realm_order(
             let Some(opponent) = opp else {
                 return CommandResult::err("No eligible adult challenger for an Honor Duel.");
             };
-            deduct_cost(world);
+            deduct_cost_sink(world, cost);
+            stamp_cd(world);
             crate::people::resolve_honor_duel(world, pid, opponent);
             if let Some(rt) = world.title_mut(my_top) {
                 rt.legitimacy = rt.legitimacy.saturating_add(8).min(100);
@@ -2565,7 +2790,8 @@ fn handle_signature_realm_order(
             let Some(vid) = victim else {
                 return CommandResult::err("Select a rival ruler or target town to excommunicate.");
             };
-            deduct_cost(world);
+            deduct_cost_sink(world, cost);
+            stamp_cd(world);
             if let Some(vt) = crate::titles::primary_title(world, vid) {
                 if let Some(t) = world.title_mut(vt) {
                     t.legitimacy = t.legitimacy.saturating_sub(20);
@@ -2591,9 +2817,8 @@ fn handle_signature_realm_order(
             let Some(dest) = target_town.filter(|&t| t != cap && world.town(t).is_some_and(|tw| tw.alive)) else {
                 return CommandResult::err("Select a destination town for the Missionary Voyage.");
             };
-            deduct_cost(world);
-            let dest_tile = world.town(dest).map(|t| t.center).unwrap_or(cap_tile);
-            let missionary = world.town(cap).and_then(|t| {
+            // Validate missionary availability BEFORE deducting cost!
+            let Some(mid) = world.town(cap).and_then(|t| {
                 t.residents.iter().copied().find(|&r| {
                     r != pid
                         && !crate::titles::is_sitting_ruler(world, r)
@@ -2601,17 +2826,38 @@ fn handle_signature_realm_order(
                             p.alive && p.age >= 16 && matches!(p.activity, ActivityMode::InTown { .. })
                         })
                 })
-            });
-            if let Some(mid) = missionary {
-                let _ = crate::travel::start_field_mission(
-                    world,
-                    mid,
-                    FieldMissionKind::Pilgrimage(dest),
-                    cap,
-                    dest_tile,
-                    Some(pid),
-                );
+            }) else {
+                return CommandResult::err("No available adult resident in capital to dispatch as missionary.");
+            };
+            let dest_tile = world.town(dest).map(|t| t.center).unwrap_or(cap_tile);
+            if !crate::travel::start_field_mission(
+                world,
+                mid,
+                FieldMissionKind::Pilgrimage(dest),
+                cap,
+                dest_tile,
+                Some(pid),
+            ) {
+                return CommandResult::err("Unable to dispatch missionary voyage right now.");
             }
+            // Conserve gold: missionary stipend goes to the dispatched missionary (15g) + church/sink (rest)!
+            deduct_cost_raw(world, cost);
+            let stipend = 15u32.min(cost);
+            if let Some(mp) = world.person_mut(mid) {
+                mp.wealth = mp.wealth.saturating_add(stipend);
+            }
+            let rem = cost.saturating_sub(stipend);
+            if rem > 0 {
+                if let Some(fid) = world.person(pid).and_then(|p| p.faith_id) {
+                    *world.economy_ledger.faith_treasuries.entry(fid).or_insert(0) += rem;
+                } else {
+                    world.economy_ledger.total_destroyed_gold = world
+                        .economy_ledger
+                        .total_destroyed_gold
+                        .saturating_add(rem as u64);
+                }
+            }
+            stamp_cd(world);
             world.divine_favour = world.divine_favour.saturating_add(5).min(500);
             let dname = world.town(dest).map(|t| t.name.clone()).unwrap_or_default();
             CommandResult::ok(format!("Sponsored Missionary Voyage to {} (+5 Divine Favour)!", dname))
@@ -2763,7 +3009,9 @@ fn handle_execute_interaction(
     let Some(actor) = world.inhabited_person else {
         return CommandResult::err("Inhabit a character first.");
     };
-    if world.person(actor).is_some_and(|p| p.age < 16) {
+    if kind != InteractionKind::BreakBetrothal
+        && world.person(actor).is_some_and(|p| p.age < 16)
+    {
         return CommandResult::err("Too young (under 16).");
     }
     let is_ruler_only = matches!(
@@ -2779,11 +3027,10 @@ fn handle_execute_interaction(
             | InteractionKind::Pardon
             | InteractionKind::EnnobleOrKnight
     );
+    let actor_primary = crate::titles::primary_title(world, actor);
     let actor_is_ruler = world
         .person(actor)
-        .is_some_and(|p| matches!(p.role, SocialRole::Ruler { .. }))
-        && (crate::titles::primary_title(world, actor).is_some()
-            || crate::titles::regency_title(world, actor).is_some());
+        .is_some_and(|p| matches!(p.role, SocialRole::Ruler { .. }) && actor_primary.is_some());
     if is_ruler_only && !actor_is_ruler {
         return CommandResult::err("Requires sitting Ruler rank.");
     }
@@ -2802,6 +3049,139 @@ fn handle_execute_interaction(
     // Jurisdiction check for Ruler-only Feudal & Civic actions (P0-5: cannot arrest foreign emperors!)
     if is_ruler_only && !target_in_ruler_jurisdiction(world, actor, target) {
         return CommandResult::err("Target lies outside your realm's jurisdiction.");
+    }
+
+    // Validate action-specific preconditions & cooldowns BEFORE spending Hook, Gold, or Stress!
+    let today = world.clock.total_days;
+    match kind {
+        InteractionKind::TradeGoods => {
+            if world
+                .person(actor)
+                .and_then(|p| p.cooldowns.get("trade_goods").copied())
+                .is_some_and(|exp| today < exp)
+            {
+                return CommandResult::err("You already completed a local trade deal this season.");
+            }
+        }
+        InteractionKind::ModifyFeudalContract => {
+            if world
+                .person(actor)
+                .and_then(|p| p.cooldowns.get("modify_contract").copied())
+                .is_some_and(|exp| today < exp)
+            {
+                return CommandResult::err("You already modified a feudal contract recently (wait 2 seasons).");
+            }
+            if crate::titles::primary_title(world, target).is_none() {
+                return CommandResult::err("Target is not a landed vassal.");
+            }
+        }
+        InteractionKind::GiveArtifact => {
+            if world.person(actor).is_none_or(|p| p.artifacts.is_empty()) {
+                return CommandResult::err("No artifact to gift.");
+            }
+        }
+        InteractionKind::SponsorDelve => {
+            if !world.mythic_sites.iter().any(|s| s.discovered) {
+                return CommandResult::err("No discovered Mythic Site.");
+            }
+            if !world
+                .person(target)
+                .is_some_and(|p| p.alive && matches!(p.activity, ActivityMode::InTown { .. }))
+            {
+                return CommandResult::err("Target is not currently free in town to depart on delve.");
+            }
+        }
+        InteractionKind::ExposeSecret | InteractionKind::BlackmailForHook => {
+            if !world
+                .secrets
+                .iter()
+                .any(|s| !s.exposed && s.owner_id == target && s.known_by.contains(&actor))
+            {
+                return CommandResult::err("No unexposed secret known on target.");
+            }
+        }
+        InteractionKind::RecruitSchemeAgent => {
+            let Some(sc) = world
+                .schemes
+                .iter()
+                .find(|s| s.active && s.owner_id == actor && s.target_id != target)
+            else {
+                return CommandResult::err("No active scheme to recruit into.");
+            };
+            if sc.agents.contains(&target) {
+                return CommandResult::err("Target is already a co-conspirator in your scheme.");
+            }
+        }
+        InteractionKind::GrantTitle => {
+            let has_grantable = world.titles.iter().any(|ti| {
+                ti.dissolved_year.is_none()
+                    && ti.holder == Some(actor)
+                    && Some(ti.id) != crate::titles::primary_title(world, actor)
+            });
+            if !has_grantable {
+                return CommandResult::err("You have no spare secondary title to grant.");
+            }
+        }
+        InteractionKind::RevokeTitle => {
+            if crate::titles::primary_title(world, target).is_none() {
+                return CommandResult::err("Target holds no title.");
+            }
+        }
+        InteractionKind::ProposeMarriage => {
+            let Some((a, t)) = world.person(actor).zip(world.person(target)) else {
+                return CommandResult::err("Invalid marriage target.");
+            };
+            if a.age < 16 || t.age < 16 || a.spouse.is_some() || t.spouse.is_some() {
+                return CommandResult::err("Both parties must be unmarried adults (16+).");
+            }
+            if is_close_kin(a, t) {
+                return CommandResult::err("Cannot marry close kin.");
+            }
+            if a.gender == t.gender {
+                return CommandResult::err("Dynastic marriage requires an eligible match.");
+            }
+            if (a.betrothal.is_some() && a.betrothal != t.betrothal)
+                || (t.betrothal.is_some() && a.betrothal != t.betrothal)
+            {
+                return CommandResult::err("One party is already betrothed to someone else.");
+            }
+        }
+        InteractionKind::ArrangeBetrothal => {
+            let Some((a, t)) = world.person(actor).zip(world.person(target)) else {
+                return CommandResult::err("Invalid betrothal target.");
+            };
+            if a.spouse.is_some() || t.spouse.is_some() || a.betrothal.is_some() || t.betrothal.is_some() {
+                return CommandResult::err("Already married or betrothed.");
+            }
+            if is_close_kin(a, t) {
+                return CommandResult::err("Cannot arrange betrothal between close kin.");
+            }
+            if a.gender == t.gender {
+                return CommandResult::err("Dynastic betrothal requires an eligible match.");
+            }
+        }
+        InteractionKind::BreakBetrothal => {
+            if matching_betrothal_ids(world, actor, target).is_empty() {
+                return CommandResult::err("No active betrothal with this person.");
+            }
+        }
+        InteractionKind::BuyProperty => {
+            let home = world.person(actor).map(|p| p.home_town).unwrap_or(TownId(0));
+            let owned_count = world.person(actor).map(|p| p.owned_properties.len()).unwrap_or(0);
+            let (bkind, btier) = match owned_count {
+                0 => (BuildingKind::Dwelling, 1),
+                1 => (BuildingKind::Kiln, 1),
+                2 => (BuildingKind::Dwelling, 2),
+                _ => (BuildingKind::Dwelling, 3),
+            };
+            if let Err(reason) = crate::buildings::can_build(world, home, bkind, btier, false) {
+                return CommandResult::err(reason);
+            }
+            if find_local_property_tile(world, home, bkind).is_none() {
+                return CommandResult::err("No free buildable tile available in your home town.");
+            }
+        }
+        _ => {}
     }
 
     // Compute exact acceptance chance WITHOUT double-counting the hook already previewed in opt.acceptance_pct!
@@ -2838,6 +3218,9 @@ fn handle_execute_interaction(
         }
     }
 
+    // Snapshot pre-spend hook/stress/gold so any downstream Err rolls back cleanly!
+    let prev_stress = world.person(actor).map(|p| p.stress).unwrap_or(0);
+    let actor_home = world.person(actor).map(|p| p.home_town);
     if using_valid_hook {
         if let Some(hid) = use_hook {
             if let Some(h) = world.hooks.get_mut(hid.index()) {
@@ -2846,7 +3229,7 @@ fn handle_execute_interaction(
         }
     }
 
-    // Deduct gold cost & apply trait-matched Stress only after acceptance passes!
+    // Deduct gold cost & apply trait-matched Stress only after pre-validation AND acceptance pass!
     if opt.gold_cost > 0 {
         if let Some(a) = world.person_mut(actor) {
             a.wealth = a.wealth.saturating_sub(opt.gold_cost);
@@ -2861,6 +3244,36 @@ fn handle_execute_interaction(
             }
         }
     }
+    let rollback_spend = |w: &mut SimWorld| {
+        if using_valid_hook {
+            if let Some(hid) = use_hook {
+                if let Some(h) = w.hooks.get_mut(hid.index()) {
+                    h.spent = false;
+                }
+            }
+        }
+        if let Some(a) = w.person_mut(actor) {
+            if opt.gold_cost > 0 {
+                a.wealth = a.wealth.saturating_add(opt.gold_cost);
+            }
+            a.stress = prev_stress;
+        }
+    };
+    let conserve_sink_gold = |w: &mut SimWorld, amt: u32| {
+        if amt == 0 {
+            return;
+        }
+        if let Some(ht) = actor_home {
+            if let Some(tw) = w.town_mut(ht) {
+                tw.treasury = tw.treasury.saturating_add(amt);
+                return;
+            }
+        }
+        w.economy_ledger.total_destroyed_gold = w
+            .economy_ledger
+            .total_destroyed_gold
+            .saturating_add(amt as u64);
+    };
 
     let tname = world.full_name(target);
     let aname = world.full_name(actor);
@@ -2889,6 +3302,7 @@ fn handle_execute_interaction(
             CommandResult::ok(format!("Gifted {}g to {}.", opt.gold_cost, tname))
         }
         InteractionKind::InviteToFeast => {
+            conserve_sink_gold(world, opt.gold_cost);
             push_opinion(world, target, actor, "Hosted Feast", 18, expires);
             if let Some(a) = world.person_mut(actor) {
                 a.stress = a.stress.saturating_sub(15);
@@ -2983,56 +3397,36 @@ fn handle_execute_interaction(
             CommandResult::ok(format!("Took {} on as your apprentice.", tname))
         }
         InteractionKind::BuyProperty => {
-            // Property Ladder: Cottage (Tier 2 Dwelling) -> Workshop (Smithy/Kiln) -> Ship -> Noble Estate (Tier 4)!
+            // Enforce real `can_build`, valid free tile (NEVER `town.center`), scaffolds & material costs!
             let home = world.person(actor).map(|p| p.home_town).unwrap_or(TownId(0));
             let owned_count = world
                 .person(actor)
                 .map(|p| p.owned_properties.len())
                 .unwrap_or(0);
-            let center = world.town(home).map(|t| t.center).unwrap_or((4, 4));
-            let (bkind, btier, label, is_estate) = match owned_count {
-                0 => (BuildingKind::Dwelling, 2, "Timber Cottage", false),
-                1 => (BuildingKind::Kiln, 1, "Craft Workshop", false),
-                2 => (BuildingKind::Dwelling, 3, "Merchant Townhouse", false),
-                _ => (BuildingKind::Dwelling, 4, "Noble Estate", true),
+            let (bkind, btier, label) = match owned_count {
+                0 => (BuildingKind::Dwelling, 1, "Timber Dwelling"),
+                1 => (BuildingKind::Kiln, 1, "Craft Workshop"),
+                2 => (BuildingKind::Dwelling, 2, "Timber Cottage"),
+                _ => (BuildingKind::Dwelling, 3, "Stone Townhouse"),
             };
-            let bid = BuildingId(world.buildings.len() as u32);
-            let pid_prop = PropertyId(world.properties.len() as u32);
-            world.buildings.push(Building {
-                id: bid,
-                town_id: home,
-                kind: bkind,
-                tier: btier,
-                tile: center,
-                condition: 100,
-                property_id: Some(pid_prop),
-                crop_growth: 0,
-                crop_kind: CropKind::Wheat,
-                soil_health: 100,
-                abandoned_years: 0,
-                great_work: None,
-            });
-            world.properties.push(Property {
-                id: pid_prop,
-                town_id: home,
-                building_id: bid,
-                kind: bkind,
-                owner_id: Some(actor),
-                tenants: Vec::new(),
-                apprentices: Vec::new(),
-                estimated_value: 45 + (owned_count as u32) * 35,
-                rent_per_season: 6 + (owned_count as u32) * 4,
-                is_noble_estate: is_estate,
-            });
-            if let Some(a) = world.person_mut(actor) {
-                a.owned_properties.push(pid_prop);
-                a.prestige += 15;
+            // Conserve gold into town treasury so `queue_scaffold` has coin & zero gold leaks!
+            if let Some(tw) = world.town_mut(home) {
+                tw.treasury = tw.treasury.saturating_add(opt.gold_cost);
+            }
+            if let Err(e) = crate::buildings::queue_scaffold(world, home, bkind, btier, None) {
+                if let Some(tw) = world.town_mut(home) {
+                    tw.treasury = tw.treasury.saturating_sub(opt.gold_cost);
+                }
+                rollback_spend(world);
+                return CommandResult::err(e);
             }
             if let Some(tw) = world.town_mut(home) {
-                tw.buildings.push(bid);
-                tw.properties.push(pid_prop);
+                tw.buildings_rev = tw.buildings_rev.wrapping_add(1);
             }
-            CommandResult::ok(format!("Acquired {} (Property #{}).", label, pid_prop.0))
+            if let Some(a) = world.person_mut(actor) {
+                a.prestige += 15;
+            }
+            CommandResult::ok(format!("Commissioned {} scaffold in home town!", label))
         }
         InteractionKind::GiveArtifact => {
             if let Some(aid) = world.person(actor).and_then(|p| p.artifacts.first().copied()) {
@@ -3040,6 +3434,7 @@ fn handle_execute_interaction(
                 push_opinion(world, target, actor, "Gifted Relic", 35, None);
                 CommandResult::ok(format!("Gifted artifact to {}.", tname))
             } else {
+                rollback_spend(world);
                 CommandResult::err("No artifact to gift.")
             }
         }
@@ -3056,20 +3451,39 @@ fn handle_execute_interaction(
                     site_tile,
                     Some(actor),
                 ) {
+                    if let Some(tp) = world.person_mut(target) {
+                        tp.wealth = tp.wealth.saturating_add(opt.gold_cost);
+                    }
                     CommandResult::ok(format!("Sponsored {} to delve a Mythic Site.", tname))
                 } else {
+                    rollback_spend(world);
                     CommandResult::err("Target could not depart on delve.")
                 }
             } else {
+                rollback_spend(world);
                 CommandResult::err("No discovered Mythic Site.")
             }
         }
         InteractionKind::ProposeMarriage => {
+            // Clear any mutual betrothal entry cleanly so zero zombie betrothals remain!
+            let shared_betrothal = world
+                .person(actor)
+                .and_then(|p| p.betrothal)
+                .filter(|&bid| world.person(target).and_then(|p| p.betrothal) == Some(bid));
+            if let Some(bid) = shared_betrothal {
+                world.betrothals.retain(|b| b.id != bid);
+            }
             if let Some(a) = world.person_mut(actor) {
                 a.spouse = Some(target);
+                if shared_betrothal.is_some() {
+                    a.betrothal = None;
+                }
             }
             if let Some(t) = world.person_mut(target) {
                 t.spouse = Some(actor);
+                if shared_betrothal.is_some() {
+                    t.betrothal = None;
+                }
             }
             push_opinion(world, target, actor, "Married", 30, None);
             CommandResult::ok(format!("Married {}!", tname))
@@ -3092,11 +3506,39 @@ fn handle_execute_interaction(
             CommandResult::ok(format!("Arranged betrothal with {}.", tname))
         }
         InteractionKind::BreakBetrothal => {
+            let removed_ids = matching_betrothal_ids(world, actor, target);
+            let affected_people: Vec<(PersonId, PersonId)> = world
+                .betrothals
+                .iter()
+                .filter(|b| {
+                    removed_ids.contains(&b.id)
+                        || (b.person_a == actor && b.person_b == target)
+                        || (b.person_a == target && b.person_b == actor)
+                })
+                .map(|b| (b.person_a, b.person_b))
+                .collect();
+            for (pa, pb) in affected_people {
+                if let Some(p) = world.person_mut(pa) {
+                    p.betrothal = None;
+                }
+                if let Some(p) = world.person_mut(pb) {
+                    p.betrothal = None;
+                }
+            }
+            world.betrothals.retain(|b| {
+                !removed_ids.contains(&b.id)
+                    && !((b.person_a == actor && b.person_b == target)
+                        || (b.person_a == target && b.person_b == actor))
+            });
             if let Some(a) = world.person_mut(actor) {
-                a.betrothal = None;
+                if a.betrothal.is_some_and(|bid| removed_ids.contains(&bid)) {
+                    a.betrothal = None;
+                }
             }
             if let Some(t) = world.person_mut(target) {
-                t.betrothal = None;
+                if t.betrothal.is_some_and(|bid| removed_ids.contains(&bid)) {
+                    t.betrothal = None;
+                }
             }
             push_opinion(world, target, actor, "Broke Betrothal", -30, expires);
             CommandResult::ok(format!("Broke betrothal with {}.", tname))
@@ -3161,9 +3603,13 @@ fn handle_execute_interaction(
             {
                 match crate::intrigue::expose_secret(world, actor, sec_id) {
                     Ok(()) => CommandResult::ok(format!("Publicly exposed {}'s secret!", tname)),
-                    Err(e) => CommandResult::err(e),
+                    Err(e) => {
+                        rollback_spend(world);
+                        CommandResult::err(e)
+                    }
                 }
             } else {
+                rollback_spend(world);
                 CommandResult::err("No unexposed secret known.")
             }
         }
@@ -3176,9 +3622,13 @@ fn handle_execute_interaction(
             {
                 match crate::intrigue::blackmail_for_hook(world, actor, sec_id) {
                     Ok(_) => CommandResult::ok(format!("Gained a Hook on {} through blackmail!", tname)),
-                    Err(e) => CommandResult::err(e),
+                    Err(e) => {
+                        rollback_spend(world);
+                        CommandResult::err(e)
+                    }
                 }
             } else {
+                rollback_spend(world);
                 CommandResult::err("No unexposed secret known to blackmail.")
             }
         }
@@ -3195,8 +3645,14 @@ fn handle_execute_interaction(
                 _ => SchemeKind::StealArtifact,
             };
             match crate::intrigue::start_scheme(world, actor, target, skind) {
-                Ok(_) => CommandResult::ok(format!("Started {} against {}.", skind.label(), tname)),
-                Err(e) => CommandResult::err(e),
+                Ok(_) => {
+                    conserve_sink_gold(world, opt.gold_cost);
+                    CommandResult::ok(format!("Started {} against {}.", skind.label(), tname))
+                }
+                Err(e) => {
+                    rollback_spend(world);
+                    CommandResult::err(e)
+                }
             }
         }
         InteractionKind::RecruitSchemeAgent => {
@@ -3206,19 +3662,24 @@ fn handle_execute_interaction(
                 .find(|s| s.active && s.owner_id == actor && s.target_id != target)
             {
                 if !s.agents.insert(target) {
-                    if let Some(a) = world.person_mut(actor) {
-                        a.wealth = a.wealth.saturating_add(opt.gold_cost);
-                    }
+                    rollback_spend(world);
                     return CommandResult::err(format!("{} is already a co-conspirator in your scheme.", tname));
                 }
                 s.success_chance = s.success_chance.saturating_add(12).min(95);
+                if let Some(tp) = world.person_mut(target) {
+                    tp.wealth = tp.wealth.saturating_add(opt.gold_cost);
+                }
                 CommandResult::ok(format!("Recruited {} into your scheme (+12% success).", tname))
             } else {
+                rollback_spend(world);
                 CommandResult::err("No active scheme to recruit into.")
             }
         }
         InteractionKind::AppointCouncil => {
-            let Some(pt) = crate::titles::primary_title(world, actor) else {
+            let Some(pt) = crate::titles::primary_title(world, actor)
+                .or_else(|| crate::titles::regency_title(world, actor))
+            else {
+                rollback_spend(world);
                 return CommandResult::err("You hold no realm title.");
             };
             if let Some(title) = world.title_mut(pt) {
@@ -3231,11 +3692,14 @@ fn handle_execute_interaction(
                 push_opinion(world, target, actor, "Appointed Councillor", 20, expires);
                 CommandResult::ok(format!("Appointed {} as {}.", tname, open_seat.label()))
             } else {
+                rollback_spend(world);
                 CommandResult::err("Title not found.")
             }
         }
         InteractionKind::DismissCouncil => {
-            if let Some(pt) = crate::titles::primary_title(world, actor) {
+            if let Some(pt) = crate::titles::primary_title(world, actor)
+                .or_else(|| crate::titles::regency_title(world, actor))
+            {
                 if let Some(title) = world.title_mut(pt) {
                     title.council.remove_person(target);
                 }
@@ -3254,6 +3718,7 @@ fn handle_execute_interaction(
                 })
                 .map(|ti| ti.id);
             let Some(tid) = grantable else {
+                rollback_spend(world);
                 return CommandResult::err("You have no spare secondary title to grant.");
             };
             match crate::titles::grant_title(world, tid, target) {
@@ -3261,11 +3726,15 @@ fn handle_execute_interaction(
                     push_opinion(world, target, actor, "Granted Landed Title", 40, None);
                     CommandResult::ok(format!("Granted title to {}.", tname))
                 }
-                Err(e) => CommandResult::err(e),
+                Err(e) => {
+                    rollback_spend(world);
+                    CommandResult::err(e)
+                }
             }
         }
         InteractionKind::RevokeTitle => {
             let Some(tgt_title) = crate::titles::primary_title(world, target) else {
+                rollback_spend(world);
                 return CommandResult::err("Target holds no title.");
             };
             let is_traitor = world
@@ -3282,19 +3751,63 @@ fn handle_execute_interaction(
                         format!("Revoked title from {}.", tname)
                     })
                 }
-                Err(e) => CommandResult::err(e),
+                Err(e) => {
+                    rollback_spend(world);
+                    CommandResult::err(e)
+                }
             }
         }
         InteractionKind::ModifyFeudalContract => {
-            if let Some(tgt_title) = crate::titles::primary_title(world, target) {
-                if let Some(ti) = world.title_mut(tgt_title) {
-                    let c = ti.vassal_contract.get_or_insert_with(FeudalContract::default);
-                    c.tax = ObligationLevel::High;
+            let Some(my_rt) = crate::titles::primary_title(world, actor)
+                .or_else(|| crate::titles::regency_title(world, actor))
+            else {
+                rollback_spend(world);
+                return CommandResult::err("You hold no sovereign title.");
+            };
+            let Some(tgt_title) = crate::titles::primary_title(world, target).filter(|&tt| {
+                tt != my_rt && crate::titles::title_is_under_or_eq(world, tt, my_rt)
+            }) else {
+                rollback_spend(world);
+                return CommandResult::err("Target is not your landed vassal.");
+            };
+            let change_desc = if let Some(ti) = world.title_mut(tgt_title) {
+                let c = ti.vassal_contract.get_or_insert_with(FeudalContract::default);
+                match (c.tax, c.levy) {
+                    (ObligationLevel::Low, _) => {
+                        c.tax = ObligationLevel::Normal;
+                        "raised taxes to Normal"
+                    }
+                    (ObligationLevel::Normal, _) => {
+                        c.tax = ObligationLevel::High;
+                        "raised taxes to High"
+                    }
+                    (ObligationLevel::High, ObligationLevel::Low) => {
+                        c.levy = ObligationLevel::Normal;
+                        "raised levies to Normal"
+                    }
+                    (ObligationLevel::High, ObligationLevel::Normal) => {
+                        c.levy = ObligationLevel::High;
+                        "raised levies to High"
+                    }
+                    (ObligationLevel::High, ObligationLevel::High) => {
+                        c.tax = ObligationLevel::Normal;
+                        c.levy = ObligationLevel::Normal;
+                        "eased obligations back to Normal"
+                    }
                 }
-                CommandResult::ok(format!("Modified {}'s feudal contract.", tname))
             } else {
-                CommandResult::err("Target is not a landed vassal.")
+                rollback_spend(world);
+                return CommandResult::err("Vassal title not found.");
+            };
+            if let Some(a) = world.person_mut(actor) {
+                a.cooldowns.insert("modify_contract".to_string(), today.saturating_add(16));
             }
+            if !using_valid_hook {
+                let delta = if change_desc.starts_with("eased") { 12 } else { -15 };
+                push_opinion(world, target, actor, "Modified Feudal Contract", delta, expires);
+            }
+            crate::titles::reconcile_all_titles(world);
+            CommandResult::ok(format!("Modified {}'s feudal contract ({}).", tname, change_desc))
         }
         InteractionKind::Imprison => {
             let my_realm = crate::titles::primary_title(world, actor).unwrap_or(TitleId(0));

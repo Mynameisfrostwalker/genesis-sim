@@ -282,9 +282,7 @@ pub fn step_day_bucket(world: &mut SimWorld, bucket: usize) {
         };
         if unrest >= 84 && !in_riot {
             world.towns[t_idx].in_riot = true;
-            if let Some(tw) = world.town_mut(town_id) {
-                tw.treasury = tw.treasury.saturating_sub(15);
-            }
+            crate::economy::destroy_gold_from_town(world, town_id, 15);
         } else if in_riot && unrest <= 42 && !under_siege {
             world.towns[t_idx].in_riot = false;
         }
@@ -452,50 +450,155 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
         let cur_top_gov = top_realm
             .and_then(|r| world.title(r))
             .map(|t| t.government);
-        let mut nobility_w: i32 = 18
-            + (wall_tier as i32) * 8
-            + if at_war { 10 } else { 0 }
-            + if cur_top_gov == Some(GovernmentForm::FeudalMonarchy) { 10 } else { 0 };
-        let mut burghers_w: i32 = 12
-            + (dock_tier as i32) * 16
-            + (trade_partners_len as i32).min(5) * 10
-            + if has_guild { 24 } else { 0 }
+        let realm_towns_list = top_realm
+            .map(|r| crate::titles::realm_towns(world, r))
+            .unwrap_or_else(|| vec![tid]);
+        let realm_town_count = realm_towns_list.len();
+        let realm_vassal_count = top_realm
+            .map(|r| crate::titles::realm_vassal_titles(world, r).len())
+            .unwrap_or(0);
+        let realm_coastal_towns = realm_towns_list
+            .iter()
+            .filter(|&&rtid| world.town(rtid).is_some_and(|t| t.has_ocean_access))
+            .count();
+
+        let mut noble_or_knight_cnt = 0i32;
+        let mut burgher_cnt = 0i32;
+        let mut clergy_cnt = 0i32;
+        if let Some(tw) = world.town(tid) {
+            for &pid in &tw.residents {
+                if let Some(p) = world.person(pid) {
+                    if p.alive && p.age >= 16 {
+                        if p.is_knight || matches!(p.role, SocialRole::LandedNoble { .. } | SocialRole::Ruler { .. }) {
+                            noble_or_knight_cnt += 1;
+                        } else if matches!(p.role, SocialRole::Burgher { .. }) {
+                            burgher_cnt += 1;
+                        } else if matches!(p.role, SocialRole::Clergy { .. }) {
+                            clergy_cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let trade_ships = world
+            .ships
+            .iter()
+            .filter(|s| {
+                s.active
+                    && s.owner_town == Some(tid)
+                    && matches!(
+                        s.kind,
+                        crate::types::ShipKind::TradeCog | crate::types::ShipKind::ExplorerCaravel
+                    )
+            })
+            .count() as i32;
+        let highland_biome = world.town(tid).is_some_and(|t| {
+            let is_hl = |tk: crate::types::TerrainKind| {
+                matches!(
+                    tk,
+                    crate::types::TerrainKind::Hills
+                        | crate::types::TerrainKind::MountainPass
+                        | crate::types::TerrainKind::Tundra
+                        | crate::types::TerrainKind::Steppe
+                )
+            };
+            if is_hl(world.tile(t.center.0, t.center.1).terrain) {
+                return true;
+            }
+            let mut adj_hl = 0usize;
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    let nx = t.center.0 as i32 + dx;
+                    let ny = t.center.1 as i32 + dy;
+                    if world.in_bounds(nx, ny)
+                        && is_hl(world.tile(nx as u16, ny as u16).terrain)
+                    {
+                        adj_hl += 1;
+                    }
+                }
+            }
+            adj_hl >= 6
+        });
+
+        let realm_feudal_scale: i32 = match realm_town_count {
+            0..=1 => 0,
+            2 => 16,
+            3..=4 => 30,
+            _ => 46,
+        };
+        let mut nobility_w: i32 = 38
+            + (wall_tier as i32) * 14
+            + if at_war { 12 } else { 0 }
+            + realm_feudal_scale
+            + (realm_vassal_count.min(5) as i32) * 10
+            + noble_or_knight_cnt.min(6) * 7
+            + if cur_top_gov == Some(GovernmentForm::FeudalMonarchy) { 18 } else { 0 };
+        let inland_hinterland_drag: i32 =
+            if realm_town_count >= 4 && realm_coastal_towns * 2 < realm_town_count {
+                14
+            } else {
+                0
+            };
+        let mut burghers_w: i32 = (6
+            + (dock_tier as i32) * 10
+            + trade_ships.min(4) * 9
+            + (trade_partners_len as i32).min(5) * 4
+            + burgher_cnt.min(10) * 4
+            + if has_guild { 12 } else { 0 }
             + if matches!(
                 cur_top_gov,
                 Some(GovernmentForm::MaritimeRepublic | GovernmentForm::FreeCharteredCity)
             ) {
-                12
+                10
             } else {
                 0
-            };
+            })
+        .saturating_sub(inland_hinterland_drag)
+        .max(4);
         let is_monastic = world
             .town(tid)
             .is_some_and(|t| t.founding_origin == crate::types::FoundingOrigin::MonasticShrine);
-        let mut clergy_w: i32 = 10
-            + (relics_len as i32).min(4) * 12
-            + if has_faith { 8 } else { 0 }
-            + if is_monastic { 44 } else { 0 }
-            + if is_holy_site { 42 } else { 0 }
-            + if has_order { 26 } else { 0 };
-        let mut folk_w: i32 = 14 + (unrest as i32) / 2 + if guild_strike { 22 } else { 0 };
+        let mut clergy_w: i32 = 4
+            + clergy_cnt.min(6) * 6
+            + (relics_len as i32).min(4) * 8
+            + if has_faith { 4 } else { 0 }
+            + if is_monastic { 54 } else { 0 }
+            + if is_holy_site { 44 } else { 0 }
+            + if has_order { 24 } else { 0 }
+            + if cur_top_gov == Some(GovernmentForm::Theocracy) { 12 } else { 0 };
+        let mut folk_w: i32 = 10
+            + (unrest as i32) / 3
+            + if guild_strike { 16 } else { 0 }
+            + if highland_biome { 28 } else { 0 }
+            + if matches!(
+                cur_top_gov,
+                Some(GovernmentForm::HighlandClan | GovernmentForm::TribalChiefdom)
+            ) {
+                10
+            } else {
+                0
+            };
 
+        let mut agrarian_folk_bonus = 0i32;
         for bid in buildings {
             if let Some(b) = world.buildings.get(bid.index()) {
                 match b.kind {
-                    crate::types::BuildingKind::Guardhouse => nobility_w += 10,
-                    crate::types::BuildingKind::Market | crate::types::BuildingKind::Dock => {
-                        burghers_w += 14
-                    }
-                    crate::types::BuildingKind::Temple | crate::types::BuildingKind::Library => {
-                        clergy_w += 22
-                    }
-                    crate::types::BuildingKind::FarmPlot | crate::types::BuildingKind::Tavern => {
-                        folk_w += 4
+                    crate::types::BuildingKind::Guardhouse => nobility_w += 16,
+                    crate::types::BuildingKind::TownHall if b.tier >= 2 => nobility_w += 14,
+                    crate::types::BuildingKind::Market => burghers_w += 10,
+                    crate::types::BuildingKind::Dock => burghers_w += 6,
+                    crate::types::BuildingKind::Temple => clergy_w += 12,
+                    crate::types::BuildingKind::Library => clergy_w += 6,
+                    crate::types::BuildingKind::FarmPlot
+                    | crate::types::BuildingKind::Pasture
+                    | crate::types::BuildingKind::Tavern => {
+                        agrarian_folk_bonus = (agrarian_folk_bonus + 2).min(12);
                     }
                     _ => {}
                 }
             }
         }
+        folk_w += agrarian_folk_bonus;
         let noble_estates = properties
             .iter()
             .filter(|&&pid| {
@@ -505,7 +608,7 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
                     .is_some_and(|pr| pr.is_noble_estate)
             })
             .count() as i32;
-        nobility_w += noble_estates.min(6) * 7;
+        nobility_w += noble_estates.min(6) * 9;
 
         let total = (nobility_w + burghers_w + clergy_w + folk_w).max(1);
         let t_nob = ((nobility_w * 100) / total).clamp(5, 80) as u8;
@@ -551,52 +654,40 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
             continue;
         }
 
-        // Determine dominant bloc and target GovernmentForm (FeudalMonarchy stays most common,
-        // while MaritimeRepublic / FreeCharteredCity / Theocracy / HighlandClan hold real identities!)
+        // Determine dominant bloc and target GovernmentForm purely organically through local weights &
+        // sustained civic mechanics (NO hardcoded quotas or ratios!).
         let max_bloc = blocs.nobility.max(blocs.burghers).max(blocs.clergy).max(blocs.folk);
-        let highland_biome = world.town(tid).is_some_and(|t| {
-            matches!(
-                world.tile(t.center.0, t.center.1).terrain,
-                crate::types::TerrainKind::Hills
-                    | crate::types::TerrainKind::MountainPass
-                    | crate::types::TerrainKind::Tundra
-                    | crate::types::TerrainKind::Steppe
-            )
-        });
-        let feudal_flip_threshold = if cur_gov == GovernmentForm::TribalChiefdom { 40 } else { 54 };
-        let target_gov = if blocs.burghers >= 43 && blocs.burghers >= blocs.nobility {
-            if dock_tier > 0 {
+        let feudal_flip_threshold = if cur_gov == GovernmentForm::TribalChiefdom { 34 } else { 40 };
+        let sustained_mercantile_coast =
+            dock_tier >= 2 || (dock_tier >= 1 && trade_ships >= 1 && has_guild);
+        let target_gov = if blocs.burghers >= 44
+            && blocs.burghers >= blocs.nobility.saturating_add(6)
+            && blocs.burghers >= blocs.clergy
+        {
+            if sustained_mercantile_coast {
                 Some(GovernmentForm::MaritimeRepublic)
-            } else {
+            } else if has_guild || blocs.burghers >= 48 {
                 Some(GovernmentForm::FreeCharteredCity)
-            }
-        } else if blocs.clergy >= 40 && blocs.clergy >= blocs.nobility && has_faith {
-            let living_total = world.living_town_count().max(1);
-            let sacred_now = world
-                .towns
-                .iter()
-                .filter(|t| {
-                    t.alive
-                        && (t.way_of_life == crate::types::WayOfLife::SacredCity
-                            || world
-                                .title(crate::titles::top_liege(world, t.barony_title))
-                                .is_some_and(|rt| rt.government == GovernmentForm::Theocracy))
-                })
-                .count();
-            if sacred_now * 100 < living_total * 32 || is_monastic {
-                Some(GovernmentForm::Theocracy)
             } else {
                 None
             }
-        } else if cur_gov == GovernmentForm::TribalChiefdom
-            && highland_biome
-            && blocs.burghers < 28
-            && blocs.nobility.saturating_add(blocs.folk) >= 64
+        } else if has_faith
+            && blocs.clergy >= 42
+            && blocs.clergy >= blocs.nobility.saturating_add(4)
+            && (is_holy_site || is_monastic || has_order || clergy_cnt >= 2)
+        {
+            Some(GovernmentForm::Theocracy)
+        } else if highland_biome
+            && blocs.burghers < 30
+            && blocs.clergy < 36
+            && blocs.folk >= 26
+            && (cur_gov == GovernmentForm::TribalChiefdom
+                || (realm_town_count <= 2 && blocs.nobility < 44))
         {
             Some(GovernmentForm::HighlandClan)
-        } else if blocs.folk >= 50 && blocs.folk >= blocs.nobility {
-            Some(GovernmentForm::FreeCharteredCity)
         } else if blocs.nobility >= feudal_flip_threshold
+            && blocs.nobility >= blocs.burghers.saturating_add(4)
+            && blocs.nobility >= blocs.clergy
             && matches!(
                 cur_gov,
                 GovernmentForm::MaritimeRepublic
@@ -604,6 +695,7 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
                     | GovernmentForm::Theocracy
                     | GovernmentForm::TribalChiefdom
             )
+            && !is_monastic
         {
             Some(GovernmentForm::FeudalMonarchy)
         } else {
@@ -663,6 +755,21 @@ fn step_power_blocs_and_regime_shifts(world: &mut SimWorld) {
                 if let Some(tw) = world.town_mut(tid) {
                     tw.bloc_dominance_years = 0;
                     tw.unrest = tw.unrest.saturating_sub(15);
+                    if year >= 20 {
+                        tw.way_of_life = match new_gov {
+                            GovernmentForm::FeudalMonarchy => crate::types::WayOfLife::FeudalKingdom,
+                            GovernmentForm::MaritimeRepublic => {
+                                crate::types::WayOfLife::MaritimeMerchantRepublic
+                            }
+                            GovernmentForm::FreeCharteredCity => {
+                                crate::types::WayOfLife::FreeCharteredCity
+                            }
+                            GovernmentForm::Theocracy => crate::types::WayOfLife::SacredCity,
+                            GovernmentForm::HighlandClan => crate::types::WayOfLife::HighlandClan,
+                            GovernmentForm::TribalChiefdom => crate::types::WayOfLife::FrontierFolk,
+                        };
+                        tw.way_of_life_adopted_year = Some(year);
+                    }
                 }
                 world.counters.mid_game_regime_shifts =
                     world.counters.mid_game_regime_shifts.saturating_add(1);
@@ -862,7 +969,25 @@ fn sanitize_and_update_factions(world: &mut SimWorld) {
             } else {
                 0
             };
-            let adj_desire = desire + revolt_score / 4 + syncretic_calm + feudal_oath_calm;
+            let empire_crisis_surge: i16 = world
+                .title(realm_id)
+                .map(|t| {
+                    let mut s = 0i16;
+                    if t.tier == crate::types::TitleTier::Empire {
+                        if t.administrative_decadence >= 55 {
+                            s += ((t.administrative_decadence - 50) as i16) / 2;
+                        }
+                        if t.legitimacy <= 35 {
+                            s += (40 - t.legitimacy as i16) / 2;
+                        }
+                        if t.legitimacy >= 65 && t.administrative_decadence <= 30 {
+                            s -= 20;
+                        }
+                    }
+                    s
+                })
+                .unwrap_or(0);
+            let adj_desire = desire + revolt_score / 4 + syncretic_calm + feudal_oath_calm + empire_crisis_surge;
 
             let chosen_kind_and_claimant: Option<(FactionKind, Option<PersonId>)> =
                 if has_entrenched_regent
@@ -1608,6 +1733,10 @@ fn step_guilds(world: &mut SimWorld) {
                 members.insert(m);
             }
             let gid = GuildId(world.guilds.len() as u32);
+            world.economy_ledger.total_minted_gold = world
+                .economy_ledger
+                .total_minted_gold
+                .saturating_add(40);
             world.guilds.push(Guild {
                 id: gid,
                 name: gname,
@@ -1801,6 +1930,10 @@ fn step_holy_orders(world: &mut SimWorld) {
             );
         }
         let oid = OrderId(world.orders.len() as u32);
+        world.economy_ledger.total_minted_gold = world
+            .economy_ledger
+            .total_minted_gold
+            .saturating_add(60);
         world.orders.push(HolyOrder {
             id: oid,
             name: order_name.clone(),
@@ -1955,7 +2088,42 @@ fn is_outlaw_temperament(p: &crate::types::Person, town_unrest: u8) -> bool {
         || town_unrest >= 45
 }
 
+/// Strips all owned properties, home property, and tenant/apprentice ties from an outlaw
+/// (`outlaw_owned_properties == 0`), matching `travel::banish_person`.
+pub(crate) fn strip_outlaw_properties(world: &mut SimWorld, person_id: PersonId) {
+    for prop in &mut world.properties {
+        prop.tenants.retain(|&id| id != person_id);
+        prop.apprentices.retain(|&id| id != person_id);
+        if prop.owner_id == Some(person_id) {
+            prop.owner_id = None;
+        }
+    }
+    if let Some(p) = world.person_mut(person_id) {
+        p.owned_properties.clear();
+        p.home_property = None;
+    }
+}
+
 fn step_landless_camps(world: &mut SimWorld) {
+    // 0. Authoritative Outlaw property hygiene: living Outlaws must never retain civic properties
+    let outlaw_with_props: Vec<PersonId> = world
+        .people
+        .iter()
+        .filter(|p| {
+            p.alive
+                && matches!(
+                    p.role,
+                    SocialRole::Outcast {
+                        kind: OutcastKind::Outlaw
+                    }
+                )
+                && (p.home_property.is_some() || !p.owned_properties.is_empty())
+        })
+        .map(|p| p.id)
+        .collect();
+    for oid in outlaw_with_props {
+        strip_outlaw_properties(world, oid);
+    }
     // 1. Cap active LandlessCamps cleanly (<= 8 Grand / <= 6 Standard), ALWAYS spawn 2..=4 members
     //    on strict off-road wilderness tiles (`one_member_camps == 0`, `camp_inside_town_or_on_road == 0`).
     let max_active = match world.rules.map_size {
@@ -2073,7 +2241,9 @@ fn step_landless_camps(world: &mut SimWorld) {
                                 },
                             };
                         }
+                        crate::travel::register_field_traveler(world, mid);
                         if outcast_kind == OutcastKind::Outlaw {
+                            strip_outlaw_properties(world, mid);
                             let extra_towns = world
                                 .person(mid)
                                 .map(|p| (p.home_town, p.exiled_from));
@@ -2097,6 +2267,10 @@ fn step_landless_camps(world: &mut SimWorld) {
                             crate::travel::enforce_exile_integrity_for_person(world, mid, bt);
                         }
                     }
+                    world.economy_ledger.total_minted_gold = world
+                        .economy_ledger
+                        .total_minted_gold
+                        .saturating_add(30);
                     world.camps.push(LandlessCamp {
                         id: cid,
                         name,
@@ -2141,11 +2315,26 @@ fn step_landless_camps(world: &mut SimWorld) {
             // Disband understrength camp cleanly so zero 1-member camps persist!
             let remaining = world.camps[c_idx].members.clone();
             let c_kind = world.camps[c_idx].kind;
+            let leftover_gold = world.camps[c_idx].treasury;
+            world.camps[c_idx].treasury = 0;
             world.camps[c_idx].active = false;
             world.camps[c_idx].hired_by = None;
             world.camps[c_idx].active_contract = None;
+            if leftover_gold > 0 {
+                if let Some(&first_m) = remaining.first() {
+                    if let Some(p) = world.person_mut(first_m) {
+                        p.wealth = p.wealth.saturating_add(leftover_gold);
+                    }
+                } else {
+                    world.economy_ledger.total_destroyed_gold = world
+                        .economy_ledger
+                        .total_destroyed_gold
+                        .saturating_add(leftover_gold as u64);
+                }
+            }
             for pid in remaining {
                 if c_kind == CampKind::OutlawBand {
+                    strip_outlaw_properties(world, pid);
                     let info = world
                         .person(pid)
                         .map(|p| (p.exiled_from.unwrap_or(p.home_town), p.tile));
@@ -2172,6 +2361,7 @@ fn step_landless_camps(world: &mut SimWorld) {
                                 camp_tile: use_tile,
                             };
                         }
+                        crate::travel::register_field_traveler(world, pid);
                     }
                 }
             }
@@ -2201,7 +2391,28 @@ fn step_landless_camps(world: &mut SimWorld) {
                     }
                 }
             } else {
+                let leftover_gold = world.camps[c_idx].treasury;
+                world.camps[c_idx].treasury = 0;
                 world.camps[c_idx].active = false;
+                if leftover_gold > 0 {
+                    let lid = world.camps[c_idx].leader_id;
+                    let paid_leader = if let Some(p) = world.person_mut(lid) {
+                        if p.alive {
+                            p.wealth = p.wealth.saturating_add(leftover_gold);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !paid_leader {
+                        world.economy_ledger.total_destroyed_gold = world
+                            .economy_ledger
+                            .total_destroyed_gold
+                            .saturating_add(leftover_gold as u64);
+                    }
+                }
                 continue;
             }
         }
@@ -2212,14 +2423,16 @@ fn step_landless_camps(world: &mut SimWorld) {
             let cid = world.camps[c_idx].id;
             let members = world.camps[c_idx].members.clone();
             for pid in members {
+                strip_outlaw_properties(world, pid);
                 for tw in &mut world.towns {
                     tw.residents.retain(|&r| r != pid);
                 }
+                let mut became_field = false;
                 if let Some(p) = world.person_mut(pid) {
                     if matches!(p.activity, ActivityMode::InTown { .. }) {
                         p.tile = c_tile;
                         p.prev_tile = c_tile;
-                       p.activity = ActivityMode::InFieldMission {
+                        p.activity = ActivityMode::InFieldMission {
                             mission: crate::types::FieldMission {
                                 kind: crate::types::FieldMissionKind::CampMarch(cid),
                                 origin_town: p.home_town,
@@ -2232,7 +2445,11 @@ fn step_landless_camps(world: &mut SimWorld) {
                                 discovered_towns: Vec::new(),
                             },
                         };
+                        became_field = true;
                     }
+                }
+                if became_field {
+                    crate::travel::register_field_traveler(world, pid);
                 }
             }
         }
@@ -2324,6 +2541,7 @@ fn step_landless_camps(world: &mut SimWorld) {
                         crate::war::disband_army(world, aid);
                     }
                     for &pid in &deserters {
+                        let mut deserted = false;
                         if let Some(p) = world.person_mut(pid) {
                             if p.alive && matches!(p.activity, ActivityMode::InArmy { .. }) {
                                 p.prev_tile = p.tile;
@@ -2341,7 +2559,11 @@ fn step_landless_camps(world: &mut SimWorld) {
                                         discovered_towns: Vec::new(),
                                     },
                                 };
+                                deserted = true;
                             }
+                        }
+                        if deserted {
+                            crate::travel::register_field_traveler(world, pid);
                         }
                     }
 
@@ -2491,7 +2713,7 @@ fn step_landless_camps(world: &mut SimWorld) {
             realm_color: 2,
             participants: vec![leader_id],
             ttl_subticks: 4,
-            label: format!("Bounty hunt cleared {}", cname),
+            label: format!("Bandit bounty raid cleared {}", cname),
         });
         crate::chronicle::log_chronicle(
             world,
@@ -2665,9 +2887,11 @@ mod wave4_camp_exclusion_tests {
 
     #[test]
     fn town_camp_exclusion_radius_respects_expanded_stone_walls() {
-        let mut rules = WorldRules::default();
-        rules.map_size = WorldSize::Standard;
-        rules.wanderer_start = false;
+        let rules = WorldRules {
+            map_size: WorldSize::Standard,
+            wanderer_start: false,
+            ..WorldRules::default()
+        };
         let mut world = SimWorld::new_with_rules(683132, WorldPreset::TwinContinentsStrait, rules);
 
         let tid = world.towns.iter().find(|t| t.alive).unwrap().id;
@@ -2702,9 +2926,11 @@ mod wave4_camp_exclusion_tests {
 
     #[test]
     fn wilderness_camp_finder_places_camps_outside_expanded_walls() {
-        let mut rules = WorldRules::default();
-        rules.map_size = WorldSize::Standard;
-        rules.wanderer_start = false;
+        let rules = WorldRules {
+            map_size: WorldSize::Standard,
+            wanderer_start: false,
+            ..WorldRules::default()
+        };
         let mut world = SimWorld::new_with_rules(683132, WorldPreset::TwinContinentsStrait, rules);
 
         let tid = world.towns.iter().find(|t| t.alive).unwrap().id;
@@ -2727,5 +2953,50 @@ mod wave4_camp_exclusion_tests {
             assert_eq!(tile.wall, WallKind::None);
             assert!(tile.site.is_none());
         }
+    }
+
+    #[test]
+    fn break_betrothal_works_for_age15_cross_realm_and_removes_entry() {
+        let rules = WorldRules {
+            map_size: WorldSize::Standard,
+            wanderer_start: false,
+            ..WorldRules::default()
+        };
+        let mut world = SimWorld::new_with_rules(51717, WorldPreset::ThreeCrowns, rules);
+        let living_towns: Vec<TownId> = world.towns.iter().filter(|t| t.alive).map(|t| t.id).collect();
+        assert!(living_towns.len() >= 2);
+        let p_a = world.town(living_towns[0]).unwrap().residents[0];
+        let p_b = world.town(living_towns[1]).unwrap().residents[0];
+        let bid = world.alloc_betrothal_id();
+        world.betrothals.push(crate::types::Betrothal {
+            id: bid,
+            person_a: p_a,
+            person_b: p_b,
+            arranged_year: world.clock.year,
+            pact_id: None,
+        });
+        if let Some(pa) = world.person_mut(p_a) {
+            pa.age = 15;
+            pa.spouse = None;
+            pa.betrothal = Some(bid);
+        }
+        if let Some(pb) = world.person_mut(p_b) {
+            pb.age = 15;
+            pb.spouse = None;
+            pb.betrothal = Some(bid);
+        }
+        assert!(world.execute(crate::types::PlayerCommand::Inhabit(p_a)).ok);
+        let res = world.execute(crate::types::PlayerCommand::ExecuteInteraction {
+            target: p_b,
+            kind: crate::types::InteractionKind::BreakBetrothal,
+            use_hook: None,
+        });
+        assert!(res.ok, "BreakBetrothal failed for age-15 betrothed youth: {}", res.message);
+        assert!(
+            !world.betrothals.iter().any(|b| b.id == bid),
+            "BreakBetrothal must remove entry from world.betrothals"
+        );
+        assert_eq!(world.person(p_a).unwrap().betrothal, None);
+        assert_eq!(world.person(p_b).unwrap().betrothal, None);
     }
 }

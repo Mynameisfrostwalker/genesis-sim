@@ -666,7 +666,23 @@ impl GenesisApp {
             ctx.input(|i| {
                 // Escape closes modal / cancels god brush / closes inspector / unfollows
                 if i.key_pressed(egui::Key::Escape) {
-                    if self.active_modal != ActiveModal::None {
+                    let battle_key = egui::Id::new("genesis_battle_breakdown_modal");
+                    let tree_key = egui::Id::new("genesis_realm_tree_modal");
+                    let has_battle = ctx.data(|d| {
+                        d.get_temp::<Option<genesis_sim::BattleRecord>>(battle_key)
+                            .flatten()
+                            .is_some()
+                    });
+                    let has_tree = ctx.data(|d| {
+                        d.get_temp::<Option<genesis_sim::TitleId>>(tree_key)
+                            .flatten()
+                            .is_some()
+                    });
+                    if has_battle {
+                        ctx.data_mut(|d| d.insert_temp::<Option<genesis_sim::BattleRecord>>(battle_key, None));
+                    } else if has_tree {
+                        ctx.data_mut(|d| d.insert_temp::<Option<genesis_sim::TitleId>>(tree_key, None));
+                    } else if self.active_modal != ActiveModal::None {
                         self.active_modal = ActiveModal::None;
                     } else if self.show_auto_slow_popover {
                         self.show_auto_slow_popover = false;
@@ -1378,8 +1394,18 @@ impl GenesisApp {
             let mut status_color = theme::TEXT_PRIMARY;
             if let Some(war_id) = town.under_siege {
                 if let Some(siege) = self.world.sieges.iter().find(|s| s.town_id == town.id && s.war_id == war_id) {
-                    status_tag = format!(" (SIEGE {}%)", siege.progress);
-                    status_color = theme::BAD_RED;
+                    let is_liberation = self.world.active_wars.iter().any(|w| {
+                        w.id == war_id
+                            && w.occupied_by.get(&town.id).is_some_and(|&occ| occ != top_realm)
+                            && genesis_sim::titles::top_liege(&self.world, siege.attacker_realm) == top_realm
+                    });
+                    if is_liberation {
+                        status_tag = format!(" (LIBERATION {}%)", siege.progress);
+                        status_color = theme::GOOD_GREEN;
+                    } else {
+                        status_tag = format!(" (SIEGE {}%)", siege.progress);
+                        status_color = theme::BAD_RED;
+                    }
                 } else {
                     status_tag = " (SIEGE)".to_string();
                     status_color = theme::BAD_RED;
@@ -1500,12 +1526,21 @@ impl GenesisApp {
                 .title(army.realm_id)
                 .map(|t| theme::palette_color32(t.color_idx))
                 .unwrap_or(theme::BAD_RED);
-            let label = format!(
-                "{} army {} (from {})",
-                realm_name,
-                army.soldiers.len(),
-                text::plural(army.source_towns.len().max(1), "town", "towns")
-            );
+            let label = if is_liberation_assault(&self.world, army) {
+                format!(
+                    "{} army {} [Liberation Assault] (from {})",
+                    realm_name,
+                    army.soldiers.len(),
+                    text::plural(army.source_towns.len().max(1), "town", "towns")
+                )
+            } else {
+                format!(
+                    "{} army {} (from {})",
+                    realm_name,
+                    army.soldiers.len(),
+                    text::plural(army.source_towns.len().max(1), "town", "towns")
+                )
+            };
             let galley = painter.layout_no_wrap(label, egui::FontId::proportional(11.0), theme::GOLD_BRIGHT);
             let mut rect = Rect::from_center_size(anchor, galley.size() + Vec2::new(12.0, 6.0));
             if !nudge_non_overlapping(&mut rect, &placed_rects, safe_rect) {
@@ -2070,4 +2105,27 @@ fn nudge_non_overlapping(rect: &mut Rect, placed: &[Rect], bounds: Rect) -> bool
         }
     }
     !placed.iter().any(|o| rect.expand(1.0).intersects(*o)) && bounds.intersects(*rect)
+}
+
+pub(crate) fn is_liberation_assault(
+    world: &genesis_sim::SimWorld,
+    army: &genesis_sim::Army,
+) -> bool {
+    let Some(tid) = army.target_town else {
+        return false;
+    };
+    let Some(town) = world.town(tid) else {
+        return false;
+    };
+    let army_top = genesis_sim::titles::top_liege(world, army.realm_id);
+    let town_top = genesis_sim::titles::top_liege(world, town.barony_title);
+    if army_top != town_top {
+        return false;
+    }
+    world.active_wars.iter().any(|w| {
+        w.id == army.war_id
+            && w.occupied_by
+                .get(&tid)
+                .is_some_and(|&occ| occ != army_top)
+    })
 }

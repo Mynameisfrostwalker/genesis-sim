@@ -176,6 +176,7 @@ pub struct RuntimeCounters {
 pub struct TownAnchorsCache {
     pub synced_year: u32,
     pub buildings_len: usize,
+    pub buildings_rev: u32,
     pub center: (u16, u16),
     pub wall_tier: u8,
     pub center_walkable: bool,
@@ -549,6 +550,9 @@ impl SimWorld {
 
     fn step_day_internal(&mut self) {
         self.clock.total_days += 1;
+        // Invalidate previous day's field traveler cache immediately at the day boundary so
+        // `record_nearby_visited_towns` never skips newly spawned/relocated travelers via `total_days - 1`.
+        self.field_cache_synced_day = None;
         // Atomic daily VFX scene TTL prune & combat-scene purge when no war/siege is active
         prof_time!(21, {
             let any_war_or_siege = !self.active_wars.is_empty()
@@ -663,7 +667,7 @@ impl SimWorld {
     /// 2 living members (`one_member_camps == 0`), and relocates any stray `OutcastKind::Outlaw`
     /// still in `ActivityMode::InTown` to `WildernessExile` outside town (`outlaw_inside_town == 0`).
     fn reconcile_camps_and_outlaws_daily(&mut self) {
-        let mut lone_survivors: Vec<(PersonId, (u16, u16))> = Vec::new();
+        let mut lone_survivors: Vec<(PersonId, (u16, u16), u32)> = Vec::new();
         let camp_start = self.first_active_camp.min(self.camps.len());
         for c_idx in camp_start..self.camps.len() {
             if !self.camps[c_idx].active {
@@ -678,8 +682,14 @@ impl SimWorld {
             self.camps[c_idx].members = alive_members;
             if self.camps[c_idx].members.len() < 2 {
                 let camp_tile = self.camps[c_idx].tile;
+                let camp_gold = std::mem::take(&mut self.camps[c_idx].treasury);
                 if let Some(&lone) = self.camps[c_idx].members.first() {
-                    lone_survivors.push((lone, camp_tile));
+                    lone_survivors.push((lone, camp_tile, camp_gold));
+                } else if camp_gold > 0 {
+                    self.economy_ledger.total_destroyed_gold = self
+                        .economy_ledger
+                        .total_destroyed_gold
+                        .saturating_add(camp_gold as u64);
                 }
                 self.camps[c_idx].active = false;
                 self.camps[c_idx].hired_by = None;
@@ -689,7 +699,8 @@ impl SimWorld {
                 self.camps[c_idx].leader_id = self.camps[c_idx].members[0];
             }
         }
-        for (pid, _camp_tile) in lone_survivors {
+        for (pid, _camp_tile, camp_gold) in lone_survivors {
+            let mut handed_gold = false;
             let home_town = self.people.get(pid.index()).map(|p| p.home_town);
             if let Some(ht) = home_town {
                 if let Some(t) = self.town_mut(ht) {
@@ -698,6 +709,8 @@ impl SimWorld {
                 let out_tile = crate::travel::find_outside_town_walkable_tile(self, ht, 3);
                 if let Some(p) = self.person_mut(pid) {
                     if p.alive {
+                        p.wealth = p.wealth.saturating_add(camp_gold);
+                        handed_gold = true;
                         p.prev_tile = p.tile;
                         p.tile = out_tile;
                         p.walk_target = None;
@@ -708,6 +721,13 @@ impl SimWorld {
                         };
                     }
                 }
+                crate::travel::register_field_traveler(self, pid);
+            }
+            if !handed_gold && camp_gold > 0 {
+                self.economy_ledger.total_destroyed_gold = self
+                    .economy_ledger
+                    .total_destroyed_gold
+                    .saturating_add(camp_gold as u64);
             }
         }
 

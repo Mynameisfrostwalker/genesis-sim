@@ -264,6 +264,28 @@ pub fn form_pact(
         return Err("Realms have no known diplomatic contact.".to_string());
     }
 
+    // Royal Alliances strictly require living adult non-Commoner sovereign holders on both sides (`commoner_royal_alliances == 0`)
+    if kind == PactKind::Alliance {
+        let holder_ok = |rid: TitleId| -> bool {
+            world
+                .title(rid)
+                .filter(|t| t.dissolved_year.is_none())
+                .and_then(|t| t.holder)
+                .and_then(|h| world.person(h))
+                .is_some_and(|p| {
+                    p.alive
+                        && !matches!(
+                            p.role,
+                            crate::types::SocialRole::Commoner { .. }
+                                | crate::types::SocialRole::Child
+                        )
+                })
+        };
+        if !holder_ok(top_a) || !holder_ok(top_b) {
+            return Err("Royal alliances require living adult sovereign rulers.".to_string());
+        }
+    }
+
     let (ra, rb) = if top_a <= top_b {
         (top_a, top_b)
     } else {
@@ -330,6 +352,7 @@ pub fn form_pact(
                         },
                     };
                 }
+                crate::travel::register_field_traveler(world, chancellor);
             }
         }
     }
@@ -378,7 +401,25 @@ pub fn exchange_diplomatic_hostage(world: &mut SimWorld, realm_a: TitleId, realm
         };
 
     if let Some(child_id) = child_opt {
+        let captor_cap_opt = crate::titles::realm_capital_town(world, host_realm).or_else(|| {
+            world
+                .towns
+                .iter()
+                .find(|tw| tw.alive && crate::titles::town_top_realm(world, tw.id) == Some(host_realm))
+                .map(|tw| tw.id)
+        });
+        let Some(captor_cap) = captor_cap_opt else {
+            return;
+        };
         if crate::people::assign_ward(world, child_id, guardian, Some(host_realm)).is_ok() {
+            // Physically relocate diplomatic hostage into captor realm's capital (`hostage_outside_captor_realm == 0`)!
+            crate::people::relocate_person_to_town(world, child_id, captor_cap);
+            if let Some(cp) = world.person_mut(child_id) {
+                cp.is_diplomatic_hostage_of = Some(host_realm);
+                cp.activity = ActivityMode::InTown {
+                    task: crate::types::TownTask::Studying,
+                };
+            }
             if let (Some(fh), Some(th)) = (from_house, to_house) {
                 if fh != th {
                     crate::people::record_house_memory(
@@ -730,16 +771,17 @@ pub fn step_day_bucket(world: &mut SimWorld, bucket: usize) {
 }
 
 fn prune_invalid_pacts(world: &mut SimWorld) {
+    let mut downgrade_to_nap: Vec<PactId> = Vec::new();
     let valid_ids: Vec<PactId> = world
         .pacts
         .iter()
         .filter(|p| {
             let a_ok = world
                 .title(p.realm_a)
-                .is_some_and(|t| t.dissolved_year.is_none() && t.de_facto_liege.is_none());
+                .is_some_and(|t| t.dissolved_year.is_none() && t.de_facto_liege.is_none() && t.holder.is_some());
             let b_ok = world
                 .title(p.realm_b)
-                .is_some_and(|t| t.dissolved_year.is_none() && t.de_facto_liege.is_none());
+                .is_some_and(|t| t.dissolved_year.is_none() && t.de_facto_liege.is_none() && t.holder.is_some());
             if !a_ok || !b_ok || crate::war::are_realms_at_war(world, p.realm_a, p.realm_b) {
                 return false;
             }
@@ -750,16 +792,102 @@ fn prune_invalid_pacts(world: &mut SimWorld) {
             ) else {
                 return false;
             };
-            world
+            let known = world
                 .town(ca)
                 .is_some_and(|t| t.alive && t.known_towns.contains(&cb))
                 && world
                     .town(cb)
-                    .is_some_and(|t| t.alive && t.known_towns.contains(&ca))
+                    .is_some_and(|t| t.alive && t.known_towns.contains(&ca));
+            if !known {
+                return false;
+            }
+            if p.kind == PactKind::Alliance {
+                let holder_ok = |rid: TitleId| -> bool {
+                    world
+                        .title(rid)
+                        .and_then(|t| t.holder)
+                        .and_then(|h| world.person(h))
+                        .is_some_and(|hp| {
+                            hp.alive
+                                && !matches!(
+                                    hp.role,
+                                    crate::types::SocialRole::Commoner { .. }
+                                        | crate::types::SocialRole::Child
+                                )
+                        })
+                };
+                if !holder_ok(p.realm_a) || !holder_ok(p.realm_b) {
+                    downgrade_to_nap.push(p.id);
+                }
+            }
+            true
         })
         .map(|p| p.id)
         .collect();
     world.pacts.retain(|p| valid_ids.contains(&p.id));
+    for pid in downgrade_to_nap {
+        if let Some(p) = world.pacts.iter_mut().find(|p| p.id == pid) {
+            p.kind = PactKind::NonAggression;
+        }
+    }
+
+    reconcile_diplomatic_hostages(world);
+}
+
+/// Authoritative diplomatic hostage reconciliation (`hostage_outside_captor_realm == 0`):
+/// releases any living hostage whose captor realm dissolved/lost all living towns, and
+/// relocates any living hostage whose `home_town` left `captor_realm` (e.g. conquest,
+/// secession, personal union, or marriage) into `captor_realm`'s living capital.
+pub(crate) fn reconcile_diplomatic_hostages(world: &mut SimWorld) {
+    let p_start = world.first_alive_person.min(world.people.len());
+    let mut hostages: Vec<(PersonId, TitleId, TownId)> = Vec::new();
+    for p in &world.people[p_start..] {
+        if p.alive {
+            if let Some(cap_r) = p.is_diplomatic_hostage_of {
+                hostages.push((p.id, cap_r, p.home_town));
+            }
+        }
+    }
+    if !hostages.is_empty() {
+        reconcile_diplomatic_hostage_list(world, hostages);
+    }
+}
+
+pub(crate) fn reconcile_diplomatic_hostage_list(
+    world: &mut SimWorld,
+    hostages: Vec<(PersonId, TitleId, TownId)>,
+) {
+    for (hid, captor_realm, cur_town) in hostages {
+        let captor_cap = world
+            .title(captor_realm)
+            .filter(|t| t.dissolved_year.is_none())
+            .and_then(|_| {
+                crate::titles::realm_capital_town(world, captor_realm).or_else(|| {
+                    world
+                        .towns
+                        .iter()
+                        .find(|tw| {
+                            tw.alive
+                                && crate::titles::town_top_realm(world, tw.id)
+                                    == Some(captor_realm)
+                        })
+                        .map(|tw| tw.id)
+                })
+            });
+        match captor_cap {
+            None => crate::people::release_diplomatic_hostage(world, hid),
+            Some(cap_id) => {
+                let in_captor =
+                    crate::titles::town_top_realm(world, cur_town) == Some(captor_realm);
+                let in_res = world
+                    .town(cur_town)
+                    .is_some_and(|tw| tw.alive && tw.residents.contains(&hid));
+                if !in_captor || !in_res {
+                    crate::people::relocate_person_to_town(world, hid, cap_id);
+                }
+            }
+        }
+    }
 }
 
 /// Handles First Contact when two settlements discover each other for the first time,
@@ -891,15 +1019,101 @@ fn refresh_local_intel(world: &mut SimWorld, town_id: TownId) {
     }
 }
 
+/// Returns the sovereign top realm represented by `pid` for royal marriage diplomacy ONLY if
+/// `pid` holds noble/royal standing (a title holder, LandedNoble, or direct royal kin of a sitting
+/// non-Commoner sovereign) — never for commoners (`commoner_royal_alliances == 0`)!
+fn royal_marriage_realm(world: &SimWorld, pid: PersonId) -> Option<TitleId> {
+    if let Some(pt) = crate::titles::primary_title(world, pid) {
+        let top = crate::titles::top_liege(world, pt);
+        if world
+            .title(top)
+            .is_some_and(|t| t.dissolved_year.is_none() && t.de_facto_liege.is_none())
+        {
+            return Some(top);
+        }
+    }
+    let p = world.person(pid)?;
+    if !p.alive
+        || matches!(
+            p.role,
+            crate::types::SocialRole::Commoner { .. }
+                | crate::types::SocialRole::Outcast { .. }
+                | crate::types::SocialRole::Burgher { .. }
+                | crate::types::SocialRole::Child
+        )
+    {
+        return None;
+    }
+    let top_realm = crate::titles::town_top_realm(world, p.home_town)?;
+    let holder_id = world
+        .title(top_realm)
+        .filter(|t| t.dissolved_year.is_none() && t.de_facto_liege.is_none())
+        .and_then(|t| t.holder)?;
+    let holder = world.person(holder_id)?;
+    if !holder.alive
+        || matches!(
+            holder.role,
+            crate::types::SocialRole::Commoner { .. } | crate::types::SocialRole::Child
+        )
+    {
+        return None;
+    }
+    let is_royal_or_noble = matches!(
+        p.role,
+        crate::types::SocialRole::Ruler { .. } | crate::types::SocialRole::LandedNoble { .. }
+    ) || p.house_id == holder.house_id
+        || holder.children.contains(&pid)
+        || p.father == Some(holder_id)
+        || p.mother == Some(holder_id);
+    if is_royal_or_noble {
+        Some(top_realm)
+    } else {
+        None
+    }
+}
+
 fn mature_betrothals(world: &mut SimWorld) {
+    // 1. Prune zombie / dead / broken / mismatched betrothals (`commoner_royal_alliances == 0`)
+    let mut zombie_ids: Vec<(BetrothalId, PersonId, PersonId)> = Vec::new();
+    for b in &world.betrothals {
+        let a_ok = world
+            .person(b.person_a)
+            .is_some_and(|p| p.alive && p.spouse.is_none() && p.betrothal == Some(b.id));
+        let b_ok = world
+            .person(b.person_b)
+            .is_some_and(|p| p.alive && p.spouse.is_none() && p.betrothal == Some(b.id));
+        if !a_ok || !b_ok {
+            zombie_ids.push((b.id, b.person_a, b.person_b));
+        }
+    }
+    if !zombie_ids.is_empty() {
+        for (bid, pa, pb) in &zombie_ids {
+            if let Some(p) = world.person_mut(*pa) {
+                if p.betrothal == Some(*bid) {
+                    p.betrothal = None;
+                }
+            }
+            if let Some(p) = world.person_mut(*pb) {
+                if p.betrothal == Some(*bid) {
+                    p.betrothal = None;
+                }
+            }
+        }
+        world
+            .betrothals
+            .retain(|b| !zombie_ids.iter().any(|(zid, _, _)| *zid == b.id));
+    }
+
+    // 2. Mature valid betrothals guarded strictly by `p.betrothal == Some(b.id)` on both parties!
     let ready: Vec<(BetrothalId, PersonId, PersonId)> = world
         .betrothals
         .iter()
         .filter(|b| {
-            world.person(b.person_a).is_some_and(|p| p.alive && p.age >= 16 && p.spouse.is_none())
-                && world
-                    .person(b.person_b)
-                    .is_some_and(|p| p.alive && p.age >= 16 && p.spouse.is_none())
+            world.person(b.person_a).is_some_and(|p| {
+                p.alive && p.age >= 16 && p.spouse.is_none() && p.betrothal == Some(b.id)
+            }) && world.person(b.person_b).is_some_and(|p| {
+                p.alive && p.age >= 16 && p.spouse.is_none() && p.betrothal == Some(b.id)
+            })
         })
         .map(|b| (b.id, b.person_a, b.person_b))
         .collect();
@@ -953,6 +1167,7 @@ fn mature_betrothals(world: &mut SimWorld) {
                     } else {
                         Vec::new()
                     };
+                    let mut started_walk = false;
                     if let Some(mp) = world.person_mut(mover) {
                         mp.home_town = to_t;
                         if matches!(mp.activity, ActivityMode::InTown { .. }) {
@@ -971,11 +1186,15 @@ fn mature_betrothals(world: &mut SimWorld) {
                                         discovered_towns: Vec::new(),
                                     },
                                 };
+                                started_walk = true;
                             } else {
                                 mp.tile = dest_center;
                                 mp.prev_tile = dest_center;
                             }
                         }
+                    }
+                    if started_walk {
+                        crate::travel::register_field_traveler(world, mover);
                     }
                 }
                 let from_name = world.town(from_t).map(|t| t.name.clone()).unwrap_or_default();
@@ -1001,13 +1220,9 @@ fn mature_betrothals(world: &mut SimWorld) {
             }
         }
 
-        // Royal Marriage Diplomacy (`E-5`): conserved gold dowry, Alliance upgrade & weak dynastic claim!
-        let ra_opt = crate::titles::primary_title(world, a)
-            .map(|t| crate::titles::top_liege(world, t))
-            .or_else(|| town_a.and_then(|ta| crate::titles::town_top_realm(world, ta)));
-        let rb_opt = crate::titles::primary_title(world, b)
-            .map(|t| crate::titles::top_liege(world, t))
-            .or_else(|| town_b.and_then(|tb| crate::titles::town_top_realm(world, tb)));
+        // Royal Marriage Diplomacy (`E-5`): strictly gated on noble/royal rank (`commoner_royal_alliances == 0`)!
+        let ra_opt = royal_marriage_realm(world, a);
+        let rb_opt = royal_marriage_realm(world, b);
         if let (Some(ra), Some(rb)) = (ra_opt, rb_opt) {
             if ra != rb {
                 // Conserved dowry transfer between sovereign capitals (up to 30g, bounded by treasury / 6)

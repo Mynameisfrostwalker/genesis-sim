@@ -1567,6 +1567,7 @@ fn make_minimal_valid_world() -> SimWorld {
             colonial_charter_vassal: false,
             dynamic_wage_bp: 100,
             charted_inland_sites: Vec::new(),
+            buildings_rev: 0,
         }],
         people: vec![Person {
             id: PersonId(0),
@@ -2103,7 +2104,7 @@ fn v5_real_food_sprawl_and_healthy_economy() {
                 .iter()
                 .filter(|&&pid| world.person(pid).is_some_and(|p| p.alive && p.wealth < 20))
                 .count();
-            let poor_pct = if pop > 0 { poor_cnt * 100 / pop } else { 0 };
+            let poor_pct = (poor_cnt * 100).checked_div(pop).unwrap_or(0);
             eprintln!(
                 "[v5 Econ Y{}] {} pop={} farms={} dwellings={} granary={} treasury={}g net={:+}g debt={}g poor={}%",
                 target_year,

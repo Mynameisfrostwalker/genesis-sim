@@ -1184,8 +1184,7 @@ pub fn record_nearby_visited_towns(world: &mut SimWorld) {
         }
     }
 
-    let cache_fresh = world.field_cache_synced_day == Some(world.clock.total_days)
-        || world.field_cache_synced_day == Some(world.clock.total_days.saturating_sub(1));
+    let cache_fresh = world.field_cache_synced_day == Some(world.clock.total_days);
     if wide_spaced && world.clock.total_days > 1 && cache_fresh {
         let mark_person = |people: &mut [crate::types::Person], idx: usize| {
             if let Some(p) = people.get_mut(idx) {
@@ -1226,9 +1225,18 @@ pub fn record_nearby_visited_towns(world: &mut SimWorld) {
     }
 
     let start = world.first_alive_person.min(world.people.len());
-    for p in &mut world.people[start..] {
+    let mut rebuilt_field_cache = Vec::new();
+    for (offset, p) in world.people[start..].iter_mut().enumerate() {
         if !p.alive {
             continue;
+        }
+        if p.exiled_from.is_some()
+            || matches!(
+                p.activity,
+                ActivityMode::InFieldMission { .. } | ActivityMode::WildernessExile { .. }
+            )
+        {
+            rebuilt_field_cache.push(start + offset);
         }
         let (px, py) = p.tile;
         for &(tid, tx, ty) in &living_towns {
@@ -1237,6 +1245,8 @@ pub fn record_nearby_visited_towns(world: &mut SimWorld) {
             }
         }
     }
+    world.field_traveler_cache = rebuilt_field_cache;
+    world.field_cache_synced_day = Some(world.clock.total_days);
 }
 
 /// High-level strategic & social decision categories evaluated by `personality_decision_score`.
@@ -1516,9 +1526,6 @@ thread_local! {
 
 pub fn step_phase_villagers(world: &mut SimWorld) {
     let phase = world.clock.phase;
-    if phase == DayPhase::Dawn {
-        return; // Dawn work/vitals consolidated into Day (keeps Day/Dusk/Night cycle & cuts 25% of 500yr runtime)
-    }
     let season = world.clock.season;
     let year = world.clock.year;
     let total_days = world.clock.total_days;
@@ -1551,8 +1558,17 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
             let town_id = world.towns[t_idx].id;
             let center = world.towns[t_idx].center;
             let under_siege = world.towns[t_idx].under_siege.is_some();
+            let town_has_food = {
+                let tw = &world.towns[t_idx];
+                tw.granary_food
+                    + tw.stockpiles[crate::types::GoodKind::Grain as usize]
+                    + tw.stockpiles[crate::types::GoodKind::Bread as usize]
+                    + tw.stockpiles[crate::types::GoodKind::Fish as usize]
+                    > 0
+            };
             let wall_tier = world.towns[t_idx].wall_tier;
             let b_len = world.towns[t_idx].buildings.len();
+            let b_rev = world.towns[t_idx].buildings_rev;
             let res_len = world.towns[t_idx].residents.len();
             if res_len == 0 {
                 continue;
@@ -1565,6 +1581,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                 let c = &world.town_anchors_cache[t_idx];
                 c.synced_year != year
                     || c.buildings_len != b_len
+                    || c.buildings_rev != b_rev
                     || c.center != center
                     || c.wall_tier != wall_tier
             };
@@ -1572,6 +1589,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                 let c = &mut world.town_anchors_cache[t_idx];
                 c.synced_year = year;
                 c.buildings_len = b_len;
+                c.buildings_rev = b_rev;
                 c.center = center;
                 c.wall_tier = wall_tier;
                 c.center_walkable =
@@ -2475,25 +2493,57 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                 p.carrying = carry;
                 match phase {
                     DayPhase::Night => {
-                        p.energy = energy.saturating_add(24).min(100);
-                        p.hunger = hunger.saturating_sub(2).max(20);
-                        p.thirst = thirst.saturating_sub(2).max(20);
-                        p.company = company.saturating_add(6).min(100);
+                        if final_task == TownTask::Patrolling {
+                            p.energy = energy.saturating_sub(6).max(20);
+                        } else {
+                            p.energy = energy.saturating_add(22).min(100);
+                        }
+                        p.hunger = if town_has_food {
+                            hunger.saturating_sub(4).max(20.min(hunger))
+                        } else {
+                            hunger.saturating_sub(4)
+                        };
+                        p.thirst = thirst.saturating_sub(4).max(20.min(thirst));
+                        p.company = company.saturating_sub(2).max(25);
                     }
-                    DayPhase::Dawn | DayPhase::Day => {
-                        p.energy = energy.saturating_sub(16).max(20);
-                        p.company = company.saturating_sub(8).max(25);
+                    DayPhase::Dawn => {
+                        p.energy = energy.saturating_sub(6).max(20);
+                        p.company = company.saturating_sub(4).max(25);
                         if !under_siege {
-                            p.hunger = hunger.saturating_add(8).min(100);
-                            p.thirst = thirst.saturating_add(10).min(100);
+                            if town_has_food {
+                                p.hunger = hunger.saturating_add(4).min(100);
+                            } else {
+                                p.hunger = hunger.saturating_sub(2);
+                            }
+                            p.thirst = thirst.saturating_add(5).min(100);
+                        }
+                    }
+                    DayPhase::Day => {
+                        p.energy = energy.saturating_sub(12).max(20);
+                        p.company = company.saturating_sub(6).max(25);
+                        if !under_siege {
+                            if town_has_food {
+                                p.hunger = hunger.saturating_add(6).min(100);
+                            } else {
+                                p.hunger = hunger.saturating_sub(2);
+                            }
+                            p.thirst = thirst.saturating_add(6).min(100);
                         }
                     }
                     DayPhase::Dusk => {
                         p.energy = energy.saturating_sub(4).max(25);
-                        p.company = company.saturating_add(14).min(100);
+                        p.company = if final_task == TownTask::Socializing {
+                            company.saturating_add(14).min(100)
+                        } else {
+                            company.saturating_add(6).min(100)
+                        };
                         if !under_siege {
-                            p.hunger = hunger.saturating_add(6).min(100);
-                            p.thirst = thirst.saturating_add(6).min(100);
+                            if town_has_food {
+                                p.hunger = hunger.saturating_add(4).min(100);
+                            } else {
+                                p.hunger = hunger.saturating_sub(2);
+                            }
+                            p.thirst = thirst.saturating_add(4).min(100);
                         }
                     }
                 }
@@ -3282,6 +3332,22 @@ pub fn assign_ward(
             gp.wards.push(child);
         }
     }
+    // Physically relocate diplomatic hostages into the captor realm's capital/town so `hostage_outside_captor_realm == 0`!
+    if let Some(captor_realm) = hostage_of {
+        let captor_town = world
+            .title(captor_realm)
+            .and_then(|t| t.capital_town)
+            .filter(|&tid| world.town(tid).is_some_and(|tw| tw.alive))
+            .or_else(|| {
+                world
+                    .person(guardian)
+                    .map(|g| g.home_town)
+                    .filter(|&tid| world.town(tid).is_some_and(|tw| tw.alive))
+            });
+        if let Some(dest_town) = captor_town {
+            relocate_person_to_town(world, child, dest_town);
+        }
+    }
     set_relationship(
         world,
         child,
@@ -3293,6 +3359,107 @@ pub fn assign_ward(
         },
     );
     Ok(())
+}
+
+/// Physically moves a living person from their current `home_town` into `dest_town`,
+/// updating `town.residents`, `home_town`, `tile`, and clearing stale walk/housing links.
+pub fn relocate_person_to_town(world: &mut SimWorld, person_id: PersonId, dest_town: TownId) {
+    let Some((alive, old_town)) = world.person(person_id).map(|p| (p.alive, p.home_town)) else {
+        return;
+    };
+    if !alive {
+        return;
+    }
+    let Some(dest_center) = world.town(dest_town).filter(|t| t.alive).map(|t| t.center) else {
+        return;
+    };
+    if old_town != dest_town {
+        if let Some(ot) = world.town_mut(old_town) {
+            ot.residents.retain(|&id| id != person_id);
+        }
+        for prop in &mut world.properties {
+            prop.tenants.retain(|&id| id != person_id);
+            prop.apprentices.retain(|&id| id != person_id);
+        }
+    }
+    if let Some(dt) = world.town_mut(dest_town) {
+        if !dt.residents.contains(&person_id) {
+            dt.residents.push(person_id);
+        }
+    }
+    if let Some(p) = world.person_mut(person_id) {
+        p.home_town = dest_town;
+        p.tile = dest_center;
+        p.prev_tile = dest_center;
+        p.walk_path.clear();
+        p.walk_target = None;
+        if old_town != dest_town {
+            p.home_property = None;
+        }
+        p.visited_towns.insert(dest_town);
+        p.activity = ActivityMode::InTown {
+            task: TownTask::Idle,
+        };
+    }
+}
+
+/// Releases a diplomatic hostage and physically returns them to their home family/house town.
+pub fn release_diplomatic_hostage(world: &mut SimWorld, child_id: PersonId) {
+    let Some((alive, cur_town, guardian_opt, father, mother, house_id)) = world
+        .person(child_id)
+        .map(|p| {
+            (
+                p.alive,
+                p.home_town,
+                p.guardian,
+                p.father,
+                p.mother,
+                p.house_id,
+            )
+        })
+    else {
+        return;
+    };
+    if let Some(g) = guardian_opt {
+        if let Some(gp) = world.person_mut(g) {
+            gp.wards.retain(|&w| w != child_id);
+        }
+    }
+    if let Some(cp) = world.person_mut(child_id) {
+        cp.guardian = None;
+        cp.is_diplomatic_hostage_of = None;
+    }
+    if !alive {
+        return;
+    }
+    let return_town = father
+        .and_then(|f| world.person(f))
+        .filter(|p| p.alive && world.town(p.home_town).is_some_and(|t| t.alive))
+        .map(|p| p.home_town)
+        .or_else(|| {
+            mother
+                .and_then(|m| world.person(m))
+                .filter(|p| p.alive && world.town(p.home_town).is_some_and(|t| t.alive))
+                .map(|p| p.home_town)
+        })
+        .or_else(|| {
+            world
+                .people
+                .iter()
+                .find(|p| {
+                    p.alive
+                        && p.id != child_id
+                        && p.house_id == house_id
+                        && p.is_diplomatic_hostage_of.is_none()
+                        && world.town(p.home_town).is_some_and(|t| t.alive)
+                })
+                .map(|p| p.home_town)
+        });
+    if let Some(dest) = return_town {
+        if dest != cur_town {
+            relocate_person_to_town(world, child_id, dest);
+        }
+    }
 }
 
 /// Records a deduplicated multi-generation `HouseMemory` and ignites a `blood_feuds` entry on severe grievances.
@@ -3515,6 +3682,14 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
         }
     }
 
+    let property_heir = personal_heir.filter(|&hid| {
+        world.person(hid).is_some_and(|hp| {
+            hp.alive
+                && !matches!(hp.role, SocialRole::Outcast { .. })
+                && !matches!(hp.activity, ActivityMode::WildernessExile { .. })
+                && hp.exiled_from.is_none()
+        })
+    });
     let mut inherited_props = Vec::new();
     for prop in &mut world.properties {
         prop.tenants.retain(|&id| id != person_id);
@@ -3527,14 +3702,14 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
                 prop.owner_id = Some(app_id);
                 prop.apprentices.retain(|&id| id != app_id);
             } else {
-                prop.owner_id = personal_heir;
-                if personal_heir.is_some() {
+                prop.owner_id = property_heir;
+                if property_heir.is_some() {
                     inherited_props.push(prop.id);
                 }
             }
         }
     }
-    if let Some(heir_id) = personal_heir {
+    if let Some(heir_id) = property_heir {
         if let Some(hp) = world.person_mut(heir_id) {
             for pr_id in inherited_props {
                 if !hp.owned_properties.contains(&pr_id) {
@@ -3639,7 +3814,12 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
         }
     }
     for &w in &snapshot.wards {
-        if let Some(wp) = world.person_mut(w) {
+        let was_hostage = world
+            .person(w)
+            .is_some_and(|wp| wp.guardian == Some(person_id) && wp.is_diplomatic_hostage_of.is_some());
+        if was_hostage {
+            release_diplomatic_hostage(world, w);
+        } else if let Some(wp) = world.person_mut(w) {
             if wp.guardian == Some(person_id) {
                 wp.guardian = None;
                 wp.is_diplomatic_hostage_of = None;
@@ -3719,18 +3899,26 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
         }
     }
     let camp_start = world.first_active_camp.min(world.camps.len());
+    let mut lost_camp_gold = 0u64;
     for camp in &mut world.camps[camp_start..] {
         if !camp.active {
             continue;
         }
         camp.members.retain(|&id| id != person_id);
-        if camp.leader_id == person_id {
-            if let Some(&next_l) = camp.members.first() {
-                camp.leader_id = next_l;
-            } else {
-                camp.active = false;
-            }
+        if camp.members.is_empty() {
+            camp.active = false;
+            camp.hired_by = None;
+            camp.active_contract = None;
+            lost_camp_gold = lost_camp_gold.saturating_add(std::mem::take(&mut camp.treasury) as u64);
+        } else if camp.leader_id == person_id {
+            camp.leader_id = camp.members[0];
         }
+    }
+    if lost_camp_gold > 0 {
+        world.economy_ledger.total_destroyed_gold = world
+            .economy_ledger
+            .total_destroyed_gold
+            .saturating_add(lost_camp_gold);
     }
     let fac_start = world.first_active_faction.min(world.factions.len());
     for faction in &mut world.factions[fac_start..] {
@@ -4028,14 +4216,21 @@ pub fn step_year_people(world: &mut SimWorld) {
 
         // 2. Coming of age at 16: graduate from Child & release Hostage/Ward bond
         if age >= 16 && matches!(role, SocialRole::Child) {
-            if let Some(g) = guardian {
-                if let Some(gp) = world.person_mut(g) {
-                    gp.wards.retain(|&w| w != pid);
+            let was_hostage = world
+                .person(pid)
+                .is_some_and(|p| p.is_diplomatic_hostage_of.is_some());
+            if was_hostage {
+                release_diplomatic_hostage(world, pid);
+            } else {
+                if let Some(g) = guardian {
+                    if let Some(gp) = world.person_mut(g) {
+                        gp.wards.retain(|&w| w != pid);
+                    }
                 }
-            }
-            if let Some(p) = world.person_mut(pid) {
-                p.guardian = None;
-                p.is_diplomatic_hostage_of = None;
+                if let Some(p) = world.person_mut(pid) {
+                    p.guardian = None;
+                    p.is_diplomatic_hostage_of = None;
+                }
             }
             let mother = world.person(pid).and_then(|p| p.mother);
             let noble_parent = father
@@ -4621,20 +4816,23 @@ pub fn walk_person_to_tile(
                 p.walk_target = None;
             }
         }
-    } else if let Some(p) = world.person_mut(person_id) {
-        p.activity = ActivityMode::InFieldMission {
-            mission: crate::types::FieldMission {
-                kind: crate::types::FieldMissionKind::LandExplore,
-                origin_town: home_town,
-                target_tile: (target_x, target_y),
-                rations_days: 18,
-                camped_tonight: false,
-                sponsor_id: None,
-                returning_home: false,
-                path: Vec::new(),
-                discovered_towns: Vec::new(),
-            },
-        };
+    } else {
+        if let Some(p) = world.person_mut(person_id) {
+            p.activity = ActivityMode::InFieldMission {
+                mission: crate::types::FieldMission {
+                    kind: crate::types::FieldMissionKind::LandExplore,
+                    origin_town: home_town,
+                    target_tile: (target_x, target_y),
+                    rations_days: 18,
+                    camped_tonight: false,
+                    sponsor_id: None,
+                    returning_home: false,
+                    path: Vec::new(),
+                    discovered_towns: Vec::new(),
+                },
+            };
+        }
+        crate::travel::register_field_traveler(world, person_id);
     }
     Ok(())
 }
@@ -4767,6 +4965,7 @@ pub fn sponsor_delve(
             },
         };
     }
+    crate::travel::register_field_traveler(world, agent);
     add_opinion_modifier(
         world,
         agent,

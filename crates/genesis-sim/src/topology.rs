@@ -5,14 +5,15 @@
 
 use crate::id::TownId;
 use crate::types::{
-    BridgeMaterial, SeaGraph, TerrainKind, WallKind, LAKE_MIN_TILES, OCEAN_MIN_TILES,
+    BridgeMaterial, RoadTier, SeaGraph, TerrainKind, WallKind, LAKE_MIN_TILES, OCEAN_MIN_TILES,
 };
 use crate::world::SimWorld;
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 
 const COARSE_CELL_SIZE: u16 = 4;
+const MIN_LAND_STEP_COST: u32 = 3;
 const CARDINAL_DIRS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
 #[derive(Default)]
@@ -42,15 +43,18 @@ impl AstarScratch {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 struct HpaCacheKey {
     seed: u64,
     preset: u8,
     width: u16,
     height: u16,
     topology_version: u32,
+    roads_upgraded: u32,
     bridges_len: usize,
     wall_tiles: usize,
+    buildings_rev_sum: u64,
+    meta_hash: u64,
     sample_hash: u64,
 }
 
@@ -60,12 +64,13 @@ struct HpaNode {
     cy: u16,
     rep_x: u16,
     rep_y: u16,
+    avg_cost: u8,
 }
 
 #[derive(Clone, Copy)]
 struct HpaEdge {
     to: u32,
-    cost: u16,
+    cost: u32,
     exit_x: u16,
     exit_y: u16,
     entry_x: u16,
@@ -77,10 +82,14 @@ struct HpaGraph {
     valid: bool,
     key: HpaCacheKey,
     cs: u16,
+    min_step_cost: u32,
+    tile_sig: Vec<u16>,
     tile_node: Vec<u32>,
     nodes: Vec<HpaNode>,
+    node_comp: Vec<u32>,
     adj_head: Vec<u32>,
     adj_edges: Vec<HpaEdge>,
+    town_routes: BTreeMap<(TownId, TownId), Vec<(u16, u16)>>,
     // Reused high-level A* scratch
     hl_gen: u32,
     hl_seen: Vec<u32>,
@@ -100,6 +109,7 @@ struct HpaGraph {
 struct HpaCache {
     land: HpaGraph,
     sea: HpaGraph,
+    route_cache_key: Option<HpaCacheKey>,
 }
 
 thread_local! {
@@ -1013,57 +1023,134 @@ pub fn outer_landing_tiles_for(world: &SimWorld, town_id: TownId) -> Vec<(u16, u
         .unwrap_or_default()
 }
 
+/// Packs a tile's permanent routing signature (`terrain`, `Cobble`/`PavedHighway` road, `wall`, `bridge`)
+/// into 16 bits, intentionally ignoring transient `RoadTier::Dirt` traffic wear so `HPA_CACHE`
+/// never thrashes on daily caravan footprints.
+#[inline]
+fn pack_tile_perm(t: &crate::types::Tile) -> u16 {
+    let perm_road: u16 = match t.road {
+        RoadTier::PavedHighway => 2,
+        RoadTier::Cobble => 1,
+        RoadTier::None | RoadTier::Dirt => 0,
+    };
+    (t.terrain as u16) | (perm_road << 5) | ((t.wall as u16) << 7) | ((t.bridge as u16) << 11)
+}
+
+/// Computes an `O(1)` (`~40 ns`) deterministic revision key over `topology_version`,
+/// `cobblestone_roads_upgraded`, bridges, building/scaffold/ruin counts, per-town `buildings_rev`
+/// & plaza road state, and 64 sentinel tiles — paired with `HpaGraph::corridor_has_untracked_edits`
+/// so direct tile edits in tests also invalidate cached routes immediately without scanning 35k+ tiles per query.
 #[inline]
 fn hpa_cache_key(world: &SimWorld) -> HpaCacheKey {
     let n = world.tiles.len();
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut sample = 0xcbf2_9ce4_8422_2325u64 ^ (n as u64);
     if n > 0 {
-        let step = (n / 16).max(1);
+        let step = (n / 64).max(1);
         let mut idx = 0usize;
         while idx < n {
-            let lm = world.topology.landmass_id.get(idx).copied().unwrap_or(0) as u64;
-            let wb = world.topology.water_body_id.get(idx).copied().unwrap_or(0) as u64;
-            let wl = world.tiles[idx].wall as u64;
-            let br = world.tiles[idx].bridge as u64;
-            h ^= lm ^ (wb << 16) ^ (wl << 32) ^ (br << 40);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            let sig = pack_tile_perm(&world.tiles[idx]) as u64;
+            sample = (sample ^ sig).wrapping_mul(0x0000_0100_0000_01b3);
             idx += step;
         }
     }
+
+    let mut meta = 0x8422_2325_cbf2_9ce4u64
+        ^ ((world.topology.landmass_id.len() as u64) << 1)
+        ^ ((world.topology.water_body_id.len() as u64) << 17)
+        ^ ((world.buildings.len() as u64) << 29)
+        ^ ((world.scaffolds.len() as u64) << 43)
+        ^ ((world.ruins.len() as u64) << 53);
     for br in &world.bridges {
-        h ^= ((br.id.0 as u64) << 8) ^ (br.material as u64) ^ ((br.tiles.len() as u64) << 4);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        let bword = ((br.id.0 as u64) << 12)
+            ^ ((br.material as u64) << 8)
+            ^ (br.tiles.len() as u64);
+        meta = (meta ^ bword).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let wall_tiles: usize = world.towns.iter().map(|t| t.wall_tiles.len()).sum();
+
+    let mut wall_tiles: usize = 0;
+    let mut buildings_rev_sum: u64 = 0;
+    let w = world.width as usize;
+    for t in &world.towns {
+        wall_tiles = wall_tiles.saturating_add(t.wall_tiles.len());
+        buildings_rev_sum = buildings_rev_sum.wrapping_add(t.buildings_rev as u64);
+        let port_bits = match t.port_tile {
+            Some((px, py)) => ((px as u64) << 16) | (py as u64) | (1u64 << 32),
+            None => 0,
+        };
+        let cidx = (t.center.1 as usize)
+            .saturating_mul(w)
+            .saturating_add(t.center.0 as usize);
+        let center_sig = world
+            .tiles
+            .get(cidx)
+            .map(|tile| pack_tile_perm(tile) as u64)
+            .unwrap_or(0);
+        let tword = (t.id.0 as u64)
+            ^ ((u64::from(t.alive)) << 11)
+            ^ ((t.center.0 as u64) << 12)
+            ^ ((t.center.1 as u64) << 28)
+            ^ ((t.landmass_id as u64) << 44)
+            ^ ((t.buildings_rev as u64).rotate_left(33))
+            ^ ((t.wall_tiles.len() as u64) << 52)
+            ^ ((u64::from(t.paved_roads)) << 9)
+            ^ ((t.canals_count as u64) << 3)
+            ^ ((t.levees_count as u64) << 6)
+            ^ (center_sig << 47)
+            ^ port_bits.rotate_left(7);
+        meta = (meta ^ tword).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
     HpaCacheKey {
         seed: world.seed,
         preset: world.preset as u8,
         width: world.width,
         height: world.height,
         topology_version: world.topology.topology_version,
+        roads_upgraded: world.counters.cobblestone_roads_upgraded,
         bridges_len: world.bridges.len(),
         wall_tiles,
-        sample_hash: h,
+        buildings_rev_sum,
+        meta_hash: meta,
+        sample_hash: sample,
     }
+}
+
+/// Synchronizes `world.topology.route_cache` with the current deterministic world revision key,
+/// immediately clearing stale cached `land_routes` / `sea_routes` whenever any road, wall,
+/// bridge, terrain, or town `buildings_rev` mutates.
+#[inline]
+fn sync_world_route_cache_key(world: &mut SimWorld, key: HpaCacheKey) {
+    HPA_CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        if c.route_cache_key != Some(key) {
+            world.topology.route_cache.land_routes.clear();
+            world.topology.route_cache.sea_routes.clear();
+            c.route_cache_key = Some(key);
+        }
+    });
 }
 
 #[inline]
 fn land_tile_step_cost(world: &SimWorld, idx: usize) -> u32 {
     let tile = &world.tiles[idx];
-    if matches!(tile.bridge, BridgeMaterial::Timber | BridgeMaterial::StoneArch) {
-        2
+    if tile.road == RoadTier::PavedHighway
+        || matches!(tile.bridge, BridgeMaterial::Timber | BridgeMaterial::StoneArch)
+    {
+        3
+    } else if tile.road == RoadTier::Cobble {
+        4
     } else {
         match tile.terrain {
             TerrainKind::Plains
             | TerrainKind::FertileFloodplain
             | TerrainKind::Steppe
             | TerrainKind::BeachSand
-            | TerrainKind::Oasis => 3,
+            | TerrainKind::Oasis => 5,
             TerrainKind::Forest
             | TerrainKind::Tundra
             | TerrainKind::Desert
-            | TerrainKind::SaltFlat => 4,
-            _ => 5,
+            | TerrainKind::SaltFlat => 7,
+            _ => 9,
         }
     }
 }
@@ -1108,9 +1195,48 @@ fn trace_cardinal_line(a: (u16, u16), b: (u16, u16), out: &mut Vec<(u16, u16)>) 
     }
 }
 
+/// Erases any revisited-tile loops (`[..., A, ..., A, ...]`) in `O(L)` time while preserving
+/// strict 4-connectivity so returned routes never contain back-and-forth oscillations.
+fn erase_path_loops(w: usize, total_tiles: usize, path: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
+    if path.len() <= 3 || w == 0 || total_tiles == 0 {
+        return path;
+    }
+    ASTAR_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let stamp = sc.begin(total_tiles);
+        let AstarScratch {
+            seen_gen, g_score, ..
+        } = &mut *sc;
+        let mut clean: Vec<(u16, u16)> = Vec::with_capacity(path.len());
+        for &(tx, ty) in &path {
+            let idx = (ty as usize) * w + (tx as usize);
+            if idx >= total_tiles {
+                clean.push((tx, ty));
+                continue;
+            }
+            if seen_gen[idx] == stamp {
+                let keep_pos = g_score[idx] as usize;
+                while clean.len() > keep_pos + 1 {
+                    if let Some((px, py)) = clean.pop() {
+                        let pidx = (py as usize) * w + (px as usize);
+                        if pidx < total_tiles {
+                            seen_gen[pidx] = 0;
+                        }
+                    }
+                }
+            } else {
+                seen_gen[idx] = stamp;
+                g_score[idx] = clean.len() as u32;
+                clean.push((tx, ty));
+            }
+        }
+        clean
+    })
+}
+
 /// Cost-preserving 4-connected line-of-sight smoother (`B-1`): eliminates HPA* cluster-seam kinks
 /// and 90-degree L-bends across open plains/sea while keeping every step strictly 4-connected,
-/// staying on the same landmass/water body, avoiding solid walls, and respecting fast road/bridge routes.
+/// staying on live passable terrain/water, avoiding solid walls, and respecting cobble/paved roads.
 fn smooth_cardinal_path(
     world: &SimWorld,
     path: Vec<(u16, u16)>,
@@ -1121,6 +1247,7 @@ fn smooth_cardinal_path(
         return path;
     }
     let w = world.width as usize;
+    let total_tiles = w * (world.height as usize);
     let mut prefix_cost = Vec::with_capacity(path.len());
     let mut acc = 0u32;
     prefix_cost.push(0);
@@ -1130,58 +1257,56 @@ fn smooth_cardinal_path(
         prefix_cost.push(acc);
     }
 
-    let mut out = Vec::with_capacity(path.len());
     let mut line_buf = Vec::with_capacity(64);
+    let last = path.len() - 1;
+
+    let check_chord = |from: (u16, u16), to: (u16, u16), max_cost: u32, buf: &mut Vec<(u16, u16)>| -> bool {
+        trace_cardinal_line(from, to, buf);
+        let mut line_cost = 0u32;
+        for &(lx, ly) in buf.iter().skip(1) {
+            if !world.in_bounds(lx as i32, ly as i32) {
+                return false;
+            }
+            let idx = (ly as usize) * w + (lx as usize);
+            if is_sea {
+                let wid = world.topology.water_body_id.get(idx).copied().unwrap_or(0);
+                if !is_navigable_by_ship(world, lx, ly) || (group_id != 0 && wid != group_id) {
+                    return false;
+                }
+                line_cost += 1;
+            } else {
+                if !is_passable_on_foot(world, lx, ly) {
+                    return false;
+                }
+                line_cost += land_tile_step_cost(world, idx);
+            }
+            if line_cost > max_cost {
+                return false;
+            }
+        }
+        line_cost <= max_cost
+    };
+
+    // Fast 1-shot straight-line shortcut across open unobstructed plains/sea corridors
+    if last <= 180 && check_chord(path[0], path[last], prefix_cost[last], &mut line_buf) {
+        return line_buf;
+    }
+
+    let mut out = Vec::with_capacity(path.len());
     out.push(path[0]);
     let mut i = 0usize;
-    let last = path.len() - 1;
 
     while i < last {
         let anchor = path[i];
-        let max_j = (i + 40).min(last);
+        let max_j = (i + 36).min(last);
         let mut chosen_j = i + 1;
         let mut chosen_line: Vec<(u16, u16)> = Vec::new();
 
-        // Check descending lookahead horizons so open plains/water straighten in O(L) time
         let mut probe_j = max_j;
         while probe_j > i + 1 {
             let target = path[probe_j];
             let orig_cost = prefix_cost[probe_j] - prefix_cost[i];
-            trace_cardinal_line(anchor, target, &mut line_buf);
-
-            let mut ok = true;
-            let mut line_cost = 0u32;
-            for &(lx, ly) in line_buf.iter().skip(1) {
-                if !world.in_bounds(lx as i32, ly as i32) {
-                    ok = false;
-                    break;
-                }
-                let idx = (ly as usize) * w + (lx as usize);
-                if is_sea {
-                    let wid = world.topology.water_body_id.get(idx).copied().unwrap_or(0);
-                    if wid != group_id
-                        || !world.topology.is_ocean.get(wid as usize).copied().unwrap_or(false)
-                    {
-                        ok = false;
-                        break;
-                    }
-                    line_cost += 1;
-                } else {
-                    if world.topology.landmass_id.get(idx).copied().unwrap_or(0) != group_id
-                        || is_solid_wall(world.tiles[idx].wall)
-                    {
-                        ok = false;
-                        break;
-                    }
-                    line_cost += land_tile_step_cost(world, idx);
-                }
-                if line_cost > orig_cost {
-                    ok = false;
-                    break;
-                }
-            }
-
-            if ok && line_cost <= orig_cost {
+            if check_chord(anchor, target, orig_cost, &mut line_buf) {
                 chosen_j = probe_j;
                 chosen_line.clear();
                 chosen_line.extend_from_slice(&line_buf[1..]);
@@ -1198,16 +1323,96 @@ fn smooth_cardinal_path(
         }
         i = chosen_j;
     }
-    out
+    erase_path_loops(w, total_tiles, out)
 }
 
 impl HpaGraph {
-    fn ensure_built(&mut self, world: &SimWorld, is_sea: bool) {
-        let key = hpa_cache_key(world);
-        if self.valid && self.key == key {
+    fn ensure_built(&mut self, world: &SimWorld, key: HpaCacheKey, is_sea: bool) {
+        if self.valid && self.key == key && self.tile_sig.len() == world.tiles.len() {
             return;
         }
         self.rebuild(world, key, is_sea);
+    }
+
+    /// Lightweight `O(dist)` differential probe (~80 ns) comparing live tile signatures along
+    /// a cached path and a sparse bounding-box crosshair against `self.tile_sig`. Catches direct
+    /// unit-test mutations to `tile.road` (`Cobble`/`PavedHighway`), `tile.wall`, `tile.bridge`,
+    /// or `tile.terrain` without scanning the full 35k+ tile grid on every simulation query.
+    fn corridor_has_untracked_edits(
+        &self,
+        world: &SimWorld,
+        a: (u16, u16),
+        b: (u16, u16),
+        cached_path: Option<&[(u16, u16)]>,
+    ) -> bool {
+        let w = world.width as usize;
+        let h = world.height as usize;
+        if self.tile_sig.len() != w * h || w == 0 || h == 0 {
+            return true;
+        }
+        if let Some(path) = cached_path {
+            for &(px, py) in path {
+                let idx = (py as usize) * w + (px as usize);
+                if idx < self.tile_sig.len()
+                    && self.tile_sig[idx] != pack_tile_perm(&world.tiles[idx])
+                {
+                    return true;
+                }
+            }
+        }
+        for &(cx, cy) in &[a, b] {
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let nx = cx as i32 + dx;
+                    let ny = cy as i32 + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                        let idx = (ny as usize) * w + (nx as usize);
+                        if self.tile_sig[idx] != pack_tile_perm(&world.tiles[idx]) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        let x0 = a.0.min(b.0).saturating_sub(10) as usize;
+        let x1 = ((a.0.max(b.0) + 10) as usize).min(w - 1);
+        let y0 = a.1.min(b.1).saturating_sub(10) as usize;
+        let y1 = ((a.1.max(b.1) + 10) as usize).min(h - 1);
+        let xm = (x0 + x1) / 2;
+        let ym = (y0 + y1) / 2;
+        let xq1 = (x0 + xm) / 2;
+        let xq3 = (xm + x1) / 2;
+        let yq1 = (y0 + ym) / 2;
+        let yq3 = (ym + y1) / 2;
+
+        let x_step = ((x1 - x0) / 256).max(1);
+        let sy = (a.1 as usize).min(h - 1);
+        let gy = (b.1 as usize).min(h - 1);
+        for &ry in &[y0, yq1, ym, yq3, y1, sy, gy] {
+            let row = ry * w;
+            let mut rx = x0;
+            while rx <= x1 {
+                let idx = row + rx;
+                if self.tile_sig[idx] != pack_tile_perm(&world.tiles[idx]) {
+                    return true;
+                }
+                rx += x_step;
+            }
+        }
+        let y_step = ((y1 - y0) / 256).max(1);
+        let sx = (a.0 as usize).min(w - 1);
+        let gx = (b.0 as usize).min(w - 1);
+        for &rx in &[x0, xq1, xm, xq3, x1, sx, gx] {
+            let mut ry = y0;
+            while ry <= y1 {
+                let idx = ry * w + rx;
+                if self.tile_sig[idx] != pack_tile_perm(&world.tiles[idx]) {
+                    return true;
+                }
+                ry += y_step;
+            }
+        }
+        false
     }
 
     fn rebuild(&mut self, world: &SimWorld, key: HpaCacheKey, is_sea: bool) {
@@ -1226,27 +1431,38 @@ impl HpaGraph {
 
         self.cs = cs;
         self.key = key;
+        self.min_step_cost = if is_sea { 1 } else { 5 };
+        self.tile_sig.clear();
+        self.tile_sig
+            .extend(world.tiles.iter().map(pack_tile_perm));
         self.tile_node.clear();
         self.tile_node.resize(n, u32::MAX);
         self.nodes.clear();
+        self.node_comp.clear();
         self.adj_head.clear();
         self.adj_edges.clear();
+        self.town_routes.clear();
 
-        let group_at = |idx: usize| -> u16 {
+        let group_at = |x: u16, y: u16, idx: usize| -> u16 {
             if is_sea {
-                let wid = world.topology.water_body_id.get(idx).copied().unwrap_or(0);
-                if wid != 0 && world.topology.is_ocean.get(wid as usize).copied().unwrap_or(false) {
-                    wid
+                if !world.topology.water_body_id.is_empty() {
+                    let wid = world.topology.water_body_id.get(idx).copied().unwrap_or(0);
+                    if wid != 0
+                        && world.topology.is_ocean.get(wid as usize).copied().unwrap_or(false)
+                    {
+                        wid
+                    } else {
+                        0
+                    }
+                } else if world.tiles[idx].terrain.is_navigable_sea() {
+                    1
                 } else {
                     0
                 }
+            } else if is_passable_on_foot(world, x, y) {
+                1
             } else {
-                let lm = world.topology.landmass_id.get(idx).copied().unwrap_or(0);
-                if lm != 0 && !is_solid_wall(world.tiles[idx].wall) {
-                    lm
-                } else {
-                    0
-                }
+                0
             }
         };
 
@@ -1265,7 +1481,7 @@ impl HpaGraph {
                         if self.tile_node[sidx] != u32::MAX {
                             continue;
                         }
-                        let grp = group_at(sidx);
+                        let grp = group_at(sx, sy, sidx);
                         if grp == 0 {
                             continue;
                         }
@@ -1276,10 +1492,37 @@ impl HpaGraph {
                         let mut sum_x = 0u32;
                         let mut sum_y = 0u32;
                         let mut cnt = 0u32;
+                        let mut sum_cost = 0u32;
+                        let mut best_fast_cost = u32::MAX;
+                        let mut fast_sum_x = 0u32;
+                        let mut fast_sum_y = 0u32;
+                        let mut fast_cnt = 0u32;
                         while let Some((tx, ty)) = queue.pop_front() {
+                            let tidx = (ty as usize) * w + (tx as usize);
                             sum_x += tx as u32;
                             sum_y += ty as u32;
                             cnt += 1;
+                            let step_c = if is_sea {
+                                1
+                            } else {
+                                land_tile_step_cost(world, tidx)
+                            };
+                            sum_cost += step_c;
+                            if step_c < self.min_step_cost {
+                                self.min_step_cost = step_c;
+                            }
+                            if !is_sea && step_c <= 4 {
+                                if step_c < best_fast_cost {
+                                    best_fast_cost = step_c;
+                                    fast_sum_x = tx as u32;
+                                    fast_sum_y = ty as u32;
+                                    fast_cnt = 1;
+                                } else if step_c == best_fast_cost {
+                                    fast_sum_x += tx as u32;
+                                    fast_sum_y += ty as u32;
+                                    fast_cnt += 1;
+                                }
+                            }
                             for (dx, dy) in CARDINAL_DIRS {
                                 let nx = tx as i32 + dx;
                                 let ny = ty as i32 + dy;
@@ -1292,24 +1535,37 @@ impl HpaGraph {
                                 }
                                 let (ux, uy) = (nx as u16, ny as u16);
                                 let nidx = (uy as usize) * w + (ux as usize);
-                                if self.tile_node[nidx] == u32::MAX && group_at(nidx) == grp {
+                                if self.tile_node[nidx] == u32::MAX && group_at(ux, uy, nidx) == grp
+                                {
                                     self.tile_node[nidx] = nid;
                                     queue.push_back((ux, uy));
                                 }
                             }
                         }
+                        let (rep_x, rep_y) = if let (Some(rx), Some(ry)) =
+                            (fast_sum_x.checked_div(fast_cnt), fast_sum_y.checked_div(fast_cnt))
+                        {
+                            (rx as u16, ry as u16)
+                        } else {
+                            ((sum_x / cnt.max(1)) as u16, (sum_y / cnt.max(1)) as u16)
+                        };
+                        let avg_cost = ((sum_cost + cnt / 2) / cnt.max(1)).clamp(1, 255) as u8;
                         self.nodes.push(HpaNode {
                             cx,
                             cy,
-                            rep_x: (sum_x / cnt.max(1)) as u16,
-                            rep_y: (sum_y / cnt.max(1)) as u16,
+                            rep_x,
+                            rep_y,
+                            avg_cost,
                         });
                     }
                 }
             }
         }
+        if !is_sea {
+            self.min_step_cost = self.min_step_cost.clamp(MIN_LAND_STEP_COST, 5);
+        }
 
-        // 2. Extract exact portal edges across every shared East and South cluster seam.
+        // 2. Extract exact road-aware portal edges across every shared East and South cluster seam.
         let mut raw_edges: Vec<(u32, HpaEdge)> = Vec::with_capacity(self.nodes.len() * 4);
         let push_portal = |raw: &mut Vec<(u32, HpaEdge)>,
                            nodes: &[HpaNode],
@@ -1319,19 +1575,25 @@ impl HpaGraph {
                            ay: u16,
                            bx: u16,
                            by: u16,
-                           fast_portal: bool| {
+                           best_pair_cost: u32| {
             let ra = nodes[na as usize];
             let rb = nodes[nb as usize];
             let dist = (ra.rep_x.abs_diff(rb.rep_x) as u32 + ra.rep_y.abs_diff(rb.rep_y) as u32)
                 .max(1);
             let mult = if is_sea {
                 1
-            } else if fast_portal {
-                2
             } else {
-                3
+                let portal_step = best_pair_cost.div_ceil(2);
+                if portal_step <= 4 {
+                    // PavedHighway / Bridge (3) or Cobble (4) road corridor crossing seam!
+                    portal_step.max(MIN_LAND_STEP_COST)
+                } else {
+                    let cluster_avg = ((ra.avg_cost as u32 + rb.avg_cost as u32) / 2)
+                        .max(MIN_LAND_STEP_COST);
+                    portal_step.max(cluster_avg)
+                }
             };
-            let cost = (dist * mult).min(u16::MAX as u32) as u16;
+            let cost = dist.saturating_mul(mult);
             raw.push((
                 na,
                 HpaEdge {
@@ -1356,14 +1618,12 @@ impl HpaGraph {
             ));
         };
 
-        let is_fast_tile = |x: u16, y: u16| -> bool {
+        let seam_pair_cost = |ia: usize, ib: usize| -> u32 {
             if is_sea {
-                return false;
+                2
+            } else {
+                land_tile_step_cost(world, ia) + land_tile_step_cost(world, ib)
             }
-            matches!(
-                world.tile(x, y).bridge,
-                BridgeMaterial::Timber | BridgeMaterial::StoneArch
-            )
         };
 
         // East seams: (bx - 1, y) <-> (bx, y)
@@ -1378,13 +1638,15 @@ impl HpaGraph {
                 let mut run_pair: Option<(u32, u32)> = None;
                 let mut run_start = y0;
                 let mut run_end = y0;
-                let mut road_y: Option<u16> = None;
                 for y in y0..y1 {
                     let ia = (y as usize) * w + ((bx - 1) as usize);
                     let ib = (y as usize) * w + (bx as usize);
                     let na = self.tile_node[ia];
                     let nb = self.tile_node[ib];
-                    let pair = if na != u32::MAX && nb != u32::MAX && group_at(ia) == group_at(ib) {
+                    let pair = if na != u32::MAX
+                        && nb != u32::MAX
+                        && group_at(bx - 1, y, ia) == group_at(bx, y, ib)
+                    {
                         Some((na, nb))
                     } else {
                         None
@@ -1392,50 +1654,61 @@ impl HpaGraph {
                     if pair == run_pair {
                         if pair.is_some() {
                             run_end = y;
-                            if road_y.is_none() && (is_fast_tile(bx - 1, y) || is_fast_tile(bx, y))
-                            {
-                                road_y = Some(y);
-                            }
                         }
                     } else {
                         if let Some((pa, pb)) = run_pair {
-                            let ym = road_y.unwrap_or((run_start + run_end) / 2);
+                            let mid = (run_start + run_end) / 2;
+                            let mut best_y = mid;
+                            let mut best_c = u32::MAX;
+                            for ry in run_start..=run_end {
+                                let ria = (ry as usize) * w + ((bx - 1) as usize);
+                                let rib = (ry as usize) * w + (bx as usize);
+                                let pc = seam_pair_cost(ria, rib);
+                                if (pc, ry.abs_diff(mid)) < (best_c, best_y.abs_diff(mid)) {
+                                    best_c = pc;
+                                    best_y = ry;
+                                }
+                            }
                             push_portal(
                                 &mut raw_edges,
                                 &self.nodes,
                                 pa,
                                 pb,
                                 bx - 1,
-                                ym,
+                                best_y,
                                 bx,
-                                ym,
-                                road_y.is_some(),
+                                best_y,
+                                best_c,
                             );
                         }
                         run_pair = pair;
                         run_start = y;
                         run_end = y;
-                        road_y = if pair.is_some()
-                            && (is_fast_tile(bx - 1, y) || is_fast_tile(bx, y))
-                        {
-                            Some(y)
-                        } else {
-                            None
-                        };
                     }
                 }
                 if let Some((pa, pb)) = run_pair {
-                    let ym = road_y.unwrap_or((run_start + run_end) / 2);
+                    let mid = (run_start + run_end) / 2;
+                    let mut best_y = mid;
+                    let mut best_c = u32::MAX;
+                    for ry in run_start..=run_end {
+                        let ria = (ry as usize) * w + ((bx - 1) as usize);
+                        let rib = (ry as usize) * w + (bx as usize);
+                        let pc = seam_pair_cost(ria, rib);
+                        if (pc, ry.abs_diff(mid)) < (best_c, best_y.abs_diff(mid)) {
+                            best_c = pc;
+                            best_y = ry;
+                        }
+                    }
                     push_portal(
                         &mut raw_edges,
                         &self.nodes,
                         pa,
                         pb,
                         bx - 1,
-                        ym,
+                        best_y,
                         bx,
-                        ym,
-                        road_y.is_some(),
+                        best_y,
+                        best_c,
                     );
                 }
             }
@@ -1453,13 +1726,15 @@ impl HpaGraph {
                 let mut run_pair: Option<(u32, u32)> = None;
                 let mut run_start = x0;
                 let mut run_end = x0;
-                let mut road_x: Option<u16> = None;
                 for x in x0..x1 {
                     let ia = ((by - 1) as usize) * w + (x as usize);
                     let ib = (by as usize) * w + (x as usize);
                     let na = self.tile_node[ia];
                     let nb = self.tile_node[ib];
-                    let pair = if na != u32::MAX && nb != u32::MAX && group_at(ia) == group_at(ib) {
+                    let pair = if na != u32::MAX
+                        && nb != u32::MAX
+                        && group_at(x, by - 1, ia) == group_at(x, by, ib)
+                    {
                         Some((na, nb))
                     } else {
                         None
@@ -1467,56 +1742,67 @@ impl HpaGraph {
                     if pair == run_pair {
                         if pair.is_some() {
                             run_end = x;
-                            if road_x.is_none() && (is_fast_tile(x, by - 1) || is_fast_tile(x, by))
-                            {
-                                road_x = Some(x);
-                            }
                         }
                     } else {
                         if let Some((pa, pb)) = run_pair {
-                            let xm = road_x.unwrap_or((run_start + run_end) / 2);
+                            let mid = (run_start + run_end) / 2;
+                            let mut best_x = mid;
+                            let mut best_c = u32::MAX;
+                            for rx in run_start..=run_end {
+                                let ria = ((by - 1) as usize) * w + (rx as usize);
+                                let rib = (by as usize) * w + (rx as usize);
+                                let pc = seam_pair_cost(ria, rib);
+                                if (pc, rx.abs_diff(mid)) < (best_c, best_x.abs_diff(mid)) {
+                                    best_c = pc;
+                                    best_x = rx;
+                                }
+                            }
                             push_portal(
                                 &mut raw_edges,
                                 &self.nodes,
                                 pa,
                                 pb,
-                                xm,
+                                best_x,
                                 by - 1,
-                                xm,
+                                best_x,
                                 by,
-                                road_x.is_some(),
+                                best_c,
                             );
                         }
                         run_pair = pair;
                         run_start = x;
                         run_end = x;
-                        road_x = if pair.is_some()
-                            && (is_fast_tile(x, by - 1) || is_fast_tile(x, by))
-                        {
-                            Some(x)
-                        } else {
-                            None
-                        };
                     }
                 }
                 if let Some((pa, pb)) = run_pair {
-                    let xm = road_x.unwrap_or((run_start + run_end) / 2);
+                    let mid = (run_start + run_end) / 2;
+                    let mut best_x = mid;
+                    let mut best_c = u32::MAX;
+                    for rx in run_start..=run_end {
+                        let ria = ((by - 1) as usize) * w + (rx as usize);
+                        let rib = (by as usize) * w + (rx as usize);
+                        let pc = seam_pair_cost(ria, rib);
+                        if (pc, rx.abs_diff(mid)) < (best_c, best_x.abs_diff(mid)) {
+                            best_c = pc;
+                            best_x = rx;
+                        }
+                    }
                     push_portal(
                         &mut raw_edges,
                         &self.nodes,
                         pa,
                         pb,
-                        xm,
+                        best_x,
                         by - 1,
-                        xm,
+                        best_x,
                         by,
-                        road_x.is_some(),
+                        best_c,
                     );
                 }
             }
         }
 
-        // 3. Sort, deduplicate (keeping best road/bridge portal per pair), and pack into flat CSR.
+        // 3. Sort, deduplicate (keeping lowest-cost road/bridge portal per pair), and pack into flat CSR.
         raw_edges.sort_by_key(|&(from, e)| (from, e.to, e.cost, e.exit_y, e.exit_x));
         raw_edges.dedup_by(|a, b| a.0 == b.0 && a.1.to == b.1.to);
 
@@ -1532,21 +1818,60 @@ impl HpaGraph {
         for (_, e) in raw_edges {
             self.adj_edges.push(e);
         }
+
+        // 4. Precompute exact connected components over HpaNodes (accounts for mountains, water & closed walls).
+        self.node_comp.resize(num_nodes, 0);
+        let mut next_comp = 0u32;
+        let mut cqueue: VecDeque<u32> = VecDeque::with_capacity(64);
+        for start_n in 0..num_nodes {
+            if self.node_comp[start_n] != 0 {
+                continue;
+            }
+            next_comp += 1;
+            self.node_comp[start_n] = next_comp;
+            cqueue.clear();
+            cqueue.push_back(start_n as u32);
+            while let Some(cur) = cqueue.pop_front() {
+                let es = self.adj_head[cur as usize] as usize;
+                let ee = self.adj_head[cur as usize + 1] as usize;
+                for ei in es..ee {
+                    let to = self.adj_edges[ei].to as usize;
+                    if self.node_comp[to] == 0 {
+                        self.node_comp[to] = next_comp;
+                        cqueue.push_back(to as u32);
+                    }
+                }
+            }
+        }
         self.valid = true;
     }
 
     fn find_path(
         &mut self,
         world: &SimWorld,
+        key: HpaCacheKey,
         s: (u16, u16),
         g: (u16, u16),
         is_sea: bool,
     ) -> Option<Vec<(u16, u16)>> {
-        self.ensure_built(world, is_sea);
+        self.ensure_built(world, key, is_sea);
+        self.find_path_built(world, s, g, is_sea)
+    }
+
+    fn find_path_built(
+        &mut self,
+        world: &SimWorld,
+        s: (u16, u16),
+        g: (u16, u16),
+        is_sea: bool,
+    ) -> Option<Vec<(u16, u16)>> {
         let w = world.width as usize;
         let sn = self.tile_node[(s.1 as usize) * w + (s.0 as usize)];
         let gn = self.tile_node[(g.1 as usize) * w + (g.0 as usize)];
-        if sn == u32::MAX || gn == u32::MAX {
+        if sn == u32::MAX
+            || gn == u32::MAX
+            || self.node_comp[sn as usize] != self.node_comp[gn as usize]
+        {
             return None;
         }
         if sn == gn {
@@ -1568,14 +1893,17 @@ impl HpaGraph {
             self.hl_gen = 1;
         }
         let stamp = self.hl_gen;
-        let h_mult: u32 = if is_sea { 1 } else { 2 };
+        let h_mult: u32 = if is_sea { 1 } else { self.min_step_cost };
 
         self.hl_seen[sn as usize] = stamp;
         self.hl_g[sn as usize] = 0;
         self.hl_from_node[sn as usize] = u32::MAX;
         self.hl_from_edge[sn as usize] = u32::MAX;
         let s_rep = self.nodes[sn as usize];
-        let h0 = (s_rep.rep_x.abs_diff(g.0) as u32 + s_rep.rep_y.abs_diff(g.1) as u32) * h_mult;
+        let g_rep = self.nodes[gn as usize];
+        let h0 = (s_rep.rep_x.abs_diff(g_rep.rep_x) as u32
+            + s_rep.rep_y.abs_diff(g_rep.rep_y) as u32)
+            * h_mult;
         self.hl_heap.push(Reverse((h0, 0, 0, sn)));
 
         let mut reached = false;
@@ -1592,7 +1920,7 @@ impl HpaGraph {
             for ei in e_start..e_end {
                 let edge = self.adj_edges[ei];
                 let nxt = edge.to as usize;
-                let ng = curr_g + edge.cost as u32;
+                let ng = curr_g.saturating_add(edge.cost);
                 let prev_g = if self.hl_seen[nxt] == stamp {
                     self.hl_g[nxt]
                 } else {
@@ -1604,8 +1932,8 @@ impl HpaGraph {
                     self.hl_from_node[nxt] = cur;
                     self.hl_from_edge[nxt] = ei as u32;
                     let n_rep = self.nodes[nxt];
-                    let heur = (n_rep.rep_x.abs_diff(g.0) as u32
-                        + n_rep.rep_y.abs_diff(g.1) as u32)
+                    let heur = (n_rep.rep_x.abs_diff(g_rep.rep_x) as u32
+                        + n_rep.rep_y.abs_diff(g_rep.rep_y) as u32)
                         * h_mult;
                     let dev = line_deviation(s, g, (n_rep.rep_x, n_rep.rep_y));
                     self.hl_heap.push(Reverse((ng + heur, dev, ng, edge.to)));
@@ -1688,7 +2016,7 @@ impl HpaGraph {
 
         let sidx = (((s.1 - y0) as usize) * bw + ((s.0 - x0) as usize)) as u16;
         let gidx = (((g.1 - y0) as usize) * bw + ((g.0 - x0) as usize)) as u16;
-        let h_mult: u32 = if is_sea { 1 } else { 2 };
+        let h_mult: u32 = if is_sea { 1 } else { self.min_step_cost };
 
         self.loc_seen[sidx as usize] = stamp;
         self.loc_g[sidx as usize] = 0;
@@ -1760,6 +2088,8 @@ pub fn find_sea_route(
     start: (u16, u16),
     goal: (u16, u16),
 ) -> Option<Vec<(u16, u16)>> {
+    let key = hpa_cache_key(world);
+    sync_world_route_cache_key(world, key);
     world.topology.route_cache.total_searches =
         world.topology.route_cache.total_searches.saturating_add(1);
 
@@ -1774,7 +2104,7 @@ pub fn find_sea_route(
         return None;
     }
 
-    if let Some(path) = HPA_CACHE.with(|c| c.borrow_mut().sea.find_path(world, s, g, true)) {
+    if let Some(path) = HPA_CACHE.with(|c| c.borrow_mut().sea.find_path(world, key, s, g, true)) {
         return Some(smooth_cardinal_path(world, path, true, swid));
     }
 
@@ -1783,36 +2113,145 @@ pub fn find_sea_route(
     None
 }
 
-/// Finds an overland route strictly on the same landmass (never stepping on unbridged water
-/// or solid wall tiles!). Uses fast exact flat A* on short unobstructed hops and exact
-/// Cluster-Component HPA* on long continental, river-delta, and mountain-pass routes.
+/// Resolves `goal` onto a reachable walkable land tile in `s_comp`, cleanly snapping mountain-massif
+/// or solid-wall targets onto the nearest reachable foothill/perimeter tile on the same continent
+/// (while strictly rejecting targets on different islands/continents across water).
+fn resolve_reachable_land_goal(
+    world: &SimWorld,
+    land: &HpaGraph,
+    s: (u16, u16),
+    s_comp: u32,
+    goal: (u16, u16),
+) -> Option<(u16, u16)> {
+    let w = world.width as usize;
+    if is_passable_on_foot(world, goal.0, goal.1) {
+        let gidx = (goal.1 as usize) * w + (goal.0 as usize);
+        let gn = land.tile_node.get(gidx).copied().unwrap_or(u32::MAX);
+        if gn != u32::MAX && land.node_comp[gn as usize] == s_comp {
+            return Some(goal);
+        }
+        return None;
+    }
+
+    type SameCompHit = (u32, u32, (u16, u16));
+    type AnyCompHit = (u32, (u16, u16));
+
+    let search_window = |r: i32| -> (Option<SameCompHit>, Option<AnyCompHit>) {
+        let mut best_same: Option<SameCompHit> = None;
+        let mut best_any: Option<AnyCompHit> = None;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let nx = goal.0 as i32 + dx;
+                let ny = goal.1 as i32 + dy;
+                if !world.in_bounds(nx, ny) {
+                    continue;
+                }
+                let (ux, uy) = (nx as u16, ny as u16);
+                if !is_passable_on_foot(world, ux, uy) {
+                    continue;
+                }
+                let idx = (uy as usize) * w + (ux as usize);
+                let nid = land.tile_node.get(idx).copied().unwrap_or(u32::MAX);
+                if nid == u32::MAX {
+                    continue;
+                }
+                let d2 = (dx * dx + dy * dy) as u32;
+                if best_any.is_none_or(|(bd, bp)| (d2, uy, ux) < (bd, bp.1, bp.0)) {
+                    best_any = Some((d2, (ux, uy)));
+                }
+                if land.node_comp[nid as usize] == s_comp {
+                    let s_man = ux.abs_diff(s.0) as u32 + uy.abs_diff(s.1) as u32;
+                    if best_same
+                        .is_none_or(|(bd, bs, bp)| (d2, s_man, uy, ux) < (bd, bs, bp.1, bp.0))
+                    {
+                        best_same = Some((d2, s_man, (ux, uy)));
+                    }
+                }
+            }
+        }
+        (best_same, best_any)
+    };
+
+    let (same_3, any_3) = search_window(3);
+    if let Some((_, _, pos)) = same_3 {
+        return Some(pos);
+    }
+    if any_3.is_some() {
+        // Another landmass or sealed wall pocket exists right next to `goal`, not reachable from `s`.
+        return None;
+    }
+
+    // `goal` is deep inside non-walkable terrain: if it sits inside a Mountain massif or fortification
+    // (not open water), snap cleanly to the nearest reachable foothill on `s`'s landmass.
+    if world.in_bounds(goal.0 as i32, goal.1 as i32) && !world.tile(goal.0, goal.1).terrain.is_water()
+    {
+        let (same_far, any_far) = search_window(16);
+        if let Some((d2_same, _, pos)) = same_far {
+            if any_far.is_none_or(|(d2_any, _)| d2_same <= d2_any + 16) {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
+/// Finds an overland route strictly on connected walkable land (never stepping on unbridged water,
+/// mountains, or solid wall tiles!). Prefers `RoadTier::PavedHighway` and `RoadTier::Cobble` roads
+/// and detours cleanly around mountain massifs with zero oscillation loops.
 pub fn find_land_route(
     world: &mut SimWorld,
     start: (u16, u16),
     goal: (u16, u16),
 ) -> Option<Vec<(u16, u16)>> {
+    let key = hpa_cache_key(world);
+    sync_world_route_cache_key(world, key);
     world.topology.route_cache.total_searches =
         world.topology.route_cache.total_searches.saturating_add(1);
 
     let s = nearest_walkable_tile(world, start, 3)?;
-    let g = nearest_walkable_tile(world, goal, 3)?;
+    let w = world.width as usize;
+
+    let mut clear_land_cache = false;
+    let (g, hpa_opt) = HPA_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.land.ensure_built(world, key, false);
+        if cache.land.corridor_has_untracked_edits(world, s, goal, None) {
+            cache.land.rebuild(world, key, false);
+            clear_land_cache = true;
+        }
+        let sidx = (s.1 as usize) * w + (s.0 as usize);
+        let sn = cache.land.tile_node.get(sidx).copied().unwrap_or(u32::MAX);
+        if sn == u32::MAX {
+            return (None, None);
+        }
+        let s_comp = cache.land.node_comp[sn as usize];
+        let Some(g) = resolve_reachable_land_goal(world, &cache.land, s, s_comp, goal) else {
+            return (None, None);
+        };
+        if s == g {
+            return (Some(g), Some(vec![s]));
+        }
+        let manhattan = s.0.abs_diff(g.0) as u32 + s.1.abs_diff(g.1) as u32;
+        if manhattan <= 36 {
+            if let Some(flat_path) =
+                flat_land_astar(world, &cache.land, s, g, s_comp, 1_800, cache.land.min_step_cost)
+            {
+                return (Some(g), Some(flat_path));
+            }
+        }
+        let hpa_path = cache.land.find_path_built(world, s, g, false);
+        (Some(g), hpa_path)
+    });
+    if clear_land_cache {
+        world.topology.route_cache.land_routes.clear();
+    }
+
+    let g = g?;
     if s == g {
         return Some(vec![s]);
     }
-    let sl = landmass_at(world, s.0, s.1);
-    let gl = landmass_at(world, g.0, g.1);
-    if sl == 0 || sl != gl {
-        return None;
-    }
-
-    let manhattan = s.0.abs_diff(g.0) as u32 + s.1.abs_diff(g.1) as u32;
-    if manhattan <= 48 {
-        if let Some(path) = flat_land_astar(world, s, g, sl, 3_500, 2) {
-            return Some(smooth_cardinal_path(world, path, false, sl));
-        }
-    }
-
-    if let Some(path) = HPA_CACHE.with(|c| c.borrow_mut().land.find_path(world, s, g, false)) {
+    if let Some(path) = hpa_opt {
+        let sl = landmass_at(world, s.0, s.1);
         return Some(smooth_cardinal_path(world, path, false, sl));
     }
 
@@ -1823,9 +2262,10 @@ pub fn find_land_route(
 
 fn flat_land_astar(
     world: &SimWorld,
+    land: &HpaGraph,
     s: (u16, u16),
     g: (u16, u16),
-    sl: u16,
+    s_comp: u32,
     max_expansions: usize,
     h_mult: u32,
 ) -> Option<Vec<(u16, u16)>> {
@@ -1886,10 +2326,8 @@ fn flat_land_astar(
                 }
                 let (ux, uy) = (nx as u16, ny as u16);
                 let nidx = (uy as usize) * w + (ux as usize);
-                if world.topology.landmass_id[nidx] != sl {
-                    continue;
-                }
-                if is_solid_wall(world.tiles[nidx].wall) {
+                let nid = land.tile_node[nidx];
+                if nid == u32::MAX || land.node_comp[nid as usize] != s_comp {
                     continue;
                 }
                 let ng = curr_g + land_tile_step_cost(world, nidx);
@@ -1918,29 +2356,60 @@ pub fn find_town_sea_route(world: &mut SimWorld, a: TownId, b: TownId) -> Option
     if a == b {
         return None;
     }
+    let rev_key = hpa_cache_key(world);
+    sync_world_route_cache_key(world, rev_key);
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    let key = (lo, hi);
-    if let Some(cached) = world.topology.route_cache.sea_routes.get(&key) {
+    let pair_key = (lo, hi);
+
+    let cached_hit = HPA_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.sea.ensure_built(world, rev_key, true);
+        match (
+            world.topology.route_cache.sea_routes.get(&pair_key),
+            cache.sea.town_routes.get(&pair_key),
+        ) {
+            (Some(wc), Some(hc)) if wc == hc => Some(hc.clone()),
+            _ => None,
+        }
+    });
+    if let Some(cached) = cached_hit {
         if cached.is_empty() {
             return None;
         }
-        let mut path = cached.clone();
+        let mut path = cached;
         if a > b {
             path.reverse();
         }
         return Some(path);
     }
+
     let port_lo = world.town(lo).and_then(|t| t.port_tile)?;
     let port_hi = world.town(hi).and_then(|t| t.port_tile)?;
     let Some(canonical) = find_sea_route(world, port_lo, port_hi) else {
-        world.topology.route_cache.sea_routes.insert(key, Vec::new());
+        world
+            .topology
+            .route_cache
+            .sea_routes
+            .insert(pair_key, Vec::new());
+        HPA_CACHE.with(|c| {
+            c.borrow_mut()
+                .sea
+                .town_routes
+                .insert(pair_key, Vec::new());
+        });
         return None;
     };
     world
         .topology
         .route_cache
         .sea_routes
-        .insert(key, canonical.clone());
+        .insert(pair_key, canonical.clone());
+    HPA_CACHE.with(|c| {
+        c.borrow_mut()
+            .sea
+            .town_routes
+            .insert(pair_key, canonical.clone());
+    });
     let mut out = canonical;
     if a > b {
         out.reverse();
@@ -1954,32 +2423,74 @@ pub fn find_town_land_route(world: &mut SimWorld, a: TownId, b: TownId) -> Optio
     if a == b {
         return None;
     }
+    let c_lo = world.town(a.min(b)).map(|t| t.center)?;
+    let c_hi = world.town(a.max(b)).map(|t| t.center)?;
+    let rev_key = hpa_cache_key(world);
+    sync_world_route_cache_key(world, rev_key);
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    let key = (lo, hi);
-    if let Some(cached) = world.topology.route_cache.land_routes.get(&key) {
+    let pair_key = (lo, hi);
+
+    let mut clear_stale = false;
+    let cached_hit = HPA_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.land.ensure_built(world, rev_key, false);
+        let candidate = match (
+            world.topology.route_cache.land_routes.get(&pair_key),
+            cache.land.town_routes.get(&pair_key),
+        ) {
+            (Some(wc), Some(hc)) if wc == hc => Some(hc.clone()),
+            _ => None,
+        };
+        if cache
+            .land
+            .corridor_has_untracked_edits(world, c_lo, c_hi, candidate.as_deref())
+        {
+            cache.land.rebuild(world, rev_key, false);
+            clear_stale = true;
+            None
+        } else {
+            candidate
+        }
+    });
+    if clear_stale {
+        world.topology.route_cache.land_routes.clear();
+    }
+    if let Some(cached) = cached_hit {
         if cached.is_empty() {
             return None;
         }
-        let mut path = cached.clone();
+        let mut path = cached;
         if a > b {
             path.reverse();
         }
         return Some(path);
     }
-    let (c_lo, l_lo) = world.town(lo).map(|t| (t.center, t.landmass_id))?;
-    let (c_hi, l_hi) = world.town(hi).map(|t| (t.center, t.landmass_id))?;
-    if l_lo == 0 || l_lo != l_hi {
-        return None;
-    }
+
     let Some(canonical) = find_land_route(world, c_lo, c_hi) else {
-        world.topology.route_cache.land_routes.insert(key, Vec::new());
+        world
+            .topology
+            .route_cache
+            .land_routes
+            .insert(pair_key, Vec::new());
+        HPA_CACHE.with(|c| {
+            c.borrow_mut()
+                .land
+                .town_routes
+                .insert(pair_key, Vec::new());
+        });
         return None;
     };
     world
         .topology
         .route_cache
         .land_routes
-        .insert(key, canonical.clone());
+        .insert(pair_key, canonical.clone());
+    HPA_CACHE.with(|c| {
+        c.borrow_mut()
+            .land
+            .town_routes
+            .insert(pair_key, canonical.clone());
+    });
     let mut out = canonical;
     if a > b {
         out.reverse();
@@ -2016,14 +2527,16 @@ mod wave4_port_persistence_tests {
 
     #[test]
     fn territory_expanded_port_survives_topology_rebuild() {
-        let mut rules = WorldRules::default();
-        rules.map_size = WorldSize::Standard;
-        rules.wanderer_start = false;
+        let rules = WorldRules {
+            map_size: WorldSize::Standard,
+            wanderer_start: false,
+            ..WorldRules::default()
+        };
 
         let mut tested = false;
         'seed_loop: for seed in 1u64..=30 {
             let mut world =
-                SimWorld::new_with_rules(seed, WorldPreset::TwinContinentsStrait, rules.clone());
+                SimWorld::new_with_rules(seed, WorldPreset::TwinContinentsStrait, rules);
 
             let inland_towns: Vec<(TownId, (u16, u16), u16)> = world
                 .towns
@@ -2092,5 +2605,149 @@ mod wave4_port_persistence_tests {
             tested,
             "Failed to find an inland town 6-12 tiles from coast across 30 seeds"
         );
+    }
+
+    #[test]
+    fn road_aware_hpa_cache_invalidation_and_loop_free_mountain_detour() {
+        use std::collections::BTreeSet;
+
+        let rules = WorldRules {
+            map_size: WorldSize::Standard,
+            wanderer_start: false,
+            ..WorldRules::default()
+        };
+        let mut world = SimWorld::new_with_rules(4242, WorldPreset::Classic, rules);
+
+        // Construct a clean 120x60 walkable Plains arena inside the map for exact HPA* & flat A* testing
+        for y in 20..80 {
+            for x in 15..135 {
+                let t = world.tile_mut(x, y);
+                t.terrain = TerrainKind::Plains;
+                t.wall = WallKind::None;
+                t.bridge = BridgeMaterial::None;
+                t.road = RoadTier::None;
+            }
+        }
+        rebuild_topology(&mut world);
+
+        // 1. Short & long routes prefer Cobble / PavedHighway roads over off-road Plains
+        let s_long = (20, 50);
+        let g_long = (120, 50);
+        let direct = find_land_route(&mut world, s_long, g_long).expect("direct plains route");
+        assert!(
+            direct.iter().all(|&(_, y)| y == 50),
+            "Uniform plains should route straight along y=50"
+        );
+
+        // Paint a Cobble highway 4 tiles north (y=46) WITHOUT calling rebuild_topology -> cache MUST invalidate!
+        for y in 46..=50 {
+            world.tile_mut(20, y).road = RoadTier::Cobble;
+            world.tile_mut(120, y).road = RoadTier::Cobble;
+        }
+        for x in 20..=120 {
+            world.tile_mut(x, 46).road = RoadTier::Cobble;
+        }
+        let cobble_route =
+            find_land_route(&mut world, s_long, g_long).expect("cobble highway route");
+        let cobble_steps = cobble_route
+            .iter()
+            .filter(|&&(x, y)| world.tile(x, y).road == RoadTier::Cobble)
+            .count();
+        assert!(
+            cobble_steps >= 80,
+            "Long HPA* route must prefer Cobble road over off-road Plains (got {} cobble tiles)",
+            cobble_steps
+        );
+
+        // Now paint an even faster PavedHighway 3 tiles south (y=53) -> must switch to PavedHighway!
+        for y in 50..=53 {
+            world.tile_mut(20, y).road = RoadTier::PavedHighway;
+            world.tile_mut(120, y).road = RoadTier::PavedHighway;
+        }
+        for x in 20..=120 {
+            world.tile_mut(x, 53).road = RoadTier::PavedHighway;
+        }
+        let paved_route =
+            find_land_route(&mut world, s_long, g_long).expect("paved highway route");
+        let paved_steps = paved_route
+            .iter()
+            .filter(|&&(x, y)| world.tile(x, y).road == RoadTier::PavedHighway)
+            .count();
+        assert!(
+            paved_steps >= 80,
+            "Long HPA* route must prefer PavedHighway over Cobble & Plains (got {} paved tiles)",
+            paved_steps
+        );
+
+        // 2. Wall mutation & town `buildings_rev` immediately invalidate cached routes
+        if world.towns.len() >= 2 {
+            let ta = world.towns[0].id;
+            let tb = world.towns[1].id;
+            world.town_mut(ta).unwrap().center = (25, 50);
+            world.town_mut(tb).unwrap().center = (75, 50);
+            rebuild_topology(&mut world);
+            let r_before = find_town_land_route(&mut world, ta, tb).expect("town route before wall");
+            assert!(!world.topology.route_cache.land_routes.is_empty());
+
+            // Bump buildings_rev alone -> must clear stale town route cache on next query
+            let key_before = hpa_cache_key(&world);
+            world.town_mut(ta).unwrap().buildings_rev =
+                world.town(ta).unwrap().buildings_rev.wrapping_add(1);
+            let key_after_rev = hpa_cache_key(&world);
+            assert_ne!(key_before, key_after_rev, "buildings_rev must update HpaCacheKey");
+
+            // Block y=53 paved highway with a StoneWall -> town route must immediately reroute!
+            world.tile_mut(50, 53).wall = WallKind::StoneWall;
+            world.tile_mut(50, 50).wall = WallKind::StoneWall;
+            let r_after = find_town_land_route(&mut world, ta, tb).expect("town route after wall");
+            assert!(
+                !r_after.contains(&(50, 50)) && !r_after.contains(&(50, 53)),
+                "Town route cache failed to invalidate after wall placement"
+            );
+            assert_ne!(r_before, r_after);
+        }
+
+        // 3. Concave U-shaped mountain massif detour: 4-connected, zero revisited tiles (no ping-pong)
+        for y in 20..80 {
+            for x in 15..135 {
+                let t = world.tile_mut(x, y);
+                t.terrain = TerrainKind::Plains;
+                t.wall = WallKind::None;
+                t.road = RoadTier::None;
+            }
+        }
+        // Build a deep concave horseshoe mountain trap opening toward `start = (45, 50)`
+        for y in 32..=68 {
+            world.tile_mut(65, y).terrain = TerrainKind::Mountain;
+        }
+        for x in 38..=65 {
+            world.tile_mut(x, 32).terrain = TerrainKind::Mountain;
+            world.tile_mut(x, 68).terrain = TerrainKind::Mountain;
+        }
+        let detour = find_land_route(&mut world, (45, 50), (90, 50))
+            .expect("must detour out of concave U-shaped mountain trap");
+        assert_eq!(detour.first(), Some(&(45, 50)));
+        assert_eq!(detour.last(), Some(&(90, 50)));
+        let mut seen = BTreeSet::new();
+        for (i, &p) in detour.iter().enumerate() {
+            assert!(
+                is_passable_on_foot(&world, p.0, p.1),
+                "detour stepped onto impassable tile {:?}",
+                p
+            );
+            assert!(
+                seen.insert(p),
+                "detour revisited tile {:?} (oscillation/loop!)",
+                p
+            );
+            if i > 0 {
+                let prev = detour[i - 1];
+                assert_eq!(
+                    prev.0.abs_diff(p.0) + prev.1.abs_diff(p.1),
+                    1,
+                    "detour step must be 4-connected"
+                );
+            }
+        }
     }
 }

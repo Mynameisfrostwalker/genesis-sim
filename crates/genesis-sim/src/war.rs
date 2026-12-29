@@ -54,6 +54,74 @@ pub fn is_external_war_type(war_type: WarType) -> bool {
     )
 }
 
+/// Resolves the most specific title in `town_id`'s liege chain (`barony_title -> ... -> top_liege`)
+/// that is directly involved in `war`, falling back to `top_liege(world, barony_title)`.
+/// Fixes civil-war / vassal-rebellion ownership checks so a rebelling Barony or Duchy is never
+/// misclassified as belonging to its enemy overlord!
+pub fn town_war_belligerent(world: &SimWorld, war: &War, town_id: TownId) -> TitleId {
+    let Some(barony) = world.town(town_id).map(|t| t.barony_title) else {
+        return TitleId(0);
+    };
+    let mut cur = barony;
+    for _ in 0..8 {
+        if war.involves(cur) {
+            return cur;
+        }
+        if let Some(liege) = world.title(cur).and_then(|t| t.de_facto_liege) {
+            if liege == cur {
+                break;
+            }
+            cur = liege;
+        } else {
+            break;
+        }
+    }
+    crate::titles::top_liege(world, barony)
+}
+
+/// Evaluates whether `town_id` is currently held by an enemy of `realm_id` in `war`:
+/// returns `(held_by_enemy, is_liberation)`:
+/// - Enemy-owned town not occupied by our side -> `(true, false)`
+/// - Friendly/allied-owned town currently occupied by an opposing realm -> `(true, true)` (**Liberation Assault!**)
+/// - Otherwise (friendly unoccupied or already occupied by our side) -> `(false, false)`
+pub fn is_town_held_by_enemy(
+    world: &SimWorld,
+    war: &War,
+    realm_id: TitleId,
+    town_id: TownId,
+) -> (bool, bool) {
+    let Some(t) = world.town(town_id) else {
+        return (false, false);
+    };
+    if !t.alive {
+        return (false, false);
+    }
+    let owner_b = town_war_belligerent(world, war, town_id);
+    let is_occupied = war.occupied_towns.contains(&town_id);
+    let occ_by_opposing = is_occupied
+        && war
+            .occupied_by
+            .get(&town_id)
+            .is_none_or(|&occ| war.is_opposing(realm_id, occ));
+    let occ_by_friendly = is_occupied && !occ_by_opposing;
+
+    if war.is_opposing(realm_id, owner_b) {
+        if occ_by_friendly {
+            (false, false)
+        } else {
+            (true, false)
+        }
+    } else if owner_b == realm_id || war.involves(owner_b) {
+        if occ_by_opposing {
+            (true, true)
+        } else {
+            (false, false)
+        }
+    } else {
+        (false, false)
+    }
+}
+
 /// Refreshes a single town's unified `GearTier` (`Tier0..=T5RoyalArtillery`) backed strictly by tech,
 /// Smithy, IronOre/Arms supply (or ObsidianForge/FallenStar), and treasury, degrading on bankruptcy/shortage.
 pub fn refresh_town_gear_tier(world: &mut SimWorld, town_id: TownId) {
@@ -600,27 +668,28 @@ pub fn muster_realm_army(
     war_id: WarId,
     target_town: Option<TownId>,
 ) -> Option<ArmyId> {
-    // Collect all living towns owing allegiance to `realm_id` that are NOT fighting on the opposite side.
-    let opposing_titles: BTreeSet<TitleId> = world
-        .active_wars
-        .iter()
-        .find(|w| w.id == war_id)
-        .map(|w| {
-            if w.is_attacker_side(realm_id) {
-                w.defenders
-                    .iter()
-                    .chain(w.allies_def.iter())
-                    .copied()
-                    .collect()
-            } else {
-                w.attackers
-                    .iter()
-                    .chain(w.allies_atk.iter())
-                    .copied()
-                    .collect()
+    // If this realm already fields an active army in `war_id`, reuse & retarget it cleanly
+    // instead of returning `None` when towns have already sent their levies (`declare_war` + follow-up muster)!
+    let existing_army_id = world.armies.iter().find_map(|a| {
+        (a.active && a.realm_id == realm_id && a.war_id == war_id && !a.soldiers.is_empty())
+            .then_some(a.id)
+    });
+    if let Some(aid) = existing_army_id {
+        if let Some(tgt) = target_town {
+            let tgt_tile = world.town(tgt).map(|t| t.center);
+            if let Some(a) = world.armies.get_mut(aid.index()) {
+                a.target_town = Some(tgt);
+                if let Some(tt) = tgt_tile {
+                    a.target_tile = tt;
+                    a.path.clear();
+                }
             }
-        })
-        .unwrap_or_default();
+        }
+        return Some(aid);
+    }
+
+    // Collect all living towns owing allegiance to `realm_id` that are NOT fighting on the opposite side.
+    let war_snapshot = world.active_wars.iter().find(|w| w.id == war_id).cloned();
 
     let realm_towns: Vec<TownId> = world
         .towns
@@ -629,15 +698,41 @@ pub fn muster_realm_army(
             if !t.alive {
                 return false;
             }
-            let barony = t.barony_title;
-            if opposing_titles.contains(&barony) {
-                return false;
+            if let Some(ref war) = war_snapshot {
+                let b = town_war_belligerent(world, war, t.id);
+                if war.is_opposing(realm_id, b) {
+                    return false;
+                }
+                if b == realm_id {
+                    return true;
+                }
+                // Walk liege chain up to check if `realm_id` is an ancestor without crossing an opposing rebel title.
+                let mut cur = t.barony_title;
+                for _ in 0..8 {
+                    if cur == realm_id {
+                        return true;
+                    }
+                    if war.is_opposing(realm_id, cur) {
+                        return false;
+                    }
+                    if let Some(liege) = world.title(cur).and_then(|ti| ti.de_facto_liege) {
+                        if liege == cur {
+                            break;
+                        }
+                        cur = liege;
+                    } else {
+                        break;
+                    }
+                }
+                false
+            } else {
+                let barony = t.barony_title;
+                barony == realm_id
+                    || crate::titles::top_liege(world, barony) == realm_id
+                    || world
+                        .title(barony)
+                        .is_some_and(|ti| ti.de_facto_liege == Some(realm_id))
             }
-            barony == realm_id
-                || crate::titles::top_liege(world, barony) == realm_id
-                || world
-                    .title(barony)
-                    .is_some_and(|ti| ti.de_facto_liege == Some(realm_id))
         })
         .map(|t| t.id)
         .collect();
@@ -662,6 +757,8 @@ pub fn muster_realm_army(
     let mut comp = ArmyComposition::default();
     let mut gear_sum: u32 = 0;
     let mut has_siege_engines = false;
+    let mut mounted_by_town: Vec<(TownId, u32)> = Vec::new();
+    let mut total_horses_mounted: u16 = 0;
 
     for &tid in &realm_towns {
         let Some(town) = world.town(tid) else {
@@ -698,10 +795,11 @@ pub fn muster_realm_army(
         };
 
         let threatened = town.under_siege.is_some()
-            || world
-                .active_wars
-                .iter()
-                .any(|w| w.id == war_id && w.target_town == Some(tid));
+            || target_town == Some(tid)
+            || world.active_wars.iter().any(|w| {
+                w.id == war_id
+                    && (w.target_town == Some(tid) || w.occupied_towns.contains(&tid))
+            });
         let eligible: Vec<PersonId> = town
             .residents
             .iter()
@@ -734,7 +832,13 @@ pub fn muster_realm_army(
             TitleTier::Duchy if max_levy_floor(eligible.len(), threatened) >= 3 => 3,
             _ => 2,
         };
-        let reserve = if threatened { 2 } else { 4 };
+        let reserve = if eligible.len() <= 3 {
+            1
+        } else if threatened || eligible.len() <= 6 {
+            2
+        } else {
+            4
+        };
         let max_levy = eligible.len().saturating_sub(reserve);
         let target_count = ((max_levy as u32 * 65 * contract_bp) / 1_000_000)
             .max(min_floor.min(max_levy as u32))
@@ -748,7 +852,7 @@ pub fn muster_realm_army(
         let mut avail_horses = town.stockpiles[GoodKind::Horses as usize];
         let mut horses_used = 0u32;
         let gov = world
-            .title(town.barony_title)
+            .title(crate::titles::top_liege(world, town.barony_title))
             .map(|ti| ti.government)
             .unwrap_or(GovernmentForm::FeudalMonarchy);
         let town_gear = town.gear_tier;
@@ -774,10 +878,7 @@ pub fn muster_realm_army(
             }
         }
         if horses_used > 0 {
-            if let Some(tm) = world.town_mut(tid) {
-                tm.stockpiles[GoodKind::Horses as usize] =
-                    tm.stockpiles[GoodKind::Horses as usize].saturating_sub(horses_used);
-            }
+            mounted_by_town.push((tid, horses_used));
         }
     }
 
@@ -798,11 +899,31 @@ pub fn muster_realm_army(
     }
 
     // Pull in matching-faith Holy Order knights during Holy Wars!
+    // Strictly back any mounted knight with a real horse from town stock; otherwise fight dismounted!
     let war_is_holy = world
         .active_wars
         .iter()
         .find(|w| w.id == war_id)
         .is_some_and(|w| w.war_type == WarType::HolyWar);
+    let mut extra_horse_claims: Vec<(TownId, u32)> = Vec::new();
+    let remaining_horses_in = |world: &SimWorld, tid: TownId, extra: &[(TownId, u32)]| -> u32 {
+        let base = world
+            .town(tid)
+            .map(|t| t.stockpiles[GoodKind::Horses as usize])
+            .unwrap_or(0);
+        let planned_main: u32 = mounted_by_town
+            .iter()
+            .filter(|&&(t, _)| t == tid)
+            .map(|&(_, c)| c)
+            .sum();
+        let planned_extra: u32 = extra
+            .iter()
+            .filter(|&&(t, _)| t == tid)
+            .map(|&(_, c)| c)
+            .sum();
+        base.saturating_sub(planned_main.saturating_add(planned_extra))
+    };
+
     if war_is_holy {
         let realm_faith = world.town(rally_town).and_then(|t| t.faith_id);
         if let Some(rf) = realm_faith {
@@ -821,8 +942,21 @@ pub fn muster_realm_army(
             for pid in order_knights {
                 if !soldiers.contains(&pid) {
                     soldiers.push(pid);
-                    comp.cavalry += 1;
                     gear_sum += 2;
+                    let mount_town = world
+                        .person(pid)
+                        .map(|p| p.home_town)
+                        .filter(|&ht| remaining_horses_in(world, ht, &extra_horse_claims) > 0)
+                        .or_else(|| {
+                            (remaining_horses_in(world, rally_town, &extra_horse_claims) > 0)
+                                .then_some(rally_town)
+                        });
+                    if let Some(mt) = mount_town {
+                        extra_horse_claims.push((mt, 1));
+                        comp.cavalry += 1;
+                    } else {
+                        comp.infantry += 1;
+                    }
                 }
             }
         }
@@ -875,8 +1009,40 @@ pub fn muster_realm_army(
     if let Some(cmd) = commander {
         if !soldiers.contains(&cmd) && Some(cmd) != world.inhabited_person {
             soldiers.push(cmd);
-            comp.cavalry += 1;
+            let mount_town = world
+                .person(cmd)
+                .map(|p| p.home_town)
+                .filter(|&ht| remaining_horses_in(world, ht, &extra_horse_claims) > 0)
+                .or_else(|| {
+                    (remaining_horses_in(world, rally_town, &extra_horse_claims) > 0)
+                        .then_some(rally_town)
+                });
+            if let Some(mt) = mount_town {
+                extra_horse_claims.push((mt, 1));
+                comp.cavalry += 1;
+            } else {
+                comp.infantry += 1;
+            }
         }
+    }
+
+    // Commit exact horse deductions ONLY now that the army is confirmed (`Army.horses_mounted`).
+    for (tid, qty) in mounted_by_town.into_iter().chain(extra_horse_claims) {
+        if qty == 0 {
+            continue;
+        }
+        if let Some(tm) = world.town_mut(tid) {
+            let deducted = qty.min(tm.stockpiles[GoodKind::Horses as usize]);
+            tm.stockpiles[GoodKind::Horses as usize] -= deducted;
+            total_horses_mounted =
+                total_horses_mounted.saturating_add(deducted.min(u16::MAX as u32) as u16);
+        }
+    }
+    // Guarantee composition.cavalry never exceeds actually deducted mounts!
+    if comp.cavalry > total_horses_mounted {
+        let excess = comp.cavalry - total_horses_mounted;
+        comp.cavalry = total_horses_mounted;
+        comp.infantry = comp.infantry.saturating_add(excess);
     }
 
     let army_id = ArmyId(world.armies.len() as u32);
@@ -918,6 +1084,7 @@ pub fn muster_realm_army(
         battle_cooldown_phases: 0,
         engaged_with: None,
         battle_phase: 0,
+        horses_mounted: total_horses_mounted,
         embarked_ship: None,
         morale: start_morale,
         rations_days: 20,
@@ -991,6 +1158,7 @@ pub fn step_phase_armies(world: &mut SimWorld) {
         }
     }
     if world.active_wars.is_empty() {
+        sync_field_battle_scenes(world);
         return;
     }
     let is_winter = world.clock.season == Season::Winter;
@@ -1021,6 +1189,9 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                 .copied()
                 .filter(|&pid| world.person(pid).is_some_and(|p| p.alive))
                 .collect();
+            world.armies[ai].horses_mounted = world.armies[ai]
+                .horses_mounted
+                .min(living.len().min(u16::MAX as usize) as u16);
             let synced_comp = compute_army_composition(world, &living);
             world.armies[ai].soldiers = living;
             world.armies[ai].composition = synced_comp;
@@ -1069,24 +1240,38 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                     && !o.soldiers.is_empty()
                     && o.embarked_ship.is_none()
                     && o.war_id == war_id
-                    && crate::travel::chebyshev_dist(o.tile, cur_tile) <= 3
+                    && crate::travel::chebyshev_dist(o.tile, cur_tile) <= 4
             });
             if !opp_valid {
                 world.armies[ai].engaged_with = None;
                 world.armies[ai].battle_phase = 0;
+                clear_field_battle_scene_near(world, cur_tile);
             }
         }
 
         // Night: pitch visible Field Camp away from friendly towns (`army_field_camps > 0`)!
         if phase == crate::types::DayPhase::Night {
-            if world.armies[ai].engaged_with.is_some() {
+            if let Some(opp_id) = world.armies[ai].engaged_with {
                 world.armies[ai].stuck_phases = 0;
+                // Keep active fight cloud synced through the night while armies remain locked in battle!
+                if army_id.0 <= opp_id.0 || opp_id.index() < start_ai {
+                    let ph_lbl = match world.armies[ai].battle_phase {
+                        1 => "Skirmish",
+                        2 => "Main Clash",
+                        _ => "Rout & Pursuit",
+                    };
+                    push_battle_phase_scene(world, army_id, opp_id, ph_lbl);
+                }
                 continue;
             }
+            let war_ref = world.active_wars.iter().find(|w| w.id == war_id).cloned();
             let away_from_home = !world.towns.iter().any(|t| {
                 t.alive
-                    && crate::titles::top_liege(world, t.barony_title) == realm_id
                     && crate::travel::chebyshev_dist(t.center, cur_tile) <= 3
+                    && war_ref.as_ref().map_or_else(
+                        || crate::titles::top_liege(world, t.barony_title) == realm_id,
+                        |w| town_war_belligerent(world, w, t.id) == realm_id,
+                    )
             });
             if away_from_home {
                 world.armies[ai].camped_tonight = true;
@@ -1122,8 +1307,10 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                                 >= 18
                     })
                     .find(|t| {
-                        let top = crate::titles::top_liege(world, t.barony_title);
-                        !war.is_opposing(realm_id, top) && (top == realm_id || war.involves(top))
+                        let owner_b = town_war_belligerent(world, war, t.id);
+                        !war.is_opposing(realm_id, owner_b)
+                            && (owner_b == realm_id || war.involves(owner_b))
+                            && !war.occupied_towns.contains(&t.id)
                     })
                     .map(|t| t.id)
             });
@@ -1167,14 +1354,14 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                         world.tiles[tidx].fertility.saturating_sub(4).max(12);
                 }
                 if let Some(etid) = tile_owner {
-                    let is_enemy_land = world.town(etid).is_some_and(|et| {
-                        let etop = crate::titles::top_liege(world, et.barony_title);
-                        world
-                            .active_wars
-                            .iter()
-                            .find(|w| w.id == war_id)
-                            .is_some_and(|w| w.is_opposing(realm_id, etop))
-                    });
+                    let is_enemy_land = world
+                        .active_wars
+                        .iter()
+                        .find(|w| w.id == war_id)
+                        .is_some_and(|w| {
+                            let eb = town_war_belligerent(world, w, etid);
+                            w.is_opposing(realm_id, eb)
+                        });
                     if is_enemy_land {
                         if let Some(et) = world.town_mut(etid) {
                             et.unrest = et.unrest.saturating_add(3).min(100);
@@ -1221,7 +1408,7 @@ pub fn step_phase_armies(world: &mut SimWorld) {
             .find(|s| s.besieger_army == army_id)
             .map(|s| s.town_id);
 
-        // Advance ongoing 3-phase battle (1: Skirmish -> 2: Main Clash -> 3: Rout & Pursuit)!
+        // Advance ongoing 3-phase battle (1: Skirmish -> 2: Main Clash -> 3: Rout & Pursuit -> Resolution)!
         if let Some(opp_id) = world.armies[ai].engaged_with {
             world.armies[ai].stuck_phases = 0;
             // Only the lower-index army advances the shared phase each tick (prevents double-stepping!)
@@ -1229,17 +1416,6 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                 continue;
             }
             let cur_bp = world.armies[ai].battle_phase;
-            let is_allied_relief = world.sieges.iter().any(|s| {
-                s.besieger_army == opp_id && {
-                    let besieged_realm = world
-                        .town(s.town_id)
-                        .map(|t| crate::titles::top_liege(world, t.barony_title));
-                    besieged_realm != Some(realm_id)
-                        || world.active_wars.iter().find(|w| w.id == war_id).is_some_and(|w| {
-                            w.allies_atk.contains(&realm_id) || w.allies_def.contains(&realm_id)
-                        })
-                }
-            });
             if cur_bp < 2 {
                 // Phase 2: Main Clash — heavy shock, morale pressure & synchronized FieldClash sparks!
                 if let Some(a) = world.armies.get_mut(army_id.index()) {
@@ -1251,8 +1427,42 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                     b.morale = b.morale.saturating_sub(6).max(20);
                 }
                 push_battle_phase_scene(world, army_id, opp_id, "Main Clash");
+            } else if cur_bp == 2 {
+                // Phase 3: Rout & Pursuit — breaking lines & pursuit pressure before final resolution!
+                if let Some(a) = world.armies.get_mut(army_id.index()) {
+                    a.battle_phase = 3;
+                    a.morale = a.morale.saturating_sub(5).max(15);
+                }
+                if let Some(b) = world.armies.get_mut(opp_id.index()) {
+                    b.battle_phase = 3;
+                    b.morale = b.morale.saturating_sub(5).max(15);
+                }
+                push_battle_phase_scene(world, army_id, opp_id, "Rout & Pursuit");
             } else {
-                // Phase 3: Rout & Pursuit — decisive resolution!
+                // Final Resolution after Phase 3 (Rout & Pursuit)!
+                // Ensure a relieving army is always passed as `atk_id` and the besieger as `def_id`.
+                let army_is_besieger = world.sieges.iter().any(|s| s.besieger_army == army_id);
+                let (eff_atk, eff_def) = if army_is_besieger {
+                    (opp_id, army_id)
+                } else {
+                    (army_id, opp_id)
+                };
+                let eff_atk_realm = world
+                    .armies
+                    .get(eff_atk.index())
+                    .map(|a| a.realm_id)
+                    .unwrap_or(realm_id);
+                let is_allied_relief = world.sieges.iter().any(|s| {
+                    s.besieger_army == eff_def && {
+                        let war_opt = world.active_wars.iter().find(|w| w.id == war_id);
+                        let besieged_realm = war_opt.map(|w| town_war_belligerent(world, w, s.town_id));
+                        besieged_realm != Some(eff_atk_realm)
+                            || war_opt.is_some_and(|w| {
+                                w.allies_atk.contains(&eff_atk_realm)
+                                    || w.allies_def.contains(&eff_atk_realm)
+                            })
+                    }
+                });
                 if let Some(a) = world.armies.get_mut(army_id.index()) {
                     a.engaged_with = None;
                     a.battle_phase = 0;
@@ -1261,7 +1471,7 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                     b.engaged_with = None;
                     b.battle_phase = 0;
                 }
-                resolve_two_phase_battle(world, army_id, opp_id, is_allied_relief);
+                resolve_two_phase_battle(world, eff_atk, eff_def, is_allied_relief);
             }
             continue;
         }
@@ -1292,25 +1502,7 @@ pub fn step_phase_armies(world: &mut SimWorld) {
             None
         };
         if let Some(opp_id) = enemy_army {
-            world.armies[ai].engaged_with = Some(opp_id);
-            world.armies[ai].battle_phase = 1;
-            world.armies[ai].stuck_phases = 0;
-            if let Some(b) = world.armies.get_mut(opp_id.index()) {
-                b.engaged_with = Some(army_id);
-                b.battle_phase = 1;
-                b.stuck_phases = 0;
-            }
-            // Opening Skirmish volley: archer/cavalry chip morale before Main Clash next phase
-            let atk_arch = world.armies[ai].composition.archers_marines;
-            let def_arch = world.armies.get(opp_id.index()).map(|b| b.composition.archers_marines).unwrap_or(0);
-            if let Some(b) = world.armies.get_mut(opp_id.index()) {
-                b.morale = b.morale.saturating_sub(3 + (atk_arch.min(4) as u8)).max(25);
-            }
-            world.armies[ai].morale = world.armies[ai]
-                .morale
-                .saturating_sub(3 + (def_arch.min(4) as u8))
-                .max(25);
-            push_battle_phase_scene(world, army_id, opp_id, "Skirmish");
+            initiate_field_battle(world, army_id, opp_id);
             continue;
         }
 
@@ -1338,38 +1530,31 @@ pub fn step_phase_armies(world: &mut SimWorld) {
             Some(t) if t.alive => (t.center, t.landmass_id, t.wall_tier),
             _ => continue,
         };
-        let goal_is_enemy = world
-            .town(goal_tid)
-            .map(|t| {
-                let top = crate::titles::top_liege(world, t.barony_title);
-                world
-                    .active_wars
-                    .iter()
-                    .find(|w| w.id == war_id)
-                    .is_some_and(|w| w.is_opposing(realm_id, top) || w.is_opposing(realm_id, t.barony_title))
-            })
-            .unwrap_or(false);
-        // Walled enemy towns MUST be approached right up to 1-2 tiles OUTSIDE their fortification ring (`B-12`)!
-        let goal_center = if goal_is_enemy && goal_wall_tier >= 1 {
-            let wall_r = world
-                .town(goal_tid)
-                .map(|t| {
-                    t.wall_tiles
-                        .iter()
-                        .map(|&wt| crate::travel::chebyshev_dist(t.center, wt))
-                        .max()
-                        .unwrap_or(4)
-                        .clamp(3, 14)
-                })
-                .unwrap_or(4);
-            let dist_to_center = crate::travel::chebyshev_dist(cur_tile, raw_goal_center);
-            if !crate::travel::is_inside_town_perimeter(world, goal_tid, cur_tile)
-                && dist_to_center <= wall_r.saturating_add(1)
-            {
-                cur_tile
-            } else {
-                crate::travel::find_outside_town_walkable_tile(world, goal_tid, 1)
-            }
+        let (goal_held_by_enemy, goal_is_liberation) = world
+            .active_wars
+            .iter()
+            .find(|w| w.id == war_id)
+            .map(|w| is_town_held_by_enemy(world, w, realm_id, goal_tid))
+            .unwrap_or((false, false));
+
+        // Check if marching to relieve a friendly besieged town: march directly to the enemy besieger's siege camp!
+        let relief_besieger_tile = if !goal_held_by_enemy {
+            world
+                .sieges
+                .iter()
+                .find(|s| s.town_id == goal_tid && s.war_id == war_id)
+                .and_then(|s| world.armies.get(s.besieger_army.index()))
+                .filter(|b| b.active && b.embarked_ship.is_none() && !b.soldiers.is_empty())
+                .map(|b| b.tile)
+        } else {
+            None
+        };
+
+        // Walled enemy or enemy-occupied towns MUST be approached right up to the outer wall ring (`B-12`)!
+        let goal_center = if let Some(btile) = relief_besieger_tile {
+            btile
+        } else if goal_held_by_enemy && goal_wall_tier >= 1 {
+            crate::siege::find_adjacent_outer_wall_tile(world, goal_tid, cur_tile)
         } else {
             raw_goal_center
         };
@@ -1502,13 +1687,12 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                         if my_lm != 0 && t.landmass_id != 0 && t.landmass_id != my_lm {
                             return None;
                         }
-                        let top = crate::titles::top_liege(world, t.barony_title);
-                        let is_enemy = world
+                        let is_enemy_held = world
                             .active_wars
                             .iter()
                             .find(|w| w.id == war_id)
-                            .is_some_and(|w| w.is_opposing(realm_id, top) || w.is_opposing(realm_id, t.barony_title));
-                        if is_enemy { Some((t.id, t.center)) } else { None }
+                            .is_some_and(|w| is_town_held_by_enemy(world, w, realm_id, t.id).0);
+                        if is_enemy_held { Some((t.id, t.center)) } else { None }
                     });
                     if let Some((alt_id, alt_center)) = alt_target {
                         let alt_path =
@@ -1533,47 +1717,47 @@ pub fn step_phase_armies(world: &mut SimWorld) {
             // Arrived at target staging tile / town!
             if !is_retreating && crate::travel::chebyshev_dist(cur_tile, goal_center) <= 2 {
                 world.armies[ai].stuck_phases = 0;
-                if goal_is_enemy {
-                    let already_occ = world
-                        .active_wars
-                        .iter()
-                        .find(|w| w.id == war_id)
-                        .is_some_and(|w| w.occupied_towns.contains(&goal_tid));
-                    if !already_occ {
-                        let friendly_siege_active = world.sieges.iter().any(|s| {
-                            s.town_id == goal_tid
-                                && s.war_id == war_id
-                                && s.besieger_army != army_id
-                        });
-                        if goal_wall_tier == 0 {
-                            // Unwalled settlement: fight local garrison immediately & occupy!
+                if goal_held_by_enemy {
+                    let friendly_siege_active = world.sieges.iter().any(|s| {
+                        s.town_id == goal_tid
+                            && s.war_id == war_id
+                            && s.besieger_army != army_id
+                    });
+                    if goal_wall_tier == 0 {
+                        if goal_is_liberation {
+                            // Unwalled friendly/allied enemy-occupied town: immediate Liberation Assault!
+                            resolve_liberation_assault(world, army_id, goal_tid);
+                        } else {
+                            // Unwalled enemy settlement: fight local garrison immediately & occupy!
                             resolve_unwalled_garrison_assault(world, army_id, goal_tid);
-                        } else if !friendly_siege_active {
-                            // Walled settlement: camp outside the walls & lay formal siege!
-                            crate::siege::start_siege(world, goal_tid, war_id, realm_id, army_id, false);
                         }
+                    } else if !friendly_siege_active {
+                        // Walled enemy or enemy-occupied friendly town: camp outside outer wall ring & lay siege!
+                        crate::siege::start_siege(world, goal_tid, war_id, realm_id, army_id, false);
                     }
                 } else {
-                    // Friendly town -> check if enemy besiegers are here to relieve!
+                    // Friendly unoccupied town -> check if enemy besiegers are here to relieve via paced multi-phase battle!
                     if let Some(besieger) = world
                         .sieges
                         .iter()
                         .find(|s| s.town_id == goal_tid && s.war_id == war_id)
                         .map(|s| s.besieger_army)
                     {
-                        let besieged_realm = world
-                            .town(goal_tid)
-                            .map(|t| crate::titles::top_liege(world, t.barony_title));
-                        let is_ally = besieged_realm != Some(realm_id)
-                            || world.active_wars.iter().find(|w| w.id == war_id).is_some_and(|w| {
-                                w.allies_atk.contains(&realm_id) || w.allies_def.contains(&realm_id)
-                            });
-                        resolve_two_phase_battle(world, army_id, besieger, is_ally);
+                        let besieger_ready = world.armies.get(besieger.index()).is_some_and(|b| {
+                            b.active
+                                && !b.soldiers.is_empty()
+                                && b.embarked_ship.is_none()
+                                && b.engaged_with.is_none()
+                        });
+                        if besieger_ready && world.armies[ai].battle_cooldown_phases == 0 {
+                            initiate_field_battle(world, army_id, besieger);
+                        }
                     }
                 }
             }
         } else {
             // Overseas target: march via A* to nearest friendly ocean port on our landmass and embark!
+            let war_ref = world.active_wars.iter().find(|w| w.id == war_id).cloned();
             let port_town = world
                 .towns
                 .iter()
@@ -1582,8 +1766,16 @@ pub fn step_phase_armies(world: &mut SimWorld) {
                         && t.has_ocean_access
                         && t.dock_tier > 0
                         && (my_lm == 0 || t.landmass_id == my_lm)
-                        && (crate::titles::top_liege(world, t.barony_title) == realm_id
-                            || t.barony_title == realm_id)
+                        && war_ref.as_ref().map_or_else(
+                            || {
+                                crate::titles::top_liege(world, t.barony_title) == realm_id
+                                    || t.barony_title == realm_id
+                            },
+                            |w| {
+                                let b = town_war_belligerent(world, w, t.id);
+                                b == realm_id && !w.occupied_towns.contains(&t.id)
+                            },
+                        )
                 })
                 .min_by_key(|t| crate::travel::chebyshev_dist(t.center, cur_tile))
                 .map(|t| (t.id, t.center));
@@ -1663,11 +1855,126 @@ pub fn step_phase_armies(world: &mut SimWorld) {
             }
         }
     }
+
+    // Strictly synchronize field-battle FieldClash VFX with active engaged armies!
+    sync_field_battle_scenes(world);
 }
 
 #[inline]
 fn max_levy_floor(eligible_len: usize, threatened: bool) -> usize {
     eligible_len.saturating_sub(if threatened { 2 } else { 4 })
+}
+
+/// Opens a paced 3-phase field battle (`1: Skirmish` -> `2: Main Clash` -> `3: Rout & Pursuit` -> Resolution)
+/// between `army_a` and `army_b` with synchronized `VisualSceneKind::FieldClash`.
+fn initiate_field_battle(world: &mut SimWorld, army_a: ArmyId, army_b: ArmyId) {
+    let Some(a_idx) = world
+        .armies
+        .get(army_a.index())
+        .filter(|a| a.active && !a.soldiers.is_empty() && a.embarked_ship.is_none())
+        .map(|_| army_a.index())
+    else {
+        return;
+    };
+    let Some(b_idx) = world
+        .armies
+        .get(army_b.index())
+        .filter(|b| b.active && !b.soldiers.is_empty() && b.embarked_ship.is_none())
+        .map(|_| army_b.index())
+    else {
+        return;
+    };
+    // Ensure armies are physically adjacent (within <= 3 tiles) if engaging a siege camp from town center.
+    let (a_tile, b_tile) = (world.armies[a_idx].tile, world.armies[b_idx].tile);
+    if crate::travel::chebyshev_dist(a_tile, b_tile) > 3 {
+        let meet = crate::travel::step_one_land_tile(world, b_tile, a_tile, true, None).unwrap_or(b_tile);
+        let soldiers = world.armies[a_idx].soldiers.clone();
+        world.armies[a_idx].prev_tile = a_tile;
+        world.armies[a_idx].tile = meet;
+        world.armies[a_idx].path.clear();
+        for pid in soldiers {
+            if let Some(p) = world.person_mut(pid) {
+                if p.alive {
+                    p.prev_tile = p.tile;
+                    p.tile = meet;
+                }
+            }
+        }
+    }
+    world.armies[a_idx].engaged_with = Some(army_b);
+    world.armies[a_idx].battle_phase = 1;
+    world.armies[a_idx].stuck_phases = 0;
+    world.armies[b_idx].engaged_with = Some(army_a);
+    world.armies[b_idx].battle_phase = 1;
+    world.armies[b_idx].stuck_phases = 0;
+
+    // Opening Skirmish volley: archer/cavalry chip morale before Main Clash next phase.
+    let atk_arch = world.armies[a_idx].composition.archers_marines;
+    let def_arch = world.armies[b_idx].composition.archers_marines;
+    world.armies[b_idx].morale = world.armies[b_idx]
+        .morale
+        .saturating_sub(3 + (atk_arch.min(4) as u8))
+        .max(25);
+    world.armies[a_idx].morale = world.armies[a_idx]
+        .morale
+        .saturating_sub(3 + (def_arch.min(4) as u8))
+        .max(25);
+    push_battle_phase_scene(world, army_a, army_b, "Skirmish");
+}
+
+fn clear_field_battle_scene_near(world: &mut SimWorld, loc: (u16, u16)) {
+    world.active_scenes.retain(|s| {
+        if s.kind != VisualSceneKind::FieldClash
+            || crate::travel::chebyshev_dist(s.tile, loc) > 4
+        {
+            return true;
+        }
+        let is_field_battle = s.label.starts_with("Skirmish:")
+            || s.label.starts_with("Main Clash:")
+            || s.label.starts_with("Rout & Pursuit:")
+            || s.label.contains(" vs ");
+        !is_field_battle
+    });
+}
+
+/// Ensures every field-battle `FieldClash` VFX strictly tracks active engaged armies:
+/// removes any lingering field-battle cloud once combat ends (`lingering_battle_anims == 0`).
+fn sync_field_battle_scenes(world: &mut SimWorld) {
+    let engaged_tiles: Vec<(u16, u16)> = world
+        .armies
+        .iter()
+        .filter(|a| a.active && a.engaged_with.is_some() && !a.soldiers.is_empty())
+        .map(|a| a.tile)
+        .collect();
+    let any_war = !world.active_wars.is_empty();
+    let any_siege = !world.sieges.is_empty()
+        || world.towns.iter().any(|t| t.alive && t.under_siege.is_some());
+
+    world.active_scenes.retain(|sc| {
+        if sc.ttl_subticks == 0 {
+            return false;
+        }
+        match sc.kind {
+            VisualSceneKind::FieldClash => {
+                let is_field_battle = sc.label.starts_with("Skirmish:")
+                    || sc.label.starts_with("Main Clash:")
+                    || sc.label.starts_with("Rout & Pursuit:")
+                    || sc.label.contains(" vs ");
+                if is_field_battle {
+                    return any_war
+                        && engaged_tiles
+                            .iter()
+                            .any(|&et| crate::travel::chebyshev_dist(et, sc.tile) <= 4);
+                }
+                let low = sc.label.to_ascii_lowercase();
+                let is_non_war_skirmish =
+                    low.contains("raid") || low.contains("bandit") || low.contains("nomad");
+                any_war || any_siege || is_non_war_skirmish
+            }
+            VisualSceneKind::SiegeAssault => any_war || any_siege,
+            _ => true,
+        }
+    });
 }
 
 fn push_battle_phase_scene(
@@ -1692,10 +1999,8 @@ fn push_battle_phase_scene(
         .map(|t| t.name.clone())
         .unwrap_or_else(|| "Defenders".to_string());
     let col = world.title(a.realm_id).map(|t| t.color_idx).unwrap_or(1);
-    world.active_scenes.retain(|s| {
-        !(s.kind == VisualSceneKind::FieldClash
-            && crate::travel::chebyshev_dist(s.tile, loc) <= 4)
-    });
+    clear_field_battle_scene_near(world, loc);
+    clear_field_battle_scene_near(world, a.tile);
     let parts: Vec<PersonId> = a
         .soldiers
         .iter()
@@ -1709,7 +2014,7 @@ fn push_battle_phase_scene(
         secondary_tile: Some(a.tile),
         realm_color: col,
         participants: parts,
-        ttl_subticks: 5,
+        ttl_subticks: 8,
         label: format!("{}: {} vs {}", phase_label, aname, bname),
     });
 }
@@ -1822,9 +2127,9 @@ fn pick_army_target_town(
             if !t.alive || war.occupied_towns.contains(&t.id) {
                 return None;
             }
-            let top = crate::titles::top_liege(world, t.barony_title);
+            let owner_b = town_war_belligerent(world, war, t.id);
             let is_friendly =
-                !war.is_opposing(realm_id, top) && (war.involves(top) || top == realm_id);
+                !war.is_opposing(realm_id, owner_b) && (war.involves(owner_b) || owner_b == realm_id);
             if is_friendly && crate::travel::chebyshev_dist(t.center, enemy.tile) <= 10 {
                 Some(t.id)
             } else {
@@ -1834,6 +2139,33 @@ fn pick_army_target_town(
     });
     if let Some(threat_tid) = threatened_home {
         return Some(threat_tid);
+    }
+
+    // Priority 1c: Liberate a friendly or allied town currently occupied by an opposing realm!
+    let own_cap = world
+        .title(realm_id)
+        .and_then(|t| t.capital_town.or(t.town_id));
+    let liberation_target = world
+        .towns
+        .iter()
+        .filter(|t| t.alive && is_town_held_by_enemy(world, war, realm_id, t.id).1)
+        .min_by_key(|t| {
+            let same_lm_pen = if my_lm == 0 || t.landmass_id == my_lm { 0u32 } else { 450 };
+            let cap_pen = if Some(t.id) == own_cap {
+                0u32
+            } else if Some(t.id) == leader_cap {
+                10
+            } else {
+                30
+            };
+            (
+                same_lm_pen + cap_pen + crate::travel::chebyshev_dist(t.center, my_tile) as u32,
+                t.id,
+            )
+        })
+        .map(|t| t.id);
+    if let Some(lib_tid) = liberation_target {
+        return Some(lib_tid);
     }
 
     // Priority 2 (`P-4` Allied Army Coordination): Allied realms rally to the war leader's active target
@@ -1866,21 +2198,12 @@ fn pick_army_target_town(
                     return None;
                 }
                 let tgt = la.target_town?;
-                if war.occupied_towns.contains(&tgt) {
-                    return None;
-                }
-                let t = world.town(tgt)?;
-                if !t.alive {
-                    return None;
-                }
-                let top = crate::titles::top_liege(world, t.barony_title);
+                let (held, _) = is_town_held_by_enemy(world, war, realm_id, tgt);
                 let already_besieged_safely = world
                     .sieges
                     .iter()
                     .any(|s| s.town_id == tgt && s.war_id == war_id);
-                if (war.is_opposing(realm_id, top) || war.is_opposing(realm_id, t.barony_title))
-                    && !already_besieged_safely
-                {
+                if held && !already_besieged_safely {
                     Some(tgt)
                 } else {
                     None
@@ -1892,30 +2215,18 @@ fn pick_army_target_town(
         }
     }
 
-    // Priority 3: Unoccupied war goal town!
+    // Priority 3: Unoccupied enemy war goal town (or occupied friendly war goal town)!
     if let Some(gt) = war.target_town {
-        if !war.occupied_towns.contains(&gt) {
-            let gt_top = world
-                .town(gt)
-                .map(|t| crate::titles::top_liege(world, t.barony_title))
-                .unwrap_or(realm_id);
-            if war.is_opposing(realm_id, gt_top) {
-                return Some(gt);
-            }
+        if is_town_held_by_enemy(world, war, realm_id, gt).0 {
+            return Some(gt);
         }
     }
 
-    // Priority 4: Nearest unoccupied opposing living town (preferring same landmass first).
+    // Priority 4: Nearest enemy-held living town (preferring same landmass first).
     world
         .towns
         .iter()
-        .filter(|t| {
-            if !t.alive || war.occupied_towns.contains(&t.id) {
-                return false;
-            }
-            let top = crate::titles::top_liege(world, t.barony_title);
-            war.is_opposing(realm_id, top) || war.is_opposing(realm_id, t.barony_title)
-        })
+        .filter(|t| t.alive && is_town_held_by_enemy(world, war, realm_id, t.id).0)
         .min_by_key(|t| {
             let same_lm_penalty = if my_lm == 0 || t.landmass_id == my_lm { 0u32 } else { 500 };
             same_lm_penalty + crate::travel::chebyshev_dist(t.center, my_tile) as u32
@@ -2017,7 +2328,7 @@ pub fn resolve_two_phase_battle(
         def_army.composition
     };
 
-    // --- PHASE 1: CLASH CASUALTIES (applied via atomic `on_person_died` FIRST!) ---
+    // --- PHASE 1 & 2: CLASH CASUALTIES (proportional lethality with proper rounding; applied via atomic `on_person_died` FIRST!) ---
     let atk_start_n = atk_army.soldiers.len();
     let def_start_n = def_army.soldiers.len();
 
@@ -2026,29 +2337,48 @@ pub fn resolve_two_phase_battle(
 
     let win_start_n = if attacker_won { atk_start_n } else { def_start_n };
     let lose_start_n = if attacker_won { def_start_n } else { atk_start_n };
-    let (win_clash_pct, lose_clash_pct) = (7usize, 18usize);
-    let win_kill_target = ((win_start_n * win_clash_pct) / 100)
+    let (win_eff, lose_eff) = if attacker_won {
+        (atk_eff, def_eff)
+    } else {
+        (def_eff, atk_eff)
+    };
+    let ratio_x100 = ((win_eff as u64).saturating_mul(100) / (lose_eff.max(1) as u64))
+        .clamp(100, 300) as usize;
+    let (win_clash_pct, lose_clash_pct) = if ratio_x100 < 125 {
+        (18usize, 28usize)
+    } else if ratio_x100 < 165 {
+        (14usize, 34usize)
+    } else {
+        (10usize, 40usize)
+    };
+    let win_floor = if win_start_n >= 4 { 1 } else { 0 };
+    let win_kill_target = ((win_start_n * win_clash_pct + 50) / 100)
+        .max(win_floor)
         .min(win_start_n.saturating_sub(1))
-        .min(8);
-    let lose_kill_target = ((lose_start_n * lose_clash_pct) / 100)
-        .clamp(1, 12)
-        .min(lose_start_n);
+        .min(18);
+    let lose_floor = if lose_start_n >= 5 { 2 } else { 1 };
+    let lose_kill_target = ((lose_start_n * lose_clash_pct + 50) / 100)
+        .max(lose_floor)
+        .min(lose_start_n)
+        .min(28);
 
     let win_slain = apply_army_casualties(world, win_id, win_kill_target);
     let lose_slain_p1 = apply_army_casualties(world, lose_id, lose_kill_target);
 
-    // --- PHASE 2: ROUT & PURSUIT (Town Militia levies break & raise white flag at 1/3 lost!) ---
-    let broke_early_white_flag = lose_slain_p1 * 3 >= lose_start_n;
-    let pursuit_strength = (win_comp.cavalry as usize * 2 + win_comp.archers_marines as usize).min(16);
+    // --- PHASE 3: ROUT & PURSUIT (levies raise white flag if >= 50% lost in main clash!) ---
+    let broke_early_white_flag = lose_slain_p1 * 2 >= lose_start_n;
+    let pursuit_strength = (win_comp.cavalry as usize * 3 + win_comp.archers_marines as usize).min(20);
     let remaining_losers = world
         .armies
         .get(lose_id.index())
         .map(|a| a.soldiers.len())
         .unwrap_or(0);
-    let pursuit_kills = if !broke_early_white_flag && remaining_losers > 2 && pursuit_strength > 0 {
-        ((remaining_losers * (6 + pursuit_strength / 2)) / 100)
-            .min(remaining_losers.saturating_sub(2))
-            .min(6)
+    let pursuit_kills = if !broke_early_white_flag && remaining_losers >= 3 {
+        let pursuit_pct = 10 + pursuit_strength;
+        ((remaining_losers * pursuit_pct + 50) / 100)
+            .max(1)
+            .min(remaining_losers.saturating_sub(1))
+            .min(12)
     } else {
         0
     };
@@ -2363,34 +2693,10 @@ pub fn resolve_two_phase_battle(
         }
     }
 
-    // Clear any stale FieldClash near `loc` before pushing a fresh brief combat scene!
-    world.active_scenes.retain(|s| {
-        !(s.kind == VisualSceneKind::FieldClash
-            && crate::travel::chebyshev_dist(s.tile, loc) <= 4)
-    });
-    // Push ephemeral VisualSceneKind::FieldClash for live street/regional animation at 1x-5x!
-    let win_color = world.title(win_realm).map(|t| t.color_idx).unwrap_or(1);
-    let scene_participants: Vec<PersonId> = atk_army
-        .soldiers
-        .iter()
-        .take(3)
-        .chain(def_army.soldiers.iter().take(3))
-        .copied()
-        .collect();
-    world.push_visual_scene(VisualScene {
-        kind: VisualSceneKind::FieldClash,
-        tile: loc,
-        secondary_tile: Some(atk_army.tile),
-        realm_color: win_color,
-        participants: scene_participants,
-        ttl_subticks: 2,
-        label: format!(
-            "{} vs {}{}",
-            atk_name,
-            def_name,
-            if broke_early_white_flag { " (white-flag retreat)" } else { "" }
-        ),
-    });
+    // Battle is now concluded — immediately clear the active FieldClash cloud so it NEVER lingers!
+    clear_field_battle_scene_near(world, loc);
+    clear_field_battle_scene_near(world, atk_army.tile);
+    let _ = broke_early_white_flag;
 
     crate::chronicle::log_chronicle(
         world,
@@ -2418,19 +2724,31 @@ fn apply_army_casualties(world: &mut SimWorld, army_id: ArmyId, count: usize) ->
     if count == 0 {
         return 0;
     }
+    let commander = world.armies.get(army_id.index()).and_then(|a| a.commander);
     let victims: Vec<PersonId> = world
         .armies
         .get(army_id.index())
         .map(|a| {
-            a.soldiers
+            // Prefer frontline rank-and-file before exposing the commander to lethal blows.
+            let mut rank_and_file: Vec<PersonId> = a
+                .soldiers
                 .iter()
                 .copied()
                 .filter(|&pid| {
                     Some(pid) != world.inhabited_person
+                        && Some(pid) != commander
                         && world.person(pid).is_some_and(|p| p.alive)
                 })
-                .take(count)
-                .collect()
+                .collect();
+            if let Some(cmd) = commander {
+                if Some(cmd) != world.inhabited_person
+                    && a.soldiers.contains(&cmd)
+                    && world.person(cmd).is_some_and(|p| p.alive)
+                {
+                    rank_and_file.push(cmd);
+                }
+            }
+            rank_and_file.into_iter().take(count).collect()
         })
         .unwrap_or_default();
 
@@ -2452,80 +2770,136 @@ fn apply_army_casualties(world: &mut SimWorld, army_id: ArmyId, count: usize) ->
         .unwrap_or_default();
     if let Some(a) = world.armies.get_mut(army_id.index()) {
         a.soldiers = living_soldiers;
+        a.horses_mounted = a.horses_mounted.min(a.soldiers.len().min(u16::MAX as usize) as u16);
     }
     slain
 }
 
-/// Recomputes an army's exact 3-pillar composition strictly from its living soldier roster.
+/// Recomputes an army's exact 3-pillar composition strictly from its living soldier roster
+/// and backed mounts (`Army.horses_mounted` when soldiers belong to an army). Never invents
+/// unbacked cavalry for knights or commanders without real horses!
 pub fn compute_army_composition(world: &SimWorld, soldiers: &[PersonId]) -> ArmyComposition {
-    let mut comp = ArmyComposition::default();
-    for (idx, &pid) in soldiers.iter().enumerate() {
-        let Some(p) = world.person(pid) else {
-            continue;
-        };
-        if !p.alive {
-            continue;
+    let living: Vec<PersonId> = soldiers
+        .iter()
+        .copied()
+        .filter(|&pid| world.person(pid).is_some_and(|p| p.alive))
+        .collect();
+    if living.is_empty() {
+        return ArmyComposition::default();
+    }
+
+    // Check if these soldiers belong to a raised Army so we enforce its exact `horses_mounted` budget.
+    let army_mount_budget: Option<u16> = living.iter().find_map(|&pid| {
+        if let Some(p) = world.person(pid) {
+            if let ActivityMode::InArmy { army_id } = p.activity {
+                return world.armies.get(army_id.index()).map(|a| a.horses_mounted);
+            }
         }
-        let home = world.town(p.home_town);
-        let has_horses = home.is_some_and(|t| {
-            t.stockpiles[GoodKind::Horses as usize] >= 1
-                || t.regional_goods.contains(&GoodKind::Horses)
-        });
-        let gov = home
-            .and_then(|t| world.title(t.barony_title))
-            .map(|ti| ti.government)
-            .unwrap_or(GovernmentForm::FeudalMonarchy);
-        if p.is_knight || (has_horses && idx % 3 == 2) {
-            comp.cavalry += 1;
-        } else if matches!(
-            gov,
-            GovernmentForm::HighlandClan | GovernmentForm::MaritimeRepublic
-        ) || idx % 4 == 3
-        {
-            comp.archers_marines += 1;
-        } else {
-            comp.infantry += 1;
+        None
+    });
+
+    let mut comp = ArmyComposition::default();
+    if let Some(budget) = army_mount_budget {
+        // Strictly back cavalry by `army.horses_mounted` (capped at living count), never inflating!
+        let max_cav = (budget as usize).min(living.len());
+        let mut mounted_flags = vec![false; living.len()];
+        let mut cav_assigned = 0usize;
+        // Pass 1: mount knights first up to `max_cav`.
+        for (i, &pid) in living.iter().enumerate() {
+            if cav_assigned >= max_cav {
+                break;
+            }
+            if world.person(pid).is_some_and(|p| p.is_knight) {
+                mounted_flags[i] = true;
+                cav_assigned += 1;
+            }
+        }
+        // Pass 2: mount remaining troopers up to exact `max_cav` (preferring every 3rd, then remainder).
+        for (i, mounted) in mounted_flags.iter_mut().enumerate() {
+            if cav_assigned >= max_cav {
+                break;
+            }
+            if !*mounted && i % 3 == 2 {
+                *mounted = true;
+                cav_assigned += 1;
+            }
+        }
+        for mounted in &mut mounted_flags {
+            if cav_assigned >= max_cav {
+                break;
+            }
+            if !*mounted {
+                *mounted = true;
+                cav_assigned += 1;
+            }
+        }
+
+        for (idx, &pid) in living.iter().enumerate() {
+            if mounted_flags[idx] {
+                comp.cavalry += 1;
+                continue;
+            }
+            let gov = world
+                .person(pid)
+                .and_then(|p| world.town(p.home_town))
+                .and_then(|t| world.title(crate::titles::top_liege(world, t.barony_title)))
+                .map(|ti| ti.government)
+                .unwrap_or(GovernmentForm::FeudalMonarchy);
+            if matches!(
+                gov,
+                GovernmentForm::HighlandClan | GovernmentForm::MaritimeRepublic
+            ) || idx % 4 == 3
+            {
+                comp.archers_marines += 1;
+            } else {
+                comp.infantry += 1;
+            }
+        }
+    } else {
+        // Standalone roster evaluation: cap cavalry strictly by actual town horse stockpiles (zero free knight mounts!).
+        let mut avail_by_town: BTreeMap<TownId, u32> = BTreeMap::new();
+        for (idx, &pid) in living.iter().enumerate() {
+            let Some(p) = world.person(pid) else {
+                continue;
+            };
+            let home_tid = p.home_town;
+            let stock = avail_by_town.entry(home_tid).or_insert_with(|| {
+                world
+                    .town(home_tid)
+                    .map(|t| t.stockpiles[GoodKind::Horses as usize])
+                    .unwrap_or(0)
+            });
+            let want_mount = p.is_knight || idx % 3 == 2;
+            if want_mount && *stock > 0 {
+                *stock -= 1;
+                comp.cavalry += 1;
+            } else {
+                let gov = world
+                    .town(home_tid)
+                    .and_then(|t| world.title(crate::titles::top_liege(world, t.barony_title)))
+                    .map(|ti| ti.government)
+                    .unwrap_or(GovernmentForm::FeudalMonarchy);
+                if matches!(
+                    gov,
+                    GovernmentForm::HighlandClan | GovernmentForm::MaritimeRepublic
+                ) || idx % 4 == 3
+                {
+                    comp.archers_marines += 1;
+                } else {
+                    comp.infantry += 1;
+                }
+            }
         }
     }
     comp
 }
 
-/// Applies proportional occupation war score: occupying 100% of an opposing side's living towns
-/// (including 1/1 for a single-settlement realm!) immediately forces ±100% decisive victory!
-pub fn apply_occupation_war_score(
-    world: &mut SimWorld,
-    war_id: WarId,
-    occupied_town: TownId,
-    occupier_realm: TitleId,
-) -> Option<WarOutcome> {
-    let war_idx = world.active_wars.iter().position(|w| w.id == war_id)?;
-
-    // Record occupation first
-    {
-        let war = &mut world.active_wars[war_idx];
-        war.occupied_towns.insert(occupied_town);
-        war.occupied_by.insert(occupied_town, occupier_realm);
-    }
-
-    // Count total vs occupied living towns on each primary belligerent side
-    let (atk_titles, def_titles, occ_set, target_town, atk_side_occ) = {
+/// Recalculates occupation war score and checks for ±100% total occupation decisive peace
+/// using authoritative `town_war_belligerent` ownership (fixing civil war / vassal rebellion scoring!).
+fn recompute_war_occupation_scores(world: &mut SimWorld, war_idx: usize) -> Option<WarOutcome> {
+    let (war_snapshot, occ_set) = {
         let w = &world.active_wars[war_idx];
-        (
-            w.attackers.clone(),
-            w.defenders.clone(),
-            w.occupied_towns.clone(),
-            w.target_town,
-            w.is_attacker_side(occupier_realm),
-        )
-    };
-
-    let belongs_to = |tid: TownId, side: &[TitleId]| -> bool {
-        world.town(tid).is_some_and(|t| {
-            t.alive && {
-                let top = crate::titles::top_liege(world, t.barony_title);
-                side.contains(&top) || side.contains(&t.barony_title)
-            }
-        })
+        (w.clone(), w.occupied_towns.clone())
     };
 
     let mut total_def = 0i32;
@@ -2536,12 +2910,13 @@ pub fn apply_occupation_war_score(
         if !t.alive {
             continue;
         }
-        if belongs_to(t.id, &def_titles) {
+        let owner_b = town_war_belligerent(world, &war_snapshot, t.id);
+        if war_snapshot.defenders.contains(&owner_b) {
             total_def += 1;
             if occ_set.contains(&t.id) {
                 occ_def += 1;
             }
-        } else if belongs_to(t.id, &atk_titles) {
+        } else if war_snapshot.attackers.contains(&owner_b) {
             total_atk += 1;
             if occ_set.contains(&t.id) {
                 occ_atk += 1;
@@ -2553,11 +2928,6 @@ pub fn apply_occupation_war_score(
     let def_pct = if total_def > 0 { (occ_def * 60) / total_def } else { 0 };
     let atk_pct = if total_atk > 0 { (occ_atk * 60) / total_atk } else { 0 };
     war.occupation_score = (def_pct - atk_pct).clamp(-60, 60) as i16;
-
-    if target_town == Some(occupied_town) {
-        let sign: i16 = if atk_side_occ { 1 } else { -1 };
-        war.war_goal_score = (war.war_goal_score + sign * 40).clamp(-40, 40);
-    }
 
     // Total occupation of ALL enemy living towns immediately reaches ±100% decisive victory!
     if total_def > 0 && occ_def >= total_def {
@@ -2586,6 +2956,205 @@ pub fn apply_occupation_war_score(
         }
     }
     None
+}
+
+/// Applies proportional occupation war score: occupying 100% of an opposing side's living towns
+/// (including 1/1 for a single-settlement realm!) immediately forces ±100% decisive victory!
+/// If `occupier_realm` is on the SAME side as `occupied_town`'s owner, automatically delegates
+/// to `apply_liberation_war_score` so liberated towns are restored cleanly!
+pub fn apply_occupation_war_score(
+    world: &mut SimWorld,
+    war_id: WarId,
+    occupied_town: TownId,
+    occupier_realm: TitleId,
+) -> Option<WarOutcome> {
+    let war_idx = world.active_wars.iter().position(|w| w.id == war_id)?;
+    let (same_side, target_town, atk_side_occ) = {
+        let w = &world.active_wars[war_idx];
+        let owner_b = town_war_belligerent(world, w, occupied_town);
+        let same = !w.is_opposing(occupier_realm, owner_b)
+            && (owner_b == occupier_realm || w.involves(owner_b));
+        (same, w.target_town, w.is_attacker_side(occupier_realm))
+    };
+    if same_side {
+        return apply_liberation_war_score(world, war_id, occupied_town, occupier_realm);
+    }
+
+    {
+        let war = &mut world.active_wars[war_idx];
+        war.occupied_towns.insert(occupied_town);
+        war.occupied_by.insert(occupied_town, occupier_realm);
+        if target_town == Some(occupied_town) {
+            let sign: i16 = if atk_side_occ { 1 } else { -1 };
+            war.war_goal_score = (war.war_goal_score + sign * 40).clamp(-40, 40);
+        }
+    }
+
+    recompute_war_occupation_scores(world, war_idx)
+}
+
+/// Removes enemy occupation from a liberated friendly/allied town and recalculates war scores!
+pub fn apply_liberation_war_score(
+    world: &mut SimWorld,
+    war_id: WarId,
+    liberated_town: TownId,
+    liberator_realm: TitleId,
+) -> Option<WarOutcome> {
+    let war_idx = world.active_wars.iter().position(|w| w.id == war_id)?;
+    {
+        let war = &mut world.active_wars[war_idx];
+        let was_occupied = war.occupied_towns.remove(&liberated_town);
+        war.occupied_by.remove(&liberated_town);
+        if was_occupied && war.target_town == Some(liberated_town) {
+            // Reclaim war-goal control cleanly!
+            let sign: i16 = if war.is_attacker_side(liberator_realm) { 1 } else { -1 };
+            war.war_goal_score = (war.war_goal_score + sign * 40).clamp(-40, 40);
+        }
+    }
+    recompute_war_occupation_scores(world, war_idx)
+}
+
+/// Immediate Liberation Assault against an enemy-occupied unwalled friendly/allied settlement!
+/// Fights the enemy occupation garrison without harming friendly townsfolk, restores control on
+/// victory, and updates war score cleanly.
+pub fn resolve_liberation_assault(
+    world: &mut SimWorld,
+    army_id: ArmyId,
+    town_id: TownId,
+) {
+    let Some(army) = world.armies.get(army_id.index()).cloned() else {
+        return;
+    };
+    if !army.active || army.soldiers.is_empty() {
+        return;
+    }
+    let Some((town_name, center, garrison, def_gear)) = world.town(town_id).map(|t| {
+        (
+            t.name.clone(),
+            t.center,
+            t.garrison_strength.max(3),
+            t.gear_tier,
+        )
+    }) else {
+        return;
+    };
+    let occupier_realm = world
+        .active_wars
+        .iter()
+        .find(|w| w.id == army.war_id)
+        .and_then(|w| w.occupied_by.get(&town_id).copied());
+
+    let terrain = world.tile(center.0, center.1).terrain;
+    let atk_power = compute_army_power(world, &army, terrain, 0);
+    // Enemy occupation garrison in an unwalled town is outnumbered by a full relieving host.
+    let def_power = ((garrison as f32 * 16.0 * def_gear.multiplier()) * 10.0)
+        .round()
+        .max(10.0) as u32;
+    let atk_roll = world.rng.gen_inclusive_i32(-10, 10);
+    let def_roll = world.rng.gen_inclusive_i32(-10, 10);
+    let atk_eff = ((atk_power as i64) * (100 + atk_roll as i64) / 100).max(1) as u32;
+    let def_eff = ((def_power as i64) * (100 + def_roll as i64) / 100).max(1) as u32;
+    let attacker_won = atk_eff >= def_eff;
+
+    let atk_loss_target = if attacker_won {
+        if garrison >= 6 && army.soldiers.len() >= 5 { 1 } else { 0 }
+    } else {
+        (army.soldiers.len() / 4).clamp(1, 3)
+    };
+    let atk_losses = apply_army_casualties(world, army_id, atk_loss_target) as u16;
+    let def_losses = if attacker_won {
+        (garrison / 2).clamp(1, 4)
+    } else {
+        (garrison / 4).clamp(1, 2)
+    };
+
+    let atk_name = world
+        .title(army.realm_id)
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "Liberators".to_string());
+    let occ_name = occupier_realm
+        .and_then(|r| world.title(r))
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "Occupying Garrison".to_string());
+
+    let rec = BattleRecord {
+        year: world.clock.year,
+        season: world.clock.season,
+        location: center,
+        town_id: Some(town_id),
+        attacker_name: atk_name.clone(),
+        defender_name: occ_name.clone(),
+        attacker_count: army.soldiers.len() as u16,
+        defender_count: garrison,
+        attacker_inf: army.composition.infantry,
+        attacker_cav: army.composition.cavalry,
+        attacker_arch: army.composition.archers_marines,
+        defender_inf: garrison,
+        defender_cav: 0,
+        defender_arch: 0,
+        attacker_power_x10: atk_power,
+        defender_power_x10: def_power,
+        attacker_gear: army.gear_tier,
+        defender_gear: def_gear,
+        attacker_cmd_bonus_pct: commander_bonus_pct(world, army.commander, army.realm_id) as i16,
+        defender_cmd_bonus_pct: 0,
+        wall_bonus_pct: 0,
+        terrain_bonus_pct: 0,
+        attacker_roll_pct: atk_roll as i16,
+        defender_roll_pct: def_roll as i16,
+        attacker_casualties: atk_losses,
+        defender_casualties: def_losses,
+        prisoners_taken: 0,
+        attacker_won,
+        summary_line: format!(
+            "Liberation Assault: {} {} {} from {} (garrison {}) — losses {}-{}.",
+            atk_name,
+            if attacker_won { "liberated" } else { "failed to liberate" },
+            town_name,
+            occ_name,
+            garrison,
+            atk_losses,
+            def_losses
+        ),
+    };
+
+    if let Some(t) = world.town_mut(town_id) {
+        t.last_battle = Some(rec.clone());
+        if attacker_won {
+            t.garrison_strength = t.garrison_strength.max(4);
+        }
+    }
+    if let Some(w) = world.active_wars.iter_mut().find(|w| w.id == army.war_id) {
+        w.battles.push(rec.clone());
+    }
+    world.counters.three_pillar_battles = world.counters.three_pillar_battles.saturating_add(1);
+
+    if attacker_won {
+        if let Some(a) = world.armies.get_mut(army_id.index()) {
+            a.battle_cooldown_phases = 6;
+            a.target_town = None;
+        }
+        crate::chronicle::log_chronicle(
+            world,
+            ChronicleCategory::War,
+            true,
+            format!("{} liberated {} from {}", atk_name, town_name, occ_name),
+            rec.summary_line,
+            Some(town_id),
+            Some(center),
+            Vec::new(),
+            None,
+        );
+        if let Some(outcome) =
+            apply_liberation_war_score(world, army.war_id, town_id, army.realm_id)
+        {
+            end_war(world, army.war_id, outcome);
+        }
+    } else if let Some(a) = world.armies.get_mut(army_id.index()) {
+        a.retreat_phases = 12;
+        a.battle_cooldown_phases = 12;
+        a.morale = a.morale.saturating_sub(25).max(15);
+    }
 }
 
 /// Immediate local Garrison Battle & occupation for unwalled settlements (`wall_tier == 0`).
@@ -2625,23 +3194,36 @@ pub fn resolve_unwalled_garrison_assault(
     let def_eff = ((def_power as i64) * (100 + def_roll as i64) / 100).max(1) as u32;
     let attacker_won = atk_eff >= def_eff;
 
-    let atk_losses = apply_army_casualties(world, army_id, if attacker_won { 0 } else { 1 }) as u16;
+    let atk_loss_target = if attacker_won {
+        if garrison >= 6 && army.soldiers.len() >= 5 { 1 } else { 0 }
+    } else {
+        (army.soldiers.len() / 4).clamp(1, 3)
+    };
+    let atk_losses = apply_army_casualties(world, army_id, atk_loss_target) as u16;
     let mut def_losses: u16 = 0;
     if attacker_won {
-        let victim = world.town(town_id).and_then(|t| {
-            if t.residents.len() <= 10 {
-                return None;
+        let def_kill_cap = (garrison as usize / 3).clamp(1, 3);
+        for _ in 0..def_kill_cap {
+            let victim = world.town(town_id).and_then(|t| {
+                if t.residents.len() <= 10 {
+                    return None;
+                }
+                t.residents.iter().copied().find(|&pid| {
+                    Some(pid) != world.inhabited_person
+                        && !crate::titles::is_sitting_ruler(world, pid)
+                        && world.person(pid).is_some_and(|p| p.alive && p.age >= 16)
+                })
+            });
+            if let Some(v) = victim {
+                crate::people::on_person_died(world, v, DeathCause::Battle);
+                def_losses += 1;
+            } else {
+                break;
             }
-            t.residents.iter().copied().find(|&pid| {
-                Some(pid) != world.inhabited_person
-                    && !crate::titles::is_sitting_ruler(world, pid)
-                    && world.person(pid).is_some_and(|p| p.alive && p.age >= 16)
-            })
-        });
-        if let Some(v) = victim {
-            crate::people::on_person_died(world, v, DeathCause::Battle);
         }
-        def_losses = 1;
+        if def_losses == 0 {
+            def_losses = 1;
+        }
     }
 
     let atk_name = world
@@ -2758,10 +3340,11 @@ pub fn resolve_unwalled_garrison_assault(
     }
 }
 
-/// Disbands `army_id` cleanly, returning surviving soldiers home (`InTown { Idle }`).
+/// Disbands `army_id` cleanly, returning surviving soldiers home (`InTown { Idle }`)
+/// and returning at most `army.horses_mounted` (never minting free horses!).
 pub fn disband_army(world: &mut SimWorld, army_id: ArmyId) {
     let (army_tile, surviving_horses, return_towns) = match world.armies.get(army_id.index()) {
-        Some(a) => {
+        Some(a) if a.active => {
             let mut towns: Vec<TownId> = a
                 .source_towns
                 .iter()
@@ -2776,13 +3359,12 @@ pub fn disband_army(world: &mut SimWorld, army_id: ArmyId) {
                     }
                 }
             }
-            (
-                Some(a.tile),
-                (a.composition.cavalry as u32).min(a.soldiers.len() as u32),
-                towns,
-            )
+            let backed = (a.horses_mounted as u32)
+                .min(a.composition.cavalry as u32)
+                .min(a.soldiers.len() as u32);
+            (Some(a.tile), backed, towns)
         }
-        None => return,
+        _ => return,
     };
     if surviving_horses > 0 && !return_towns.is_empty() {
         for h_i in 0..surviving_horses {
@@ -2809,6 +3391,7 @@ pub fn disband_army(world: &mut SimWorld, army_id: ArmyId) {
             a.camped_tonight = false;
             a.engaged_with = None;
             a.battle_phase = 0;
+            a.horses_mounted = 0;
             std::mem::take(&mut a.soldiers)
         }
         None => return,
@@ -2991,7 +3574,7 @@ pub fn end_war(world: &mut SimWorld, war_id: WarId, outcome: WarOutcome) {
         });
     }
 
-    // 2. Disband all armies belonging to this war!
+    // 2. Disband all armies belonging to this war & purge any combat scenes for this war!
     let war_armies: Vec<ArmyId> = world
         .armies
         .iter()
@@ -3001,6 +3584,7 @@ pub fn end_war(world: &mut SimWorld, war_id: WarId, outcome: WarOutcome) {
     for aid in war_armies {
         disband_army(world, aid);
     }
+    sync_field_battle_scenes(world);
 
     let primary_atk = war.attackers.first().copied();
     let primary_def = war.defenders.first().copied();
@@ -3055,15 +3639,7 @@ pub fn end_war(world: &mut SimWorld, war_id: WarId, outcome: WarOutcome) {
                     ) {
                         let loot = world.town(dc).map(|t| (t.treasury / 3).min(80)).unwrap_or(0);
                         if loot > 0 {
-                            let moved = crate::economy::transfer_town_gold(world, dc, ac, loot);
-                            if moved == 0 {
-                                if let Some(d) = world.town_mut(dc) {
-                                    d.treasury = d.treasury.saturating_sub(loot);
-                                }
-                                if let Some(a) = world.town_mut(ac) {
-                                    a.treasury = a.treasury.saturating_add(loot);
-                                }
-                            }
+                            let _ = crate::economy::transfer_town_gold(world, dc, ac, loot);
                         }
                     }
                 }
@@ -3162,11 +3738,10 @@ pub fn end_war(world: &mut SimWorld, war_id: WarId, outcome: WarOutcome) {
                                     .filter(|&ot| {
                                         ot != pt
                                             && world.town(ot).is_some_and(|t| {
-                                                let top = crate::titles::top_liege(world, t.barony_title);
+                                                let owner_b = town_war_belligerent(world, &war, ot);
                                                 t.alive
-                                                    && top != atk_realm
-                                                    && (war.is_defender_side(top)
-                                                        || war.is_defender_side(t.barony_title))
+                                                    && owner_b != atk_realm
+                                                    && war.is_defender_side(owner_b)
                                             })
                                     })
                                     .map(|ot| {
@@ -3528,13 +4103,21 @@ pub fn step_season_wars(world: &mut SimWorld) {
             }
         };
 
-        let atk_has_towns = town_realm_info.iter().any(|&(barony, top, _)| {
+        let atk_has_towns = world.towns.iter().any(|t| {
+            if !t.alive {
+                return false;
+            }
             let war = &world.active_wars[wi];
-            war.is_attacker_side(barony) || war.is_attacker_side(top)
+            let b = town_war_belligerent(world, war, t.id);
+            war.is_attacker_side(b)
         });
-        let def_has_towns = town_realm_info.iter().any(|&(barony, top, _)| {
+        let def_has_towns = world.towns.iter().any(|t| {
+            if !t.alive {
+                return false;
+            }
             let war = &world.active_wars[wi];
-            war.is_defender_side(barony) || war.is_defender_side(top)
+            let b = town_war_belligerent(world, war, t.id);
+            war.is_defender_side(b)
         });
         if !atk_has_towns {
             wars_to_end.push((war_id, WarOutcome::DefenderVictory));
@@ -3680,11 +4263,9 @@ pub fn step_season_wars(world: &mut SimWorld) {
                             && c.hired_by.is_none()
                             && c.members.len() >= 2
                     }) {
+                        let camp_id = world.camps[ci].id;
                         world.camps[ci].hired_by = Some(rid);
-                        world.camps[ci].treasury = world.camps[ci].treasury.saturating_add(25);
-                        if let Some(t) = world.town_mut(cap_id) {
-                            t.treasury = t.treasury.saturating_sub(25);
-                        }
+                        let _ = crate::economy::transfer_town_camp_gold(world, cap_id, camp_id, 25, true);
                     }
                 }
             }
@@ -3732,12 +4313,14 @@ pub fn step_season_wars(world: &mut SimWorld) {
     }
     for (oi, cmd_town, order_name) in mutinied_orders {
         if world.rng.chance_pct(35) {
+            let seized = world.town(cmd_town).map(|t| t.treasury.min(20)).unwrap_or(0);
             if let Some(t) = world.town_mut(cmd_town) {
+                t.treasury = t.treasury.saturating_sub(seized);
                 t.unrest = t.unrest.saturating_add(16).min(100);
                 t.garrison_strength = t.garrison_strength.saturating_sub(4).max(1);
             }
             if let Some(ord) = world.orders.get_mut(oi) {
-                ord.treasury = ord.treasury.saturating_add(20);
+                ord.treasury = ord.treasury.saturating_add(seized);
             }
             world.counters.mercenary_mutinies =
                 world.counters.mercenary_mutinies.saturating_add(1);
@@ -3844,22 +4427,9 @@ fn process_seasonal_ransoms(world: &mut SimWorld) {
         let can_pay_personal = world.person(pid).is_some_and(|p| p.wealth >= ransom);
         let can_pay_town = world.town(home_town).is_some_and(|t| t.treasury >= ransom);
         if can_pay_personal {
-            if let Some(p) = world.person_mut(pid) {
-                p.wealth = p.wealth.saturating_sub(ransom);
-            }
-            if let Some(ct) = world.town_mut(captor_town) {
-                ct.treasury = ct.treasury.saturating_add(ransom);
-            }
+            let _ = crate::economy::transfer_person_town_gold(world, pid, captor_town, ransom, true);
         } else if can_pay_town {
-            let moved = crate::economy::transfer_town_gold(world, home_town, captor_town, ransom);
-            if moved == 0 {
-                if let Some(ht) = world.town_mut(home_town) {
-                    ht.treasury = ht.treasury.saturating_sub(ransom);
-                }
-                if let Some(ct) = world.town_mut(captor_town) {
-                    ct.treasury = ct.treasury.saturating_add(ransom);
-                }
-            }
+            let _ = crate::economy::transfer_town_gold(world, home_town, captor_town, ransom);
         } else {
             continue;
         }
@@ -4319,8 +4889,18 @@ pub fn resolve_conquest_adventure(
     if adventurer_won {
         let _ = crate::titles::grant_title(world, barony_id, leader_id);
         let _ = crate::titles::set_liege(world, barony_id, None);
-        if let Some(c) = world.camps.get_mut(camp_id.index()) {
-            c.active = false;
+        let camp_treasury = world
+            .camps
+            .get_mut(camp_id.index())
+            .map(|c| {
+                c.active = false;
+                std::mem::take(&mut c.treasury)
+            })
+            .unwrap_or(0);
+        if camp_treasury > 0 {
+            if let Some(t) = world.town_mut(target_town) {
+                t.treasury = t.treasury.saturating_add(camp_treasury);
+            }
         }
         for &pid in &atk_fighters {
             if world.person(pid).is_some_and(|p| p.alive) {
@@ -4401,16 +4981,7 @@ pub fn reconcile_war_truce_and_prisoner_factions(world: &mut SimWorld) {
     // 1. Normalize external-war vassal drift before truce cleanup so promoted top lieges are covered.
     let mut emptied_wars: Vec<WarId> = Vec::new();
     for wi in 0..world.active_wars.len() {
-        let is_foreign_war = matches!(
-            world.active_wars[wi].war_type,
-            WarType::Conquest
-                | WarType::DeJureReunification
-                | WarType::HolyWar
-                | WarType::Coalition
-                | WarType::ResourceChokepoint
-                | WarType::DebtWar
-                | WarType::MythicSiteWar
-        );
+        let is_foreign_war = is_external_war_type(world.active_wars[wi].war_type);
         if !is_foreign_war {
             continue;
         }

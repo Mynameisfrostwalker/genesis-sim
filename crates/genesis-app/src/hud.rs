@@ -308,7 +308,7 @@ fn draw_inhabit_strip(app: &mut GenesisApp, ctx: &egui::Context, pid: genesis_si
         .map(|h| h.name.clone())
         .unwrap_or_default();
     let title_prefix = titles::primary_title(&app.world, pid)
-        .map(|tid| format!("{} ", titles::displayed_ruler_title(&app.world, tid)))
+        .map(|tid| format!("{} ", crate::inspector::displayed_person_title(&app.world, pid, tid)))
         .unwrap_or_default();
 
     let active_scheme = app
@@ -1720,6 +1720,14 @@ fn draw_rich_tile_tooltip(app: &GenesisApp, ctx: &egui::Context, canvas: Rect) {
                     _ => "Phase 3/3: Rout & Pursuit",
                 };
                 lines.push((format!("IN BATTLE ({})", ph_lbl), theme::BAD_RED));
+            }
+            if crate::app::is_liberation_assault(&app.world, a) {
+                let tname = a
+                    .target_town
+                    .and_then(|tid| app.world.town(tid))
+                    .map(|t| t.name.as_str())
+                    .unwrap_or("occupied town");
+                lines.push((format!("LIBERATION ASSAULT — retaking {}", tname), theme::GOOD_GREEN));
             }
             lines.push((
                 format!("Morale: {}% | Rations: {}d", a.morale, a.rations_days),

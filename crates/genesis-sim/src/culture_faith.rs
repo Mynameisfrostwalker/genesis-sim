@@ -977,12 +977,13 @@ fn step_reformations_and_syncretism(world: &mut SimWorld) {
                 .iter()
                 .copied()
                 .filter(|&pid| {
-                    world.person(pid).is_some_and(|p| {
-                        p.alive
-                            && p.age >= 20
-                            && !crate::titles::is_sitting_ruler(world, pid)
-                            && !crate::people::is_imprisoned(world, pid)
-                    })
+                    Some(pid) != world.inhabited_person
+                        && world.person(pid).is_some_and(|p| {
+                            p.alive
+                                && p.age >= 20
+                                && !crate::titles::is_sitting_ruler(world, pid)
+                                && !crate::people::is_imprisoned(world, pid)
+                        })
                 })
                 .max_by_key(|&pid| {
                     (
@@ -1494,6 +1495,10 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
         return;
     }
 
+    // 0. Protect MonasticShrine settlements from reverting into generic towns when clergy are
+    //    present or their faith doctrine supports monasticism.
+    protect_monastic_shrine_settlements(world);
+
     // 1. Collect conserved seasonal tithes from solvent faithful towns
     let living_towns: Vec<(TownId, FaithId, u32, bool)> = world
         .towns
@@ -1522,25 +1527,19 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
         };
         let mut tithe: u32 = if *has_temple { 6 } else { 3 };
         if doctrines.contains(&Doctrine::TitheWealth) {
-            tithe = (tithe * 165) / 100;
+            tithe = (tithe * 165).div_ceil(100);
         }
         let is_theocracy = crate::titles::town_top_realm(world, *tid)
             .and_then(|r| world.title(r))
             .is_some_and(|t| t.government == crate::types::GovernmentForm::Theocracy);
         if is_theocracy {
-            tithe = (tithe * 125) / 100;
+            // Avoid integer truncation (`(3 * 125) / 100 == 3`): always award real theocratic tithe boost!
+            tithe = (tithe * 125).div_ceil(100);
         }
         if doctrines.contains(&Doctrine::AsceticVows) {
             tithe = (tithe / 2).max(1);
         }
-        let cur_bal = world
-            .economy_ledger
-            .faith_treasuries
-            .get(fid)
-            .copied()
-            .unwrap_or(0);
-        let headroom = 4_000u32.saturating_sub(cur_bal);
-        let paid = tithe.min(treas.saturating_sub(30) / 4).min(headroom);
+        let paid = tithe.min(treas.saturating_sub(30) / 4);
         if paid > 0 {
             if let Some(t) = world.town_mut(*tid) {
                 t.treasury -= paid;
@@ -1550,7 +1549,9 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
         }
     }
 
-    // 2. Doctrine-driven active church spending!
+    // 2. Active Church Spending (100% conserved — zero passive 4,000g hoarding!):
+    //    clergy stipends, shrine/temple maintenance, plague infirmaries, Holy Orders,
+    //    MonasticShrine support/founding, and surplus alms!
     for fid in faith_ids {
         let Some((fname, doctrines, head_opt, holy_site_opt, fervor)) = world.faith(fid).map(|f| {
             (
@@ -1563,13 +1564,13 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
         }) else {
             continue;
         };
-        let church_gold = world
+        let mut church_gold = world
             .economy_ledger
             .faith_treasuries
             .get(&fid)
             .copied()
             .unwrap_or(0);
-        if church_gold < 35 {
+        if church_gold < 12 {
             continue;
         }
 
@@ -1629,6 +1630,136 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
             }
         };
 
+        // Recurring Channel 1: Active Clergy Stipends & Head of Faith Upkeep (100% conserved)
+        if church_gold >= 16 {
+            let clergy_recipients: Vec<PersonId> = faithful_towns
+                .iter()
+                .flat_map(|&tid| {
+                    world
+                        .town(tid)
+                        .map(|t| t.residents.clone())
+                        .unwrap_or_default()
+                })
+                .filter(|&pid| {
+                    world.person(pid).is_some_and(|p| {
+                        p.alive && matches!(p.role, SocialRole::Clergy { faith, .. } if faith == fid)
+                    })
+                })
+                .take(16)
+                .collect();
+            if !clergy_recipients.is_empty() {
+                let per_clergy: u32 = if church_gold >= 240 {
+                    6
+                } else if church_gold >= 100 {
+                    4
+                } else {
+                    2
+                };
+                let max_budget = (church_gold / 4).max(per_clergy).min(church_gold);
+                let mut total_paid = 0u32;
+                for cpid in clergy_recipients {
+                    let pay = per_clergy.min(max_budget.saturating_sub(total_paid));
+                    if pay == 0 {
+                        break;
+                    }
+                    if let Some(p) = world.person_mut(cpid) {
+                        p.wealth = p.wealth.saturating_add(pay);
+                        total_paid += pay;
+                    }
+                }
+                if total_paid > 0 {
+                    if let Some(bal) = world.economy_ledger.faith_treasuries.get_mut(&fid) {
+                        *bal = bal.saturating_sub(total_paid);
+                        church_gold = *bal;
+                    }
+                    world.economy_ledger.faith_last_spend.insert(
+                        fid,
+                        format!("Paid seasonal clergy stipends ({}g)", total_paid),
+                    );
+                }
+            }
+        }
+
+        // Recurring Channel 2: Shrine, Temple & MonasticShrine Maintenance (100% conserved)
+        if church_gold >= 30 {
+            let shrine_town = faithful_towns
+                .iter()
+                .copied()
+                .find(|&tid| {
+                    world.town(tid).is_some_and(|t| {
+                        t.founding_origin == crate::types::FoundingOrigin::MonasticShrine
+                            || Some(tid) == holy_site_opt
+                    })
+                })
+                .or_else(|| {
+                    faithful_towns.iter().copied().find(|&tid| {
+                        world.town(tid).is_some_and(|t| {
+                            t.buildings.iter().any(|bid| {
+                                world
+                                    .buildings
+                                    .get(bid.index())
+                                    .is_some_and(|b| b.kind == BuildingKind::Temple)
+                            })
+                        })
+                    })
+                })
+                .unwrap_or(faithful_towns[0]);
+            let maint_budget = if church_gold >= 250 {
+                36u32
+            } else if church_gold >= 100 {
+                18u32
+            } else {
+                10u32
+            }
+            .min(church_gold / 3);
+            if maint_budget >= 6 {
+                if let Some(bal) = world.economy_ledger.faith_treasuries.get_mut(&fid) {
+                    *bal = bal.saturating_sub(maint_budget);
+                    church_gold = *bal;
+                }
+                let to_town = maint_budget / 2;
+                let to_folk = maint_budget.saturating_sub(to_town);
+                let sname = world
+                    .town(shrine_town)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                if let Some(t) = world.town_mut(shrine_town) {
+                    t.treasury = t.treasury.saturating_add(to_town);
+                    t.unrest = t.unrest.saturating_sub(2);
+                }
+                disburse_to_town_folk(
+                    world,
+                    shrine_town,
+                    to_folk,
+                    &[
+                        crate::types::CraftKind::MasonBuilder,
+                        crate::types::CraftKind::Scholar,
+                    ],
+                );
+                let has_temple = world.town(shrine_town).is_some_and(|t| {
+                    t.buildings.iter().any(|bid| {
+                        world
+                            .buildings
+                            .get(bid.index())
+                            .is_some_and(|b| b.kind == BuildingKind::Temple)
+                    })
+                });
+                if !has_temple {
+                    let _ = crate::buildings::queue_scaffold(
+                        world,
+                        shrine_town,
+                        BuildingKind::Temple,
+                        1,
+                        None,
+                    );
+                }
+                world.economy_ledger.faith_last_spend.insert(
+                    fid,
+                    format!("Maintained shrines & temples in {} ({}g)", sname, maint_budget),
+                );
+            }
+        }
+
         // Action A: Church Plague Infirmary (35g strictly conserved: 15g town + 20g healers/clergy)
         let plagued_town = faithful_towns
             .iter()
@@ -1638,6 +1769,7 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
             if church_gold >= 35 {
                 if let Some(bal) = world.economy_ledger.faith_treasuries.get_mut(&fid) {
                     *bal = bal.saturating_sub(35);
+                    church_gold = *bal;
                 }
                 let res_list = world
                     .town(pt)
@@ -1676,22 +1808,22 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
                     head_opt.into_iter().collect(),
                     None,
                 );
-                continue;
             }
         }
 
         // Action B: Recruit & Fund Holy Order (100% conserved: order chest + local smiths/recruits/seat)
-        if (doctrines.contains(&Doctrine::WarriorClergy) || fervor >= 75)
-            && church_gold >= 140
-            && world.rng.chance_pct(20)
+        if (doctrines.contains(&Doctrine::WarriorClergy) || fervor >= 65 || church_gold >= 220)
+            && church_gold >= 110
+            && world.rng.chance_pct(if church_gold >= 260 { 55 } else { 30 })
         {
             if let Some(oi) = world
                 .orders
                 .iter()
-                .position(|o| o.faith_id == fid && o.troops < 65)
+                .position(|o| o.faith_id == fid && o.troops < 80)
             {
                 if let Some(bal) = world.economy_ledger.faith_treasuries.get_mut(&fid) {
                     *bal = bal.saturating_sub(70);
+                    church_gold = *bal;
                 }
                 let oname = world.orders[oi].name.clone();
                 let ctown = world.orders[oi].commandery_town;
@@ -1714,7 +1846,6 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
                     head_opt.into_iter().collect(),
                     None,
                 );
-                continue;
             } else {
                 let seat = holy_site_opt
                     .filter(|&tid| world.town(tid).is_some_and(|t| t.alive))
@@ -1740,6 +1871,7 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
                 if recruits.len() >= 2 {
                     if let Some(bal) = world.economy_ledger.faith_treasuries.get_mut(&fid) {
                         *bal = bal.saturating_sub(90);
+                        church_gold = *bal;
                     }
                     let oid = crate::id::OrderId(world.orders.len() as u32);
                     let kind = if doctrines.contains(&Doctrine::WarriorClergy) {
@@ -1794,7 +1926,6 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
                         vec![gm],
                         None,
                     );
-                    continue;
                 }
             }
         }
@@ -1802,9 +1933,10 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
         // Action C: Monastic Libraries, Shrines & Abbeys (65g conserved: 40g town + 25g masons/scholars/clergy)
         if (doctrines.contains(&Doctrine::MonasticScholars)
             || doctrines.contains(&Doctrine::AsceticVows)
-            || doctrines.contains(&Doctrine::SacredHospitality))
-            && church_gold >= 80
-            && world.rng.chance_pct(35)
+            || doctrines.contains(&Doctrine::SacredHospitality)
+            || church_gold >= 160)
+            && church_gold >= 75
+            && world.rng.chance_pct(if church_gold >= 220 { 65 } else { 40 })
         {
             let target_t = faithful_towns
                 .iter()
@@ -1829,6 +1961,7 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
                 .unwrap_or(faithful_towns[0]);
             if let Some(bal) = world.economy_ledger.faith_treasuries.get_mut(&fid) {
                 *bal = bal.saturating_sub(65);
+                church_gold = *bal;
             }
             let (tname, tcenter) = world
                 .town(target_t)
@@ -1871,7 +2004,99 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
                 head_opt.into_iter().collect(),
                 None,
             );
-            continue;
+        }
+
+        // Action C2: Found / Sponsor a MonasticShrine Frontier Expedition when Church has abundant surplus
+        if church_gold >= 160 && world.clock.year >= 15 {
+            let existing_shrines = faithful_towns
+                .iter()
+                .filter(|&&tid| {
+                    world
+                        .town(tid)
+                        .is_some_and(|t| t.founding_origin == crate::types::FoundingOrigin::MonasticShrine)
+                })
+                .count();
+            if existing_shrines < 2 && world.rng.chance_pct(35) {
+                let sponsor_town = holy_site_opt
+                    .filter(|&tid| world.town(tid).is_some_and(|t| t.alive && t.residents.len() >= 14))
+                    .or_else(|| {
+                        faithful_towns.iter().copied().find(|&tid| {
+                            world.town(tid).is_some_and(|t| t.alive && t.residents.len() >= 14)
+                        })
+                    });
+                if let Some(st_id) = sponsor_town {
+                    let charted = world.town(st_id).and_then(|t| {
+                        t.charted_inland_sites.iter().copied().find(|&(sx, sy, _)| {
+                            let min_sp = world
+                                .rules
+                                .map_size
+                                .min_town_spacing()
+                                .max(crate::types::MIN_TOWN_SPACING);
+                            world
+                                .towns
+                                .iter()
+                                .all(|ot| !ot.alive || crate::travel::chebyshev_dist(ot.center, (sx, sy)) >= min_sp)
+                        })
+                    });
+                    if let Some((sx, sy, _)) = charted {
+                        let pilgrims: Vec<PersonId> = world
+                            .town(st_id)
+                            .map(|t| {
+                                t.residents
+                                    .iter()
+                                    .copied()
+                                    .filter(|&pid| {
+                                        Some(pid) != world.inhabited_person
+                                            && !crate::titles::is_sitting_ruler(world, pid)
+                                            && world.person(pid).is_some_and(|p| {
+                                                p.alive
+                                                    && (18..=50).contains(&p.age)
+                                                    && p.faith_id == Some(fid)
+                                                    && matches!(p.activity, ActivityMode::InTown { .. })
+                                            })
+                                    })
+                                    .take(4)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if pilgrims.len() >= 3 {
+                            let mut dispatched = 0usize;
+                            for &mid in &pilgrims {
+                                if crate::travel::start_field_mission(
+                                    world,
+                                    mid,
+                                    crate::types::FieldMissionKind::SettlerExpedition,
+                                    st_id,
+                                    (sx, sy),
+                                    head_opt,
+                                ) {
+                                    dispatched += 1;
+                                }
+                            }
+                            if dispatched > 0 {
+                                if let Some(tw) = world.town_mut(st_id) {
+                                    if let Some(slot) = tw
+                                        .charted_inland_sites
+                                        .iter_mut()
+                                        .find(|(cx, cy, _)| *cx == sx && *cy == sy)
+                                    {
+                                        slot.2 = crate::types::FoundingOrigin::MonasticShrine;
+                                    }
+                                    tw.treasury = tw.treasury.saturating_add(50);
+                                }
+                                if let Some(bal) = world.economy_ledger.faith_treasuries.get_mut(&fid) {
+                                    *bal = bal.saturating_sub(50);
+                                    church_gold = *bal;
+                                }
+                                world.economy_ledger.faith_last_spend.insert(
+                                    fid,
+                                    format!("Chartered Monastic Shrine expedition ({}g)", 50),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Action D: Political Influence & Excommunication (55g conserved: opposition nobles/clergy + Head of Faith + Holy Site!)
@@ -1898,6 +2123,7 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
             if let Some((rid, holder, cap_opt)) = sinful_ruler {
                 if let Some(bal) = world.economy_ledger.faith_treasuries.get_mut(&fid) {
                     *bal = bal.saturating_sub(55);
+                    church_gold = *bal;
                 }
                 let mut rem = 55u32;
                 // 25g funds opposition nobles/clergy inside the denounced ruler's capital!
@@ -1990,11 +2216,159 @@ fn step_church_economy_and_active_faiths(world: &mut SimWorld) {
                 );
             }
         }
+
+        // Action E: Surplus Charitable Alms & Civic Poor Relief (prevents passive gold hoarding!)
+        if church_gold >= 260 {
+            let surplus_spend = ((church_gold - 180) / 3).max(40).min(church_gold);
+            if let Some(bal) = world.economy_ledger.faith_treasuries.get_mut(&fid) {
+                *bal = bal.saturating_sub(surplus_spend);
+            }
+            let per_town = (surplus_spend / faithful_towns.len() as u32).max(1);
+            let mut rem = surplus_spend;
+            for &tid in &faithful_towns {
+                let share = per_town.min(rem);
+                if share == 0 {
+                    break;
+                }
+                rem -= share;
+                let civic_cut = share / 2;
+                let alms_cut = share.saturating_sub(civic_cut);
+                if let Some(t) = world.town_mut(tid) {
+                    t.treasury = t.treasury.saturating_add(civic_cut);
+                    t.unrest = t.unrest.saturating_sub(3);
+                }
+                disburse_to_town_folk(
+                    world,
+                    tid,
+                    alms_cut,
+                    &[
+                        crate::types::CraftKind::Apothecary,
+                        crate::types::CraftKind::Scholar,
+                    ],
+                );
+            }
+            if rem > 0 {
+                if let Some(t) = world.town_mut(faithful_towns[0]) {
+                    t.treasury = t.treasury.saturating_add(rem);
+                }
+            }
+            world.economy_ledger.faith_last_spend.insert(
+                fid,
+                format!("Distributed charitable alms & shrine grants ({}g)", surplus_spend),
+            );
+        }
     }
 
     // 3. Dispatch real walking AI pilgrims from faithful towns to Holy Sites & Monastic Shrines!
     if world.clock.season != crate::types::Season::Winter {
         dispatch_seasonal_pilgrims(world);
+    }
+}
+
+/// Protects `FoundingOrigin::MonasticShrine` settlements from reverting into generic towns
+/// whenever clergy are present or their faith doctrine supports monasticism.
+fn protect_monastic_shrine_settlements(world: &mut SimWorld) {
+    let year = world.clock.year;
+    let shrine_towns: Vec<(TownId, Option<FaithId>, crate::id::TitleId, crate::types::WayOfLife)> =
+        world
+            .towns
+            .iter()
+            .filter(|t| {
+                t.alive && t.founding_origin == crate::types::FoundingOrigin::MonasticShrine
+            })
+            .map(|t| (t.id, t.faith_id, t.barony_title, t.way_of_life))
+            .collect();
+
+    for (tid, faith_opt, barony_id, cur_way) in shrine_towns {
+        let Some(fid) = faith_opt else {
+            continue;
+        };
+        let doctrine_supports = world.faith(fid).is_some_and(|f| {
+            f.doctrines.contains(&Doctrine::MonasticScholars)
+                || f.doctrines.contains(&Doctrine::AsceticVows)
+                || f.doctrines.contains(&Doctrine::SacredHospitality)
+                || f.doctrines.contains(&Doctrine::DivineKingship)
+                || f.holy_site_town == Some(tid)
+        });
+        let clergy_cnt = world
+            .town(tid)
+            .map(|t| {
+                t.residents
+                    .iter()
+                    .filter(|&&pid| {
+                        world.person(pid).is_some_and(|p| {
+                            p.alive && matches!(p.role, SocialRole::Clergy { .. })
+                        })
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+
+        // If a MonasticShrine has a living monastic faith but 0 clergy (e.g. after plague), ordain a devout monk
+        let has_clergy = if clergy_cnt > 0 {
+            true
+        } else if doctrine_supports {
+            let novice = world.town(tid).and_then(|t| {
+                t.residents
+                    .iter()
+                    .copied()
+                    .find(|&pid| {
+                        Some(pid) != world.inhabited_person
+                            && !crate::titles::is_sitting_ruler(world, pid)
+                            && world.person(pid).is_some_and(|p| {
+                                p.alive
+                                    && p.age >= 18
+                                    && !p.occupation_locked
+                                    && !crate::people::is_imprisoned(world, pid)
+                            })
+                    })
+            });
+            if let Some(npid) = novice {
+                crate::people::promote_to_ruler_or_noble(
+                    world,
+                    npid,
+                    SocialRole::Clergy {
+                        faith: fid,
+                        is_head: false,
+                    },
+                );
+                if let Some(p) = world.person_mut(npid) {
+                    p.faith_id = Some(fid);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !has_clergy && !doctrine_supports {
+            continue;
+        }
+
+        // Preserve monastic identity: reinforce clergy power bloc & protect SacredCity / Theocracy!
+        if let Some(tw) = world.town_mut(tid) {
+            if tw.power_blocs.clergy < 52 {
+                tw.power_blocs.clergy = 52;
+                tw.power_blocs.normalize();
+            }
+            if year >= 20 && cur_way != crate::types::WayOfLife::SacredCity {
+                tw.way_of_life = crate::types::WayOfLife::SacredCity;
+                tw.way_of_life_adopted_year.get_or_insert(year);
+            }
+            tw.bloc_dominance_years = 0;
+        }
+        let is_indep_ai = world.title(barony_id).is_some_and(|bt| {
+            bt.dissolved_year.is_none()
+                && bt.de_facto_liege.is_none()
+                && bt.holder != world.inhabited_person
+        });
+        if is_indep_ai {
+            if let Some(bt) = world.title_mut(barony_id) {
+                bt.government = crate::types::GovernmentForm::Theocracy;
+            }
+        }
     }
 }
 

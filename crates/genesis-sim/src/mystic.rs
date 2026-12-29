@@ -393,8 +393,8 @@ fn apply_all_mythic_site_effects(world: &mut SimWorld) {
                         .town(tid)
                         .and_then(|t| world.title(t.barony_title))
                         .and_then(|ti| ti.holder);
+                    crate::economy::mint_gold_to_town(world, tid, 10);
                     if let Some(t) = world.town_mut(tid) {
-                        t.treasury = t.treasury.saturating_add(10);
                         let focus = t.active_research_focus.unwrap_or(TechId::Writing);
                         let entry = t.tech_progress.entry(focus).or_insert(0);
                         *entry = (*entry).saturating_add(40).min(1000);
@@ -423,10 +423,10 @@ fn apply_all_mythic_site_effects(world: &mut SimWorld) {
             }
             SiteKind::LeviathansGraveyard => {
                 if let Some(tid) = nearest {
+                    crate::economy::mint_gold_to_town(world, tid, 12);
                     if let Some(t) = world.town_mut(tid) {
                         t.stockpiles[GoodKind::Luxuries as usize] =
                             t.stockpiles[GoodKind::Luxuries as usize].saturating_add(2);
-                        t.treasury = t.treasury.saturating_add(12);
                     }
                 }
             }
@@ -506,8 +506,8 @@ fn apply_all_mythic_site_effects(world: &mut SimWorld) {
             }
             SiteKind::EternalBeacon => {
                 if let Some(tid) = nearest {
+                    crate::economy::mint_gold_to_town(world, tid, 14);
                     if let Some(t) = world.town_mut(tid) {
-                        t.treasury = t.treasury.saturating_add(14);
                         t.trade_trips_this_year = t.trade_trips_this_year.saturating_add(1);
                     }
                 }
@@ -599,8 +599,19 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
                     p.traits.contains(&Trait::Cautious) || p.traits.contains(&Trait::Content)
                 });
                 if strain {
-                    if let Some(p) = world.person_mut(owner_id) {
-                        p.wealth = p.wealth.saturating_sub(2);
+                    let spent = world
+                        .person_mut(owner_id)
+                        .map(|p| {
+                            let s = p.wealth.min(2);
+                            p.wealth -= s;
+                            s
+                        })
+                        .unwrap_or(0);
+                    if spent > 0 {
+                        world.economy_ledger.total_destroyed_gold = world
+                            .economy_ledger
+                            .total_destroyed_gold
+                            .saturating_add(spent as u64);
                     }
                 }
             }
@@ -624,8 +635,8 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
             }
             ArtifactKind::SceptreOfTheGoldenScale => {
                 if let Some(tid) = home_town {
+                    crate::economy::mint_gold_to_town(world, tid, 12);
                     if let Some(t) = world.town_mut(tid) {
-                        t.treasury = t.treasury.saturating_add(12);
                         t.seasonal_ledger.trade_profit =
                             t.seasonal_ledger.trade_profit.saturating_add(12);
                         t.debt_total = t.debt_total.saturating_sub(5);
@@ -1426,6 +1437,10 @@ pub fn resolve_site_delve_outcome(
         p.wealth = p.wealth.saturating_add(30);
         p.prestige += 15;
     }
+    world.economy_ledger.total_minted_gold = world
+        .economy_ledger
+        .total_minted_gold
+        .saturating_add(30);
     if let Some(p) = world.person_mut(delver_id) {
         p.skills.exploration = p.skills.exploration.saturating_add(3).min(100);
         p.skills.scholarship = p.skills.scholarship.saturating_add(2).min(100);

@@ -1292,6 +1292,151 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
         }
     }
 
+    // --- Wave 5 Hard Forbidden Checks (ALL MUST == 0!) ---
+    // 1. duplicate_title_rulers: at most one living SocialRole::Ruler per TitleId, and it must match title.holder
+    let mut title_ruler_counts: BTreeMap<TitleId, u32> = BTreeMap::new();
+    for p in &world.people {
+        if !p.alive {
+            continue;
+        }
+        if let SocialRole::Ruler { primary_title } = p.role {
+            *title_ruler_counts.entry(primary_title).or_insert(0) += 1;
+            match world.title(primary_title) {
+                None => {
+                    d.duplicate_title_rulers = d.duplicate_title_rulers.saturating_add(1);
+                }
+                Some(t) => {
+                    if t.dissolved_year.is_some() || t.holder != Some(p.id) {
+                        d.duplicate_title_rulers = d.duplicate_title_rulers.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    for &cnt in title_ruler_counts.values() {
+        if cnt > 1 {
+            d.duplicate_title_rulers = d.duplicate_title_rulers.saturating_add(cnt - 1);
+        }
+    }
+
+    // 2. outlaw_owned_properties: active outlaws / wilderness exiles must not retain properties in banishing town/realm
+    for p in &world.people {
+        if !p.alive {
+            continue;
+        }
+        let is_outlaw = matches!(
+            p.role,
+            SocialRole::Outcast {
+                kind: OutcastKind::Outlaw
+            }
+        );
+        let banished_from = match p.activity {
+            ActivityMode::WildernessExile { banished_from, .. } => Some(banished_from),
+            _ => None,
+        };
+        if !is_outlaw && banished_from.is_none() {
+            continue;
+        }
+        let banned_realm = banished_from.and_then(|bt| crate::titles::town_top_realm(world, bt));
+        let mut bad_prop = false;
+        if let Some(hp) = p.home_property {
+            if let Some(prop) = world.properties.get(hp.index()) {
+                let in_banished_scope = banished_from == Some(prop.town_id)
+                    || (banned_realm.is_some()
+                        && crate::titles::town_top_realm(world, prop.town_id) == banned_realm)
+                    || is_outlaw;
+                if in_banished_scope {
+                    bad_prop = true;
+                }
+            } else if is_outlaw {
+                bad_prop = true;
+            }
+        }
+        if !bad_prop {
+            for &pid in &p.owned_properties {
+                if let Some(prop) = world.properties.get(pid.index()) {
+                    let in_banished_scope = banished_from == Some(prop.town_id)
+                        || (banned_realm.is_some()
+                            && crate::titles::town_top_realm(world, prop.town_id) == banned_realm)
+                        || is_outlaw;
+                    if in_banished_scope {
+                        bad_prop = true;
+                        break;
+                    }
+                } else if is_outlaw {
+                    bad_prop = true;
+                    break;
+                }
+            }
+        }
+        if bad_prop {
+            d.outlaw_owned_properties = d.outlaw_owned_properties.saturating_add(1);
+        }
+    }
+
+    // 3. hostage_outside_captor_realm: living diplomatic hostages must physically reside in captor's realm
+    for p in &world.people {
+        if !p.alive {
+            continue;
+        }
+        if let Some(captor_realm) = p.is_diplomatic_hostage_of {
+            let captor_has_living_town = world.title(captor_realm).is_some_and(|t| {
+                t.dissolved_year.is_none()
+                    && world
+                        .towns
+                        .iter()
+                        .any(|tw| tw.alive && crate::titles::town_top_realm(world, tw.id) == Some(captor_realm))
+            });
+            if captor_has_living_town {
+                let in_captor_realm =
+                    crate::titles::town_top_realm(world, p.home_town) == Some(captor_realm);
+                let in_residents = world
+                    .town(p.home_town)
+                    .is_some_and(|tw| tw.alive && tw.residents.contains(&p.id));
+                if !in_captor_realm || !in_residents {
+                    d.hostage_outside_captor_realm =
+                        d.hostage_outside_captor_realm.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    // 4. commoner_royal_alliances: no invalid/commoner-held royal alliances & no zombie betrothal entries
+    for pact in &world.pacts {
+        let a_valid = world
+            .title(pact.realm_a)
+            .is_some_and(|t| t.dissolved_year.is_none() && t.holder.is_some());
+        let b_valid = world
+            .title(pact.realm_b)
+            .is_some_and(|t| t.dissolved_year.is_none() && t.holder.is_some());
+        if pact.kind == PactKind::Alliance {
+            let a_holder_ok = world
+                .title(pact.realm_a)
+                .and_then(|t| t.holder)
+                .and_then(|h| world.person(h))
+                .is_some_and(|p| p.alive && !matches!(p.role, SocialRole::Commoner { .. } | SocialRole::Child));
+            let b_holder_ok = world
+                .title(pact.realm_b)
+                .and_then(|t| t.holder)
+                .and_then(|h| world.person(h))
+                .is_some_and(|p| p.alive && !matches!(p.role, SocialRole::Commoner { .. } | SocialRole::Child));
+            if !a_valid || !b_valid || !a_holder_ok || !b_holder_ok {
+                d.commoner_royal_alliances = d.commoner_royal_alliances.saturating_add(1);
+            }
+        }
+    }
+    for b in &world.betrothals {
+        let a_linked = world
+            .person(b.person_a)
+            .is_some_and(|p| p.alive && p.betrothal == Some(b.id));
+        let b_linked = world
+            .person(b.person_b)
+            .is_some_and(|p| p.alive && p.betrothal == Some(b.id));
+        if !a_linked || !b_linked {
+            d.commoner_royal_alliances = d.commoner_royal_alliances.saturating_add(1);
+        }
+    }
+
     d
 }
 
@@ -1329,7 +1474,7 @@ pub fn compute_world_gold_totals(world: &SimWorld) -> (u64, i64) {
 /// Formats a concise multi-line audit report listing any non-zero forbidden counters + liveness summary.
 pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
     let mut lines = Vec::new();
-    let checks: [(&str, u32); 68] = [
+    let checks: [(&str, u32); 72] = [
         ("water_walking_entities", d.water_walking_entities),
         ("ships_blocked_by_islands", d.ships_blocked_by_islands),
         ("landlocked_trade_ports", d.landlocked_trade_ports),
@@ -1449,6 +1594,10 @@ pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
             d.disconnected_same_landmass_towns,
         ),
         ("role_leaked_interactions", d.role_leaked_interactions),
+        ("duplicate_title_rulers", d.duplicate_title_rulers),
+        ("outlaw_owned_properties", d.outlaw_owned_properties),
+        ("hostage_outside_captor_realm", d.hostage_outside_captor_realm),
+        ("commoner_royal_alliances", d.commoner_royal_alliances),
     ];
 
     lines.push(format!(

@@ -1408,12 +1408,13 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
                 g.treasury = g.treasury.saturating_add(guild_cut);
             }
         }
-        let to_treasury = repay_advance.saturating_add(net_cash.saturating_sub(merchant_cut + guild_cut));
+        let town_profit = net_cash.saturating_sub(merchant_cut + guild_cut);
+        let to_treasury = repay_advance.saturating_add(town_profit);
         let had_mount = world.caravans[cidx].mounted;
         if let Some(o) = world.town_mut(origin) {
             o.treasury = o.treasury.saturating_add(to_treasury);
             o.seasonal_ledger.trade_profit =
-                o.seasonal_ledger.trade_profit.saturating_add(to_treasury as i32);
+                o.seasonal_ledger.trade_profit.saturating_add(town_profit as i32);
             if amount > 0 {
                 o.stockpiles[good as usize] =
                     o.stockpiles[good as usize].saturating_add(amount as u32);

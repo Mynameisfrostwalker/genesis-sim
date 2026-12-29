@@ -650,6 +650,7 @@ pub struct Tile {
     pub road: RoadTier,
     pub road_traffic: u16,     // Drives organic Dirt -> Cobble -> Paved upgrades
     pub wall: WallKind,
+    #[serde(default)]
     pub wall_owner_town: Option<TownId>,
     pub bridge: BridgeMaterial,
     pub has_canal: bool,
@@ -1634,6 +1635,8 @@ pub struct Town {
     pub colonial_charter_vassal: bool,
     #[serde(default = "default_wage_bp")]
     pub dynamic_wage_bp: u16,
+    #[serde(default)]
+    pub buildings_rev: u32,
 }
 
 fn default_wage_bp() -> u16 {
@@ -2378,6 +2381,8 @@ pub enum DeathCause {
     Shipwreck,
     WinterExposure,
     ChildbirthOrFever,
+    Starvation,
+    Dehydration,
 }
 
 impl DeathCause {
@@ -2394,6 +2399,8 @@ impl DeathCause {
             Self::Shipwreck => "was lost at sea",
             Self::WinterExposure => "froze in the wilderness",
             Self::ChildbirthOrFever => "died of fever",
+            Self::Starvation => "starved to death",
+            Self::Dehydration => "died of dehydration",
         }
     }
 }
@@ -3828,6 +3835,8 @@ pub struct Army {
     pub engaged_with: Option<ArmyId>,
     #[serde(default)]
     pub battle_phase: u8, // 0 = Marching, 1 = Skirmish, 2 = Main Clash, 3 = Rout/Pursuit
+    #[serde(default)]
+    pub horses_mounted: u16,
     pub active: bool,
 }
 
@@ -4926,6 +4935,16 @@ pub struct SimDiagnostics {
     #[serde(default)]
     pub role_leaked_interactions: u32,
 
+    // --- Wave 5 Hard Forbidden Counters (ALL MUST == 0!) ---
+    #[serde(default)]
+    pub duplicate_title_rulers: u32,
+    #[serde(default)]
+    pub outlaw_owned_properties: u32,
+    #[serde(default)]
+    pub hostage_outside_captor_realm: u32,
+    #[serde(default)]
+    pub commoner_royal_alliances: u32,
+
     // --- v7 Liveness Metrics ---
     #[serde(default)]
     pub inland_colonies_founded: u32,
@@ -5001,5 +5020,9 @@ impl SimDiagnostics {
             + self.stuck_armies
             + self.disconnected_same_landmass_towns
             + self.role_leaked_interactions
+            + self.duplicate_title_rulers
+            + self.outlaw_owned_properties
+            + self.hostage_outside_captor_realm
+            + self.commoner_royal_alliances
     }
 }

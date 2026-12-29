@@ -491,8 +491,17 @@ pub fn independence_desire(world: &SimWorld, title_id: TitleId) -> i16 {
         desire += (vp.mind.ambitious_vs_content as i16) / 10;
     }
 
-    // Liege Administrative Decadence & Mythic bonuses
-    desire += (top.administrative_decadence as i16) / 4;
+    // Liege Administrative Decadence, Legitimacy stability/crisis, Distance strain & Mythic bonuses
+    desire += (top.administrative_decadence as i16) / 3;
+    if top.legitimacy < 50 {
+        desire += (50 - top.legitimacy as i16) / 2;
+    } else if top.legitimacy >= 80 && top.administrative_decadence <= 20 {
+        desire -= 32;
+    } else if top.legitimacy >= 65 && top.administrative_decadence <= 30 {
+        desire -= 24;
+    } else if top.legitimacy >= 80 {
+        desire -= 10;
+    }
     if let Some(cap_id) = realm_capital_town(world, top_id) {
         if let Some(site_id) = world.town(cap_id).and_then(|town| town.mythic_site) {
             if world
@@ -501,6 +510,16 @@ pub fn independence_desire(world: &SimWorld, title_id: TitleId) -> i16 {
                 .is_some_and(|s| s.kind == SiteKind::CrownOfStones)
             {
                 desire -= 8;
+            }
+        }
+        if let Some(v_cap) = realm_capital_town(world, title_id) {
+            if let (Some(ct), Some(vt)) = (world.town(cap_id), world.town(v_cap)) {
+                let dist = ct.center.0.abs_diff(vt.center.0).max(ct.center.1.abs_diff(vt.center.1));
+                if ct.landmass_id != 0 && vt.landmass_id != 0 && ct.landmass_id != vt.landmass_id {
+                    desire += 14;
+                } else if dist > 40 {
+                    desire += ((dist - 40) / 5).min(16) as i16;
+                }
             }
         }
     }
@@ -2046,17 +2065,39 @@ pub fn ensure_regent_for_title(world: &mut SimWorld, title_id: TitleId) {
                 embezzled_gold: 0,
             });
         }
-        // Regents never perform tenant labor!
+        // Regents govern via `title.regent` without duplicating `SocialRole::Ruler { primary_title }`,
+        // while staying strictly exempt from menial/tenant labor!
         if primary_title(world, regent_id).is_none() {
-            crate::people::promote_to_ruler_or_noble(
-                world,
-                regent_id,
-                SocialRole::Ruler {
-                    primary_title: title_id,
-                },
-            );
+            ensure_regent_non_conflicting_role(world, regent_id, title_id);
         }
     }
+}
+
+/// Assigns an unlanded Regent a non-conflicting menial-exempt social role (`Clergy` or `LandedNoble`)
+/// so `duplicate_title_rulers == 0` AND `ruler_or_priest_doing_tenant_labor == 0` always hold.
+fn ensure_regent_non_conflicting_role(
+    world: &mut SimWorld,
+    regent_id: PersonId,
+    title_id: TitleId,
+) {
+    let Some((cur_role, house, faith_opt)) = world
+        .person(regent_id)
+        .map(|p| (p.role, p.house_id, p.faith_id))
+    else {
+        return;
+    };
+    let title_gov = world.title(title_id).map(|t| t.government);
+    let desired = match cur_role {
+        SocialRole::Clergy { .. } | SocialRole::LandedNoble { .. } => cur_role,
+        _ if title_gov == Some(GovernmentForm::Theocracy) && faith_opt.is_some() => {
+            SocialRole::Clergy {
+                faith: faith_opt.unwrap(),
+                is_head: false,
+            }
+        }
+        _ => SocialRole::LandedNoble { house },
+    };
+    crate::people::promote_to_ruler_or_noble(world, regent_id, desired);
 }
 
 // ============================================================================
@@ -2324,22 +2365,65 @@ pub fn reconcile_all_titles(world: &mut SimWorld) {
     }
 
     // 7. Reconcile SocialRole for ALL living people (zero misclassified Archons/Rulers & zero tenant rulers!)
+    //    Precompute active holder/regent/HoF maps once in O(titles + faiths) instead of O(people * titles).
+    let mut primary_by_holder: BTreeMap<PersonId, (TitleTier, TitleId)> = BTreeMap::new();
+    let mut regency_by_person: BTreeMap<PersonId, TitleId> = BTreeMap::new();
+    for t in &world.titles {
+        if t.dissolved_year.is_some() {
+            continue;
+        }
+        if let Some(h) = t.holder {
+            primary_by_holder
+                .entry(h)
+                .and_modify(|cur| {
+                    if (t.tier, std::cmp::Reverse(t.id.0)) > (cur.0, std::cmp::Reverse(cur.1.0)) {
+                        *cur = (t.tier, t.id);
+                    }
+                })
+                .or_insert((t.tier, t.id));
+        }
+        if let Some(ref r) = t.regent {
+            regency_by_person.entry(r.regent_id).or_insert(t.id);
+        }
+    }
+    let mut hof_by_person: BTreeMap<PersonId, crate::id::FaithId> = BTreeMap::new();
+    for f in &world.faiths {
+        if let Some(h) = f.head_of_faith {
+            hof_by_person.entry(h).or_insert(f.id);
+        }
+    }
+
     let people_len = world.people.len();
-    for idx in 0..people_len {
+    let start_idx = world.first_alive_person.min(people_len);
+    let mut hostages: Vec<(PersonId, TitleId, TownId)> = Vec::new();
+    for idx in start_idx..people_len {
         let pid = PersonId(idx as u32);
-        let (alive, age, cur_role, house) = {
+        let (alive, age, cur_role, house, hostage_of, home_town) = {
             let p = &world.people[idx];
-            (p.alive, p.age, p.role, p.house_id)
+            (
+                p.alive,
+                p.age,
+                p.role,
+                p.house_id,
+                p.is_diplomatic_hostage_of,
+                p.home_town,
+            )
         };
         if !alive {
             continue;
+        }
+        if let Some(cap_r) = hostage_of {
+            hostages.push((pid, cap_r, home_town));
         }
         if age < 16 {
             // Children always hold SocialRole::Child and NEVER tenant labor
             if !matches!(cur_role, SocialRole::Child) {
                 world.people[idx].role = SocialRole::Child;
             }
-            if is_sitting_ruler(world, pid) {
+            if primary_by_holder.contains_key(&pid)
+                || regency_by_person.contains_key(&pid)
+                || hof_by_person.contains_key(&pid)
+            {
                 for prop in &mut world.properties {
                     prop.tenants.retain(|&id| id != pid);
                     prop.apprentices.retain(|&id| id != pid);
@@ -2348,7 +2432,7 @@ pub fn reconcile_all_titles(world: &mut SimWorld) {
             continue;
         }
 
-        if let Some(pt) = primary_title(world, pid) {
+        if let Some(&(_, pt)) = primary_by_holder.get(&pid) {
             if cur_role != (SocialRole::Ruler { primary_title: pt }) {
                 crate::people::promote_to_ruler_or_noble(
                     world,
@@ -2356,26 +2440,42 @@ pub fn reconcile_all_titles(world: &mut SimWorld) {
                     SocialRole::Ruler { primary_title: pt },
                 );
             }
-        } else if let Some(rt) = regency_title(world, pid) {
-            if cur_role != (SocialRole::Ruler { primary_title: rt }) {
-                crate::people::promote_to_ruler_or_noble(
-                    world,
-                    pid,
-                    SocialRole::Ruler { primary_title: rt },
-                );
+        } else if let Some(&rt) = regency_by_person.get(&pid) {
+            // Keep `title.holder` as the sole `SocialRole::Ruler { primary_title }` (`duplicate_title_rulers == 0`);
+            // Regents keep a non-conflicting menial-exempt role (`Clergy` / `LandedNoble`) while tracked in `title.regent`.
+            if matches!(
+                cur_role,
+                SocialRole::Ruler { .. }
+                    | SocialRole::Commoner { .. }
+                    | SocialRole::Burgher { .. }
+                    | SocialRole::ImpoverishedGentry { .. }
+                    | SocialRole::Outcast { .. }
+            ) {
+                ensure_regent_non_conflicting_role(world, pid, rt);
+            } else {
+                for prop in &mut world.properties {
+                    prop.tenants.retain(|&id| id != pid);
+                    prop.apprentices.retain(|&id| id != pid);
+                }
             }
-        } else if let Some(faith_id) = world
-            .faiths
-            .iter()
-            .find(|f| f.head_of_faith == Some(pid))
-            .map(|f| f.id)
-        {
+        } else if let Some(&faith_id) = hof_by_person.get(&pid) {
             let desired = SocialRole::Clergy {
                 faith: faith_id,
                 is_head: true,
             };
             if cur_role != desired {
                 crate::people::promote_to_ruler_or_noble(world, pid, desired);
+            }
+        } else if matches!(
+            cur_role,
+            SocialRole::Outcast {
+                kind: crate::types::OutcastKind::Outlaw
+            }
+        ) {
+            if world.people[idx].home_property.is_some()
+                || !world.people[idx].owned_properties.is_empty()
+            {
+                crate::politics::strip_outlaw_properties(world, pid);
             }
         } else if matches!(cur_role, SocialRole::Ruler { .. }) {
             let has_estate = world.people[idx].owned_properties.iter().any(|&prid| {
@@ -2390,10 +2490,67 @@ pub fn reconcile_all_titles(world: &mut SimWorld) {
                 SocialRole::ImpoverishedGentry { house }
             };
         }
+        let exiled_bt = world.people[idx].exiled_from.or(match world.people[idx].activity {
+            ActivityMode::WildernessExile { banished_from, .. } => Some(banished_from),
+            _ => None,
+        });
+        if let Some(banished_from) = exiled_bt {
+            crate::travel::enforce_exile_integrity_for_person(world, pid, banished_from);
+        }
     }
 
     // 8. Scrub any stale/dead/imprisoned/locked faction leaders or members immediately
     crate::politics::scrub_invalid_faction_members(world);
+
+    // 9. Keep royal Alliances strictly held by living non-Commoner, non-Child sovereigns
+    //    (`commoner_royal_alliances == 0`): downgrade child-monarch alliances to NonAggression
+    //    and drop dissolved/headless alliances cleanly.
+    let mut drop_pacts: Vec<crate::id::PactId> = Vec::new();
+    let mut downgrade_pacts: Vec<crate::id::PactId> = Vec::new();
+    for pact in &world.pacts {
+        if pact.kind != crate::types::PactKind::Alliance {
+            continue;
+        }
+        let check_realm = |rid: TitleId| -> (bool, bool) {
+            let Some(t) = world.title(rid) else {
+                return (false, false);
+            };
+            if t.dissolved_year.is_some() || t.de_facto_liege.is_some() {
+                return (false, false);
+            }
+            let Some(h) = t.holder else {
+                return (false, false);
+            };
+            let Some(p) = world.person(h) else {
+                return (false, false);
+            };
+            if !p.alive {
+                return (false, false);
+            }
+            let role_ok = !matches!(p.role, SocialRole::Commoner { .. } | SocialRole::Child);
+            (true, role_ok)
+        };
+        let (a_alive, a_role_ok) = check_realm(pact.realm_a);
+        let (b_alive, b_role_ok) = check_realm(pact.realm_b);
+        if !a_alive || !b_alive {
+            drop_pacts.push(pact.id);
+        } else if !a_role_ok || !b_role_ok {
+            downgrade_pacts.push(pact.id);
+        }
+    }
+    if !drop_pacts.is_empty() {
+        world.pacts.retain(|p| !drop_pacts.contains(&p.id));
+    }
+    for pid in downgrade_pacts {
+        if let Some(p) = world.pacts.iter_mut().find(|p| p.id == pid) {
+            p.kind = crate::types::PactKind::NonAggression;
+        }
+    }
+
+    // 10. Keep all living diplomatic hostages inside their captor realm (`hostage_outside_captor_realm == 0`)
+    if !hostages.is_empty() {
+        crate::diplomacy::reconcile_diplomatic_hostage_list(world, hostages);
+    }
 }
 
 /// Annual feudal maintenance: people growth/coming-of-age, Tenure Loyalty increments,
@@ -2663,27 +2820,133 @@ pub fn step_year_titles(world: &mut SimWorld) {
         let town_count = towns.len();
         let cap_opt = realm_capital_town(world, realm_id);
 
-        // Update legitimacy & decadence organically
+        // Update legitimacy & decadence organically (no artificial legitimacy floor blocking collapse!)
         let over_domain = domain_baronies(world, holder_id).len().saturating_sub(domain_limit(world, holder_id));
-        let cap_solvent = cap_opt
+        let (cap_solvent, cap_deep_debt) = cap_opt
             .and_then(|cid| world.town(cid))
-            .is_some_and(|tw| tw.debt_total <= tw.treasury.saturating_mul(2).saturating_add(250));
+            .map(|tw| {
+                let solvent = tw.debt_total <= tw.treasury.saturating_mul(2).saturating_add(250);
+                let deep = tw.debt_total > tw.treasury.saturating_add(150);
+                (solvent, deep)
+            })
+            .unwrap_or((false, false));
         let at_war = world.active_wars.iter().any(|w| w.involves(realm_id));
+        let losing_war = world
+            .active_wars
+            .iter()
+            .any(|w| w.involves(realm_id) && w.score_for(realm_id) <= -25);
+        let in_succession_crisis = rt.regent.is_some()
+            || world
+                .person(holder_id)
+                .is_some_and(|p| p.age < 16 || crate::people::is_imprisoned(world, holder_id));
+        let ruler_skill = world
+            .person(holder_id)
+            .map(|p| (p.skills.diplomacy as i16 + p.skills.leadership as i16) / 2)
+            .unwrap_or(30);
+        let avg_unrest: u32 = if towns.is_empty() {
+            0
+        } else {
+            towns
+                .iter()
+                .filter_map(|&tid| world.town(tid).map(|tw| tw.unrest as u32))
+                .sum::<u32>()
+                / (towns.len() as u32)
+        };
+        let distant_towns = cap_opt
+            .and_then(|cid| world.town(cid))
+            .map(|cap_tw| {
+                towns
+                    .iter()
+                    .filter(|&&tid| {
+                        tid != cap_tw.id
+                            && world.town(tid).is_some_and(|tw| {
+                                let d = cap_tw
+                                    .center
+                                    .0
+                                    .abs_diff(tw.center.0)
+                                    .max(cap_tw.center.1.abs_diff(tw.center.1));
+                                (cap_tw.landmass_id != 0
+                                    && tw.landmass_id != 0
+                                    && cap_tw.landmass_id != tw.landmass_id)
+                                    || d > 45
+                            })
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let rebellious_vassals = realm_vassal_titles(world, realm_id)
+            .into_iter()
+            .filter(|&vid| independence_desire(world, vid) >= 40)
+            .count();
+
         if let Some(mt) = world.title_mut(realm_id) {
             let mut leg = mt.legitimacy as i16;
-            if !at_war && cap_solvent {
-                leg += 2;
+            let mut dec = mt.administrative_decadence as i16;
+
+            // Positive governance recovery for stable, well-ruled realms
+            if !at_war && cap_solvent && !in_succession_crisis && avg_unrest < 35 {
+                leg += if ruler_skill >= 45 { 4 } else { 2 };
+            }
+            if over_domain == 0 && cap_solvent && !in_succession_crisis && avg_unrest < 40 {
+                dec -= if ruler_skill >= 45 { 4 } else { 2 };
+            }
+
+            // Crisis & overstretch pressures
+            if over_domain > 0 {
+                dec += (over_domain as i16) * 3;
+                leg -= (over_domain as i16).min(4);
             }
             if !cap_solvent {
-                leg -= 3;
+                leg -= 6;
+                dec += 4;
+            } else if cap_deep_debt {
+                leg -= 2;
+                dec += 2;
             }
-            if over_domain > 0 {
-                mt.administrative_decadence =
-                    mt.administrative_decadence.saturating_add((over_domain as u8) * 3).min(100);
-            } else {
-                mt.administrative_decadence = mt.administrative_decadence.saturating_sub(2);
+            if in_succession_crisis {
+                leg -= 4;
+                dec += 3;
             }
-            mt.legitimacy = leg.clamp(15, 100) as u8;
+            if losing_war {
+                leg -= 5;
+                dec += 3;
+            }
+            if avg_unrest >= 45 {
+                leg -= 4;
+                dec += 3;
+            }
+            if mt.tier == TitleTier::Empire && distant_towns >= 2 {
+                // Vast empires feel administrative friction from distant/overseas provinces
+                let strain = ((distant_towns / 2) as i16).min(4);
+                if ruler_skill < 55 || !cap_solvent || in_succession_crisis {
+                    dec += strain;
+                }
+            }
+            if rebellious_vassals >= 2 {
+                leg -= (rebellious_vassals as i16).min(5);
+                dec += 2;
+            }
+            // High decadence directly erodes imperial legitimacy
+            if dec >= 70 {
+                leg -= 4;
+            }
+
+            mt.administrative_decadence = dec.clamp(0, 100) as u8;
+            mt.legitimacy = leg.clamp(0, 100) as u8;
+        }
+
+        // Emergent Empire Dissolution / Imperial Fracture when an Empire suffers severe crisis
+        if evaluate_empire_dissolution(
+            world,
+            realm_id,
+            holder_id,
+            cap_opt,
+            cap_solvent,
+            in_succession_crisis,
+            rebellious_vassals,
+            distant_towns,
+        ) {
+            continue;
         }
 
         // Organic Barony -> Duchy -> Kingdom promotion
@@ -2907,7 +3170,7 @@ pub fn step_year_titles(world: &mut SimWorld) {
                                             discovered_towns: Vec::new(),
                                         },
                                     };
-                                    world.field_cache_synced_day = None;
+                                    crate::travel::register_field_traveler(world, migrant);
                                 } else {
                                     mp.prev_tile = mp.tile;
                                     mp.tile = cap_center;
@@ -3106,6 +3369,221 @@ pub fn step_year_titles(world: &mut SimWorld) {
     }
 
     reconcile_all_titles(world);
+}
+
+/// Evaluates emergent Empire Dissolution / Imperial Fracture for an independent `TitleTier::Empire`.
+/// Well-ruled empires (low decadence, healthy legitimacy, solvent) NEVER fracture; severely
+/// decaying/overstretched/crisis-ridden empires dissolve organically into successor realms!
+#[allow(clippy::too_many_arguments)]
+fn evaluate_empire_dissolution(
+    world: &mut SimWorld,
+    empire_id: TitleId,
+    holder_id: PersonId,
+    cap_opt: Option<TownId>,
+    cap_solvent: bool,
+    in_succession_crisis: bool,
+    rebellious_vassals: usize,
+    distant_towns: usize,
+) -> bool {
+    let Some((tier, dec, leg, emp_name)) = world
+        .title(empire_id)
+        .filter(|t| t.dissolved_year.is_none() && t.de_facto_liege.is_none())
+        .map(|t| (t.tier, t.administrative_decadence, t.legitimacy, t.name.clone()))
+    else {
+        return false;
+    };
+    if tier != TitleTier::Empire {
+        return false;
+    }
+
+    // Well-ruled empires remain completely stable!
+    if leg >= 45 && dec < 65 {
+        return false;
+    }
+
+    let has_active_dissolution_faction = world.factions.iter().any(|f| {
+        f.active
+            && f.target_realm == empire_id
+            && matches!(
+                f.kind,
+                crate::types::FactionKind::Independence | crate::types::FactionKind::Claimant
+            )
+            && f.discontent >= 65
+    });
+    let severe_collapse = (dec >= 75 && leg <= 25)
+        || (dec >= 85 && leg <= 35)
+        || (leg <= 12 && (dec >= 50 || !cap_solvent || in_succession_crisis))
+        || (dec >= 65
+            && leg <= 30
+            && ((!cap_solvent as usize)
+                + (in_succession_crisis as usize)
+                + usize::from(rebellious_vassals >= 1 || has_active_dissolution_faction)
+                + usize::from(distant_towns >= 2)
+                >= 2));
+    if !severe_collapse {
+        return false;
+    }
+
+    let year = world.clock.year;
+    let all_emp_towns = realm_towns(world, empire_id);
+
+    // 1. Cleanly settle any active wars involving the dissolving imperial title so zero
+    //    dissolved titles ever linger in `world.active_wars`!
+    let emp_wars: Vec<crate::id::WarId> = world
+        .active_wars
+        .iter()
+        .filter(|w| w.involves(empire_id))
+        .map(|w| w.id)
+        .collect();
+    for wid in emp_wars {
+        crate::war::end_war(world, wid, crate::types::WarOutcome::WhitePeace);
+    }
+
+    // 2. Dissolve the Imperial crown itself
+    if let Some(et) = world.title_mut(empire_id) {
+        et.dissolved_year = Some(year);
+        et.de_facto_liege = None;
+        et.vassal_contract = None;
+        et.regent = None;
+        et.de_jure_cemented = false;
+        et.golden_age_years = 0;
+    }
+
+    // 3. Clear imperial fealty locks & rebellion lockdowns for the dissolved empire's towns
+    //    so successor independence never trips `illegal_town_independence`!
+    for &tid in &all_emp_towns {
+        world.town_locks.crushed_rebellion_until.remove(&tid);
+    }
+    world
+        .town_locks
+        .town_fealty_lock_until
+        .retain(|&(_, lid), _| lid != empire_id);
+    world
+        .pacts
+        .retain(|p| p.realm_a != empire_id && p.realm_b != empire_id);
+    for fac in &mut world.factions {
+        if fac.target_realm == empire_id {
+            fac.active = false;
+        }
+    }
+
+    // 4. Release all direct subordinate Kingdoms, Duchies & Baronies from the dissolved Empire
+    let direct_subs: Vec<TitleId> = world
+        .titles
+        .iter()
+        .filter(|t| t.dissolved_year.is_none() && t.de_facto_liege == Some(empire_id))
+        .map(|t| t.id)
+        .collect();
+
+    let mut distinct_successors = 0usize;
+    let mut emperor_direct_subs: Vec<TitleId> = Vec::new();
+    for sub_id in direct_subs {
+        let sub_holder = world.title(sub_id).and_then(|t| t.holder);
+        if let Some(st) = world.title_mut(sub_id) {
+            st.de_facto_liege = None;
+            st.vassal_contract = None;
+            if st.de_jure_liege == Some(empire_id) {
+                st.de_jure_liege = None;
+            }
+        }
+        if sub_holder == Some(holder_id) {
+            emperor_direct_subs.push(sub_id);
+        } else {
+            distinct_successors += 1;
+        }
+    }
+    // Also clear any lingering De Jure links pointing to the dissolved Empire
+    for t in &mut world.titles {
+        if t.de_jure_liege == Some(empire_id) {
+            t.de_jure_liege = None;
+        }
+    }
+
+    // 5. Break off distant/provincial crown holdings held directly by the fallen Emperor
+    //    so even a centralized empire without vassals genuinely fractures into successor states!
+    let cap_center = cap_opt.and_then(|cid| world.town(cid).map(|tw| tw.center));
+    let mut non_cap_subs: Vec<(u16, TitleId)> = emperor_direct_subs
+        .into_iter()
+        .filter(|&sid| {
+            let sub_towns = subordinate_towns(world, sid);
+            cap_opt.is_none_or(|cid| !sub_towns.contains(&cid))
+        })
+        .map(|sid| {
+            let d = realm_capital_town(world, sid)
+                .and_then(|tid| world.town(tid).map(|tw| tw.center))
+                .zip(cap_center)
+                .map(|(a, b)| a.0.abs_diff(b.0).max(a.1.abs_diff(b.1)))
+                .unwrap_or(50);
+            (d, sid)
+        })
+        .collect();
+    // Farthest provinces break away first
+    non_cap_subs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+
+    let target_breakaways = if distinct_successors >= 2 {
+        non_cap_subs.len() / 2
+    } else {
+        non_cap_subs.len().saturating_sub(if non_cap_subs.len() >= 3 { 1 } else { 0 })
+    };
+    for (_, break_tid) in non_cap_subs.into_iter().take(target_breakaways) {
+        let b_town = realm_capital_town(world, break_tid)
+            .or_else(|| world.title(break_tid).and_then(|t| t.town_id));
+        let local_leader = pick_loyal_recipient(world, holder_id, break_tid, b_town).or_else(|| {
+            b_town.and_then(|tid| {
+                world.town(tid).and_then(|tw| {
+                    tw.residents.iter().copied().find(|&pid| {
+                        pid != holder_id
+                            && !is_sitting_ruler(world, pid)
+                            && world.person(pid).is_some_and(|p| {
+                                p.alive && p.age >= 16 && !crate::people::is_imprisoned(world, pid)
+                            })
+                    })
+                })
+            })
+        });
+        if let Some(new_lord) = local_leader {
+            if grant_title(world, break_tid, new_lord).is_ok() {
+                // Also transfer any subordinate baronies inside this breaking-away Duchy/Kingdom
+                // that were still held by the fallen Emperor so there is no awkward cross-ownership
+                let inner_baronies: Vec<TitleId> = world
+                    .titles
+                    .iter()
+                    .filter(|t| {
+                        t.dissolved_year.is_none()
+                            && t.id != break_tid
+                            && t.holder == Some(holder_id)
+                            && title_is_under_or_eq(world, t.id, break_tid)
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                for ib in inner_baronies {
+                    let _ = grant_title(world, ib, new_lord);
+                }
+                distinct_successors += 1;
+            }
+        }
+    }
+
+    reconcile_all_titles(world);
+
+    let tile = cap_opt.and_then(|cid| world.town(cid).map(|tw| tw.center));
+    crate::chronicle::log_chronicle(
+        world,
+        ChronicleCategory::Politics,
+        true,
+        format!("The {} fractured and dissolved!", emp_name),
+        format!(
+            "Sustained decadence ({}%), collapsed legitimacy ({}%), and provincial defiance broke the imperial crown into {} successor realms.",
+            dec,
+            leg,
+            distinct_successors.saturating_add(1)
+        ),
+        cap_opt,
+        tile,
+        vec![holder_id],
+        None,
+    );
+    true
 }
 
 /// Organic AI Domain Limit grants, De Jure Duchy creation, and Vassal Kingdom creation.

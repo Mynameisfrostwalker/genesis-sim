@@ -425,8 +425,11 @@ pub fn step_day_economy(world: &mut SimWorld) {
         let mut log_bread_riot = false;
         let day_in_season = world.clock.day_in_season;
         let cur_year = world.clock.year;
+        let global_weather = world.climate.global_weather;
 
         if let Some(town) = world.town_mut(tid) {
+            let in_blizzard = town.weather == crate::types::WeatherKind::Blizzard
+                || global_weather == crate::types::WeatherKind::Blizzard;
             // 1. Daily Resource Extraction (paused outside walls during hard siege!)
             if !under_siege {
                 if has_fishing {
@@ -449,16 +452,18 @@ pub fn step_day_economy(world: &mut SimWorld) {
                             town.stockpiles[GoodKind::Grain as usize].saturating_add(forage);
                     }
                 }
-                let timber_base = if tile.forest_density >= 35 || has_reg_timber {
-                    3 + (pop / 28).min(4)
-                } else {
-                    1 + (pop / 35).min(2)
-                };
-                let fw_cut = timber_base + 1 + (pop / 16).min(6);
-                town.stockpiles[GoodKind::Timber as usize] =
-                    town.stockpiles[GoodKind::Timber as usize].saturating_add(timber_base);
-                town.stockpiles[GoodKind::Firewood as usize] =
-                    town.stockpiles[GoodKind::Firewood as usize].saturating_add(fw_cut);
+                if !in_blizzard {
+                    let timber_base = if tile.forest_density >= 35 || has_reg_timber {
+                        3 + (pop / 28).min(4)
+                    } else {
+                        1 + (pop / 35).min(2)
+                    };
+                    let fw_cut = timber_base + 1 + (pop / 16).min(6);
+                    town.stockpiles[GoodKind::Timber as usize] =
+                        town.stockpiles[GoodKind::Timber as usize].saturating_add(timber_base);
+                    town.stockpiles[GoodKind::Firewood as usize] =
+                        town.stockpiles[GoodKind::Firewood as usize].saturating_add(fw_cut);
+                }
 
                 if has_reg_stone || tile.ore_richness >= 40 {
                     town.stockpiles[GoodKind::Stone as usize] =

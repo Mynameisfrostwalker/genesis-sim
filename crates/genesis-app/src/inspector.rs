@@ -1397,6 +1397,16 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
                         select_person = Some(holder_id);
                     }
                 });
+                if let Some(reg) = &barony.regent {
+                    if reg.regent_id != holder_id {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Regent:").color(theme::WARN_AMBER).strong().size(11.5));
+                            if ui.link(RichText::new(app.world.full_name(reg.regent_id)).size(11.5)).clicked() {
+                                select_person = Some(reg.regent_id);
+                            }
+                        });
+                    }
+                }
                 // Authoritative Heir from TitleGraph succession law (Primogeniture/Elective/Tanistry/Partition!)
                 let heir_opt = titles::choose_heir(&app.world, barony_id, Some(holder_id));
                 if let Some(heir_id) = heir_opt {
@@ -2571,6 +2581,12 @@ fn draw_char_sheet(
     let mut jump_tile: Option<(u16, u16)> = None;
     let mut toggle_pin: Option<WatchPin> = None;
 
+    if person.is_diplomatic_hostage_of.is_some() {
+        theme::section_card(ui, |ui| {
+            draw_diplomatic_hostage_status(app, ui, person, &mut jump_town);
+        });
+    }
+
     // 1. Ambition & Mastery (single canonical Ambition block with progress bar!)
     theme::section_card(ui, |ui| {
         if let Some(amb) = &person.ambition {
@@ -3002,6 +3018,7 @@ fn draw_life_path_card(
 
 fn draw_char_details(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
     let mut jump_person: Option<PersonId> = None;
+    let mut jump_town: Option<TownId> = None;
     let mut jump_tile: Option<(u16, u16)> = None;
 
     // 0. Status + Live Physical & Social Needs
@@ -3064,10 +3081,7 @@ fn draw_char_details(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
                 });
             }
         }
-        if let Some(hostage_of) = person.is_diplomatic_hostage_of {
-            let rnm = app.world.title(hostage_of).map(|t| t.name.as_str()).unwrap_or("Realm");
-            ui.label(RichText::new(format!("Diplomatic Hostage of {}", rnm)).color(theme::WARN_AMBER).size(11.5));
-        }
+        draw_diplomatic_hostage_status(app, ui, person, &mut jump_town);
         if !person.children.is_empty() {
             ui.label(RichText::new("Children:").color(theme::TEXT_MUTED).size(11.5));
             ui.horizontal_wrapped(|ui| {
@@ -3180,10 +3194,11 @@ fn draw_char_details(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
         }
     });
 
-    if let Some(pid) = jump_person {
+    if let Some(tid) = jump_town {
+        app.select_town(tid, true);
+    } else if let Some(pid) = jump_person {
         app.select_person(pid, false);
-    }
-    if let Some(tile) = jump_tile {
+    } else if let Some(tile) = jump_tile {
         app.focus_tile(tile, Some(2.0));
     }
 }
@@ -3306,14 +3321,74 @@ fn draw_bipolar_bar(ui: &mut egui::Ui, left_neg: &str, right_pos: &str, val: i8)
     ui.add_space(3.0);
 }
 
+/// Renders a person's title badge, returning "Regent" instead of the sovereign ruler title
+/// when the person governs `title_id` as a Regent rather than holding it directly.
+pub fn displayed_person_title(
+    world: &genesis_sim::SimWorld,
+    person_id: PersonId,
+    title_id: genesis_sim::TitleId,
+) -> String {
+    if world.title(title_id).is_some_and(|t| {
+        t.holder != Some(person_id)
+            && t.regent
+                .as_ref()
+                .is_some_and(|r| r.regent_id == person_id)
+    }) {
+        return "Regent".to_string();
+    }
+    titles::displayed_ruler_title(world, title_id).to_string()
+}
+
+fn draw_diplomatic_hostage_status(
+    app: &GenesisApp,
+    ui: &mut egui::Ui,
+    person: &Person,
+    jump_town: &mut Option<TownId>,
+) {
+    let Some(hostage_of) = person.is_diplomatic_hostage_of else {
+        return;
+    };
+    let captor_title = app.world.title(hostage_of);
+    let rnm = captor_title.map(|t| t.name.as_str()).unwrap_or("Realm");
+    ui.label(
+        RichText::new(format!("Diplomatic Hostage of {}", rnm))
+            .color(theme::WARN_AMBER)
+            .strong()
+            .size(11.5),
+    );
+    if let Some(cap_town) = captor_title
+        .and_then(|t| t.capital_town.or(t.town_id))
+        .and_then(|tid| app.world.town(tid))
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Held at:").color(theme::TEXT_MUTED).size(11.0));
+            if ui
+                .link(
+                    RichText::new(format!(
+                        "{} ({}, {})",
+                        cap_town.name, cap_town.center.0, cap_town.center.1
+                    ))
+                    .size(11.0),
+                )
+                .clicked()
+            {
+                *jump_town = Some(cap_town.id);
+            }
+        });
+    }
+}
+
 pub fn format_social_role(world: &genesis_sim::SimWorld, person: &Person) -> String {
     if let Some(primary) = titles::primary_title(world, person.id) {
-        return titles::displayed_ruler_title(world, primary).to_string();
+        return displayed_person_title(world, person.id, primary);
+    }
+    if titles::is_active_regent(world, person.id) {
+        return "Regent".to_string();
     }
     match person.role {
         SocialRole::Child => "Child".to_string(),
         SocialRole::Ruler { primary_title } => {
-            titles::displayed_ruler_title(world, primary_title).to_string()
+            displayed_person_title(world, person.id, primary_title)
         }
         SocialRole::Clergy { is_head, .. } => {
             if is_head {

@@ -171,7 +171,19 @@ pub fn step_day_demography(world: &mut SimWorld) {
             && crate::climate::town_holds_artifact(world, tid, ArtifactKind::HeartOfTheHearthStone);
 
         let pop = res_count as u32;
-        let (starving, cold_no_wood, under_siege, crowded, has_hollow_oak, has_hospitals) = {
+        let (
+            total_food,
+            starving,
+            cold_no_wood,
+            severe_cold,
+            has_winter_clothes,
+            water_scarce,
+            in_drought,
+            under_siege,
+            crowded,
+            has_hollow_oak,
+            has_hospitals,
+        ) = {
             let t = &world.towns[t_idx];
             let total_food = t.granary_food
                 + t.stockpiles[GoodKind::Grain as usize]
@@ -181,12 +193,24 @@ pub fn step_day_demography(world: &mut SimWorld) {
                 .mythic_site
                 .and_then(|sid| world.mythic_sites.get(sid.index()))
                 .is_some_and(|s| s.kind == SiteKind::HollowOak);
+            let drought = t.weather == crate::types::WeatherKind::DroughtHeat
+                || world.climate.global_weather == crate::types::WeatherKind::DroughtHeat;
+            let blizzard = t.weather == crate::types::WeatherKind::Blizzard
+                || world.climate.global_weather == crate::types::WeatherKind::Blizzard;
+            let clothes = t.stockpiles[GoodKind::Cloth as usize] > 0
+                || t.stockpiles[GoodKind::Wool as usize] > 0;
+            let siege = t.under_siege.is_some();
             (
+                total_food,
                 total_food == 0,
                 season == Season::Winter
                     && t.stockpiles[GoodKind::Firewood as usize] == 0
                     && !hearth_shield,
-                t.under_siege.is_some(),
+                blizzard,
+                clothes,
+                (drought && !has_well) || (siege && !has_well),
+                drought,
+                siege,
                 pop > ((cap as u32) * 115) / 100,
                 has_oak,
                 t.known_techs.contains(&TechId::PublicHospitals),
@@ -208,18 +232,42 @@ pub fn step_day_demography(world: &mut SimWorld) {
                 continue;
             }
 
-            if starving {
+            // Real dehydration path during severe drought / no-well / extreme thirst
+            // Note: each resident is ticked once every 4 days (1/4 daily slice), so damage reflects 4 days of exposure!
+            if water_scarce {
+                let thirst_drop = if in_drought { 20 } else { 14 };
+                p.thirst = p.thirst.saturating_sub(thirst_drop);
+            } else if !starving {
+                p.thirst = p.thirst.saturating_add(16).min(100);
+            }
+            if p.thirst <= 15 {
+                let dehyd_dmg = if p.thirst == 0 { 16 } else { 10 };
+                p.health = p.health.saturating_sub(dehyd_dmg);
+                if p.health == 0 {
+                    town_deaths += 1;
+                    deaths.push((pid, DeathCause::Dehydration));
+                    continue;
+                }
+            }
+
+            let acute_starving = starving || (p.hunger <= 5 && total_food <= pop);
+            if acute_starving {
                 p.hunger = p.hunger.saturating_sub(14);
-                // Sustained famine genuinely starves the weak/elderly (~1.5-2 seasons of 0 food),
-                // while keeping a 5-survivor wild-foraging floor on unbesieged camps.
+                // Sustained famine genuinely starves villagers (1/4 daily slice = 4 full days of famine per tick),
+                // while keeping a 5-survivor wild-foraging floor on unbesieged camps unless already in acute hunger=0.
                 let dmg = if under_siege {
-                    8
+                    12
+                } else if p.hunger == 0 {
+                    15
                 } else if p.hunger <= 20 || p.age >= 55 {
-                    6
+                    10
                 } else {
-                    4
+                    6
                 };
-                let floor = if !under_siege && res_count.saturating_sub(town_deaths) <= 5 {
+                let floor = if !under_siege
+                    && p.hunger > 0
+                    && res_count.saturating_sub(town_deaths) <= 5
+                {
                     18
                 } else {
                     0
@@ -232,16 +280,41 @@ pub fn step_day_demography(world: &mut SimWorld) {
                         if under_siege {
                             DeathCause::SiegeStarvation
                         } else {
-                            DeathCause::ChildbirthOrFever
+                            DeathCause::Starvation
                         },
                     ));
                 }
             } else {
                 p.hunger = p.hunger.saturating_add(14).min(100);
-                p.thirst = p.thirst.saturating_add(16).min(100);
-                if cold_no_wood {
-                    let floor = if !under_siege && p.age < 60 { 25 } else { 0 };
-                    p.health = p.health.saturating_sub(2).max(floor);
+                let unsheltered = p.home_property.is_none();
+                let severe_blizzard_exposed = season == Season::Winter
+                    && severe_cold
+                    && !hearth_shield
+                    && unsheltered
+                    && !has_winter_clothes;
+                if cold_no_wood || severe_blizzard_exposed {
+                    // Healthy adults exposed to severe winter cold without shelter/fuel/winter clothing
+                    // can genuinely die of WinterExposure (1/4 daily slice = 4 full days of exposure per tick!).
+                    let unprotected = unsheltered || !has_winter_clothes;
+                    let mut cold_dmg: u8 = if severe_cold {
+                        if unsheltered && !has_winter_clothes {
+                            20
+                        } else if unprotected {
+                            15
+                        } else {
+                            8
+                        }
+                    } else if unsheltered && !has_winter_clothes {
+                        12
+                    } else if unprotected {
+                        8
+                    } else {
+                        4
+                    };
+                    if p.age >= 60 || p.age < 8 {
+                        cold_dmg = cold_dmg.saturating_add(4);
+                    }
+                    p.health = p.health.saturating_sub(cold_dmg);
                     if p.health == 0 {
                         town_deaths += 1;
                         deaths.push((pid, DeathCause::WinterExposure));
@@ -250,7 +323,7 @@ pub fn step_day_demography(world: &mut SimWorld) {
                     if p.health > 65 {
                         p.health = p.health.saturating_sub(1);
                     }
-                } else {
+                } else if !water_scarce && p.thirst > 15 {
                     let heal = 3
                         + if has_apothecary { 2 } else { 0 }
                         + if has_well { 1 } else { 0 }
@@ -355,27 +428,51 @@ pub fn step_year_demography(world: &mut SimWorld) {
 }
 
 fn transition_youth_to_adult(world: &mut SimWorld, pid: PersonId) {
-    let Some((home_town, house_id, father, mother, guardian_opt, occupied_locked)) =
-        world.person(pid).map(|p| {
-            (
-                p.home_town,
-                p.house_id,
-                p.father,
-                p.mother,
-                p.guardian,
-                p.occupation_locked,
-            )
-        })
-    else {
+    let Some((
+        home_town,
+        house_id,
+        father,
+        mother,
+        guardian_opt,
+        occupied_locked,
+        is_hostage,
+        person_faith,
+        zeal_axis,
+        is_zealous,
+        is_cynical,
+        scholarship,
+    )) = world.person(pid).map(|p| {
+        (
+            p.home_town,
+            p.house_id,
+            p.father,
+            p.mother,
+            p.guardian,
+            p.occupation_locked,
+            p.is_diplomatic_hostage_of.is_some(),
+            p.faith_id,
+            p.mind.zealous_vs_cynical,
+            p.traits.contains(&crate::types::Trait::Zealous),
+            p.traits.contains(&crate::types::Trait::Cynical),
+            p.skills.scholarship,
+        )
+    }) else {
         return;
     };
 
-    // Release guardian/ward link
-    if let Some(g) = guardian_opt {
+    // Release diplomatic hostage (returning them cleanly to their home realm!) or normal guardian/ward link
+    if is_hostage {
+        crate::people::release_diplomatic_hostage(world, pid);
+    } else if let Some(g) = guardian_opt {
         if let Some(gp) = world.person_mut(g) {
             gp.wards.retain(|&w| w != pid);
         }
+        if let Some(p) = world.person_mut(pid) {
+            p.guardian = None;
+        }
     }
+    // Refresh home_town in case a released diplomatic hostage returned home!
+    let home_town = world.person(pid).map(|p| p.home_town).unwrap_or(home_town);
 
     // If this youth already holds an active title, ensure Ruler role; otherwise inherit social stratum
     let new_role = if let Some(primary) = crate::titles::primary_title(world, pid) {
@@ -392,22 +489,109 @@ fn transition_youth_to_adult(world: &mut SimWorld, pid: PersonId) {
         let town_stats = world.town(home_town).map(|t| {
             let mut adults = 0usize;
             let mut nobles = 0usize;
+            let mut clergy = 0usize;
             for &rid in &t.residents {
                 if let Some(rp) = world.person(rid) {
                     if rp.alive && rp.age >= 16 {
                         adults += 1;
                         if matches!(rp.role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. }) {
                             nobles += 1;
+                        } else if matches!(rp.role, SocialRole::Clergy { .. }) {
+                            clergy += 1;
                         }
                     }
                 }
             }
-            (adults, nobles)
+            let temple_tiers: u32 = t
+                .buildings
+                .iter()
+                .filter_map(|bid| world.buildings.get(bid.index()))
+                .filter(|b| b.kind == BuildingKind::Temple && b.condition > 0)
+                .map(|b| b.tier.max(1) as u32)
+                .sum();
+            (
+                adults,
+                nobles,
+                clergy,
+                t.faith_id,
+                temple_tiers,
+                t.founding_origin == FoundingOrigin::MonasticShrine,
+                t.power_blocs.clergy,
+            )
         });
         let can_be_landed_noble = ruler_parent
-            && town_stats.is_none_or(|(adults, nobles)| nobles < 5 && nobles * 5 <= adults.max(5));
+            && town_stats.is_none_or(|(adults, nobles, _, _, _, _, _)| {
+                nobles < 5 && nobles * 5 <= adults.max(5)
+            });
+
+        // Organic Clergy recruitment weighted by town faith, shrines/temples/monasteries, MonasticShrine origin & piety
+        let recruit_clergy_faith = if !can_be_landed_noble {
+            town_stats.and_then(
+                |(adults, _, clergy, t_faith, temple_tiers, is_monastic, clergy_bloc)| {
+                    let faith = t_faith.or(person_faith)?;
+                    let max_clergy = if is_monastic {
+                        ((adults * 45) / 100).max(4)
+                    } else {
+                        ((adults * 18) / 100).max(2 + (temple_tiers as usize) * 2)
+                    };
+                    if clergy >= max_clergy {
+                        return None;
+                    }
+                    let mut pct: i32 = if is_monastic {
+                        32
+                    } else if temple_tiers > 0 {
+                        10 + (temple_tiers.min(4) as i32) * 4
+                    } else if clergy < 2 {
+                        5
+                    } else {
+                        2
+                    };
+                    if clergy == 0 && (temple_tiers > 0 || is_monastic) {
+                        pct += 22;
+                    }
+                    if clergy_bloc >= 50 {
+                        pct += 12;
+                    } else if clergy_bloc >= 35 {
+                        pct += 6;
+                    }
+                    if is_zealous {
+                        pct += 12;
+                    }
+                    if is_cynical {
+                        pct -= 12;
+                    }
+                    if zeal_axis >= 25 {
+                        pct += 8;
+                    } else if zeal_axis <= -25 {
+                        pct -= 6;
+                    }
+                    if scholarship >= 25 {
+                        pct += 5;
+                    }
+                    let chance = pct.clamp(0, 65) as u32;
+                    if chance > 0 && world.rng.gen_range_u32(0, 100) < chance {
+                        Some(faith)
+                    } else {
+                        None
+                    }
+                },
+            )
+        } else {
+            None
+        };
+
         if can_be_landed_noble {
             SocialRole::LandedNoble { house: house_id }
+        } else if let Some(faith) = recruit_clergy_faith {
+            if let Some(p) = world.person_mut(pid) {
+                if p.faith_id.is_none() {
+                    p.faith_id = Some(faith);
+                }
+            }
+            SocialRole::Clergy {
+                faith,
+                is_head: false,
+            }
         } else {
             let has_fishing = world
                 .town(home_town)
@@ -982,7 +1166,13 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
             return None;
         }
         let tile = world.tile(r.tile.0, r.tile.1);
-        if !tile.terrain.is_habitable() || tile.building.is_some() {
+        let live_building_blocking = tile.building.is_some_and(|bid| {
+            world
+                .buildings
+                .get(bid.index())
+                .is_some_and(|b| b.condition > 0 && world.town(b.town_id).is_some_and(|t| t.alive))
+        });
+        if !tile.terrain.is_habitable() || live_building_blocking {
             return None;
         }
         let far_enough = world.towns.iter().filter(|t| t.alive).all(|t| {
@@ -992,7 +1182,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
         });
         if far_enough { Some((ri, r.tile)) } else { None }
     }) {
-        chosen_site = Some((r_tile, FoundingOrigin::OvercrowdedColony, true));
+        chosen_site = Some((r_tile, FoundingOrigin::ResettledRuin, false));
         resettling_ruin_idx = Some(r_idx);
     }
 
@@ -1043,7 +1233,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
         }
     }
 
-    let Some((new_center, founding_origin, used_charted_site)) = chosen_site else {
+    let Some((new_center, founding_origin, _used_charted_site)) = chosen_site else {
         return;
     };
 
@@ -1277,6 +1467,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
         colonial_charter_vassal: false,
         food_price_bp: 100,
         dynamic_wage_bp: 100,
+        buildings_rev: 0,
         senate_last_vote: None,
     };
     world.towns.push(town);
@@ -1382,6 +1573,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
     world.tile_mut(new_center.0, new_center.1).building = Some(camp_bid);
     if let Some(nt) = world.town_mut(new_tid) {
         nt.buildings.push(camp_bid);
+        nt.buildings_rev = nt.buildings_rev.wrapping_add(1);
         nt.stage = SettlementStage::from_pop(nt.residents.len());
     }
     // Monastery settlements immediately erect a starter Wayside Shrine beside the hearth!
@@ -1420,6 +1612,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
             world.tile_mut(st.0, st.1).building = Some(s_bid);
             if let Some(nt) = world.town_mut(new_tid) {
                 nt.buildings.push(s_bid);
+                nt.buildings_rev = nt.buildings_rev.wrapping_add(1);
             }
         }
     }
@@ -1461,7 +1654,7 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
     crate::topology::invalidate_and_rebuild_incremental(world);
     crate::titles::reconcile_all_titles(world);
 
-    if !has_ocean || used_charted_site {
+    if !has_ocean {
         world.counters.inland_colonies_founded =
             world.counters.inland_colonies_founded.saturating_add(1);
     }
@@ -1482,10 +1675,11 @@ fn try_dispatch_overcrowded_colony(world: &mut SimWorld, parent_id: TownId) {
             let rtile = r.tile;
             world.tile_mut(rtile.0, rtile.1).ruin = None;
 
-            if bgold > 0 {
-                crate::economy::mint_gold_to_town(world, new_tid, bgold);
-            }
+            // Conserved gold transfer from ruin.buried_gold -> new town treasury (never double-mint!)
             if let Some(nt) = world.town_mut(new_tid) {
+                if bgold > 0 {
+                    nt.treasury = nt.treasury.saturating_add(bgold);
+                }
                 nt.stockpiles[GoodKind::Stone as usize] =
                     nt.stockpiles[GoodKind::Stone as usize].saturating_add(bstone);
                 for &tech in &btechs {

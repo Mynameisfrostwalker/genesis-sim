@@ -5,7 +5,7 @@
 use crate::types::{SaveError, WorldPreset};
 use crate::world::SimWorld;
 
-pub const SAVE_VERSION: u32 = 1;
+pub const SAVE_VERSION: u32 = 2;
 const PORTABLE_PREFIX: &str = "GENESIS1:";
 
 /// Serializes `world` to a lossless deterministic JSON string.

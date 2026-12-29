@@ -15,9 +15,10 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 fn standard_rules() -> WorldRules {
-    let mut rules = WorldRules::default();
-    rules.map_size = WorldSize::Standard;
-    rules
+    WorldRules {
+        map_size: WorldSize::Standard,
+        ..Default::default()
+    }
 }
 
 /// Checks that a UI label is non-empty, capitalized, and has no raw PascalCase concatenation.

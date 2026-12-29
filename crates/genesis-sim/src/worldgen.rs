@@ -121,7 +121,7 @@ pub fn generate_world_with_rules(
     };
 
     let mut world = SimWorld {
-        save_version: 1,
+        save_version: crate::save::SAVE_VERSION,
         first_alive_person: 0,
         first_active_ship: 0,
         first_active_army: 0,
@@ -293,28 +293,47 @@ fn fbm(nx: f32, ny: f32, seed: u64) -> f32 {
 fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
     let w = world.width as f32;
     let h = world.height as f32;
-    let scale_x = w / 160.0;
-    let scale_y = h / 112.0;
-    let scale_r = (scale_x + scale_y) * 0.5;
     let seed_h = world.seed ^ 0x51A7_9001;
     let seed_m = world.seed ^ 0xA3C1_7743;
     let seed_t = world.seed ^ 0xF00D_CAFE;
 
-    // Pre-roll island centers for ShatteredArchipelago:
-    // Small: 22..28, Standard: 26..36, Grand: 34..46 distinct islands!
-    let mut archipelago_islands: Vec<(f32, f32, f32, bool)> = Vec::new();
+    #[inline]
+    fn sample_mtn(nx: f32, ny: f32, seed_t: u64) -> f32 {
+        let warp_x = (fbm(nx + 0.17, ny + 0.63, seed_t) - 0.5) * 0.22;
+        let warp_y = (fbm(nx + 0.71, ny + 0.19, seed_t.wrapping_add(4099)) - 0.5) * 0.22;
+        fbm(
+            (nx + warp_x) * 1.35,
+            (ny + warp_y) * 1.35,
+            seed_t.wrapping_add(9973),
+        )
+    }
+
+    #[inline]
+    fn sample_continent_warp(nx: f32, ny: f32, vx: f32, vy: f32, n: f32, seed_h: u64) -> (f32, f32, f32, f32, f32) {
+        let c_warp_x = (fbm(nx * 1.15 + 0.13, ny * 1.15 + 0.41, seed_h ^ 0x1111) - 0.5) * 26.0
+            + (fbm(nx * 2.4 + 0.52, ny * 2.4 + 0.17, seed_h ^ 0x4444) - 0.5) * 10.0;
+        let c_warp_y = (fbm(nx * 1.15 + 0.67, ny * 1.15 + 0.23, seed_h ^ 0x2222) - 0.5) * 20.0
+            + (fbm(nx * 2.4 + 0.29, ny * 2.4 + 0.73, seed_h ^ 0x5555) - 0.5) * 8.0;
+        let coast_rough = (n - 0.5) * 0.66
+            + (fbm(nx * 2.1 + 0.09, ny * 2.1 + 0.61, seed_h ^ 0x3333) - 0.5) * 0.34;
+        (vx + c_warp_x, vy + c_warp_y, c_warp_x, c_warp_y, coast_rough)
+    }
+
+    // Pre-roll island centers for ShatteredArchipelago scaled cleanly from Small through Titanic
+    // so every preset & map size retains substantial playable landmasses and viable inland cores!
+    // Tuple: (ix, iy, inv_rad_sq, reach_sq, reach, rocky)
+    let mut archipelago_islands: Vec<(f32, f32, f32, f32, f32, bool)> = Vec::new();
     if preset == WorldPreset::ShatteredArchipelago {
-        let (min_isl, max_isl) = match world.rules.map_size {
-            WorldSize::Small => (22u32, 28u32),
-            WorldSize::Standard => (27u32, 36u32),
-            WorldSize::Grand => (34u32, 47u32),
-            WorldSize::Vast => (48u32, 64u32),
-            WorldSize::Colossal => (64u32, 86u32),
-            WorldSize::Titanic => (84u32, 112u32),
+        let (min_isl, max_isl, isl_scale) = match world.rules.map_size {
+            WorldSize::Small => (22u32, 28u32, 0.88f32),
+            WorldSize::Standard => (27u32, 36u32, 1.05f32),
+            WorldSize::Grand => (34u32, 47u32, 1.38f32),
+            WorldSize::Vast => (48u32, 64u32, 2.45f32),
+            WorldSize::Colossal => (64u32, 86u32, 4.35f32),
+            WorldSize::Titanic => (76u32, 102u32, 7.60f32),
         };
         let target_count = world.rng.gen_range_u32(min_isl, max_isl) as usize;
-        // 8 guaranteed well-spaced habitable anchor islands
-        let anchor_zones: [(f32, f32, f32, f32); 8] = [
+        let anchor_zones_8: &[(f32, f32, f32, f32)] = &[
             (0.11, 0.25, 0.14, 0.34),
             (0.36, 0.50, 0.14, 0.34),
             (0.60, 0.74, 0.14, 0.34),
@@ -324,75 +343,196 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
             (0.60, 0.74, 0.62, 0.84),
             (0.80, 0.90, 0.62, 0.84),
         ];
-        for &(x0, x1, y0, y1) in &anchor_zones {
+        let anchor_zones_12: &[(f32, f32, f32, f32)] = &[
+            (0.10, 0.22, 0.12, 0.26),
+            (0.34, 0.46, 0.12, 0.26),
+            (0.56, 0.68, 0.12, 0.26),
+            (0.78, 0.90, 0.12, 0.26),
+            (0.12, 0.24, 0.43, 0.57),
+            (0.35, 0.47, 0.43, 0.57),
+            (0.55, 0.67, 0.43, 0.57),
+            (0.76, 0.88, 0.43, 0.57),
+            (0.10, 0.22, 0.74, 0.88),
+            (0.34, 0.46, 0.74, 0.88),
+            (0.56, 0.68, 0.74, 0.88),
+            (0.78, 0.90, 0.74, 0.88),
+        ];
+        let zones = if matches!(
+            world.rules.map_size,
+            WorldSize::Vast | WorldSize::Colossal | WorldSize::Titanic
+        ) {
+            anchor_zones_12
+        } else {
+            anchor_zones_8
+        };
+        let mut raw_islands: Vec<(f32, f32, f32, bool)> = Vec::with_capacity(target_count);
+        for &(x0, x1, y0, y1) in zones {
             let ix = (x0 + world.rng.gen_f32() * (x1 - x0)) * w;
             let iy = (y0 + world.rng.gen_f32() * (y1 - y0)) * h;
-            let rad = (6.4 + world.rng.gen_f32() * 2.2) * scale_r.clamp(0.85, 1.35);
-            archipelago_islands.push((ix, iy, rad, false));
+            let rad = (7.2 + world.rng.gen_f32() * 2.4) * isl_scale;
+            raw_islands.push((ix, iy, rad, false));
         }
+        let margin = (8.0 * isl_scale.sqrt()).round().clamp(8.0, 32.0) as u32;
+        let sea_gap = 3.8 * isl_scale.sqrt();
+        let max_x_rng = (world.width as u32).saturating_sub(margin).max(margin + 1);
+        let max_y_rng = (world.height as u32).saturating_sub(margin).max(margin + 1);
+        let minor_scale = isl_scale * 0.88;
         let mut attempts = 0;
-        while archipelago_islands.len() < target_count && attempts < 2200 {
+        while raw_islands.len() < target_count && attempts < 2600 {
             attempts += 1;
-            let ix = world.rng.gen_range_u32(8, world.width as u32 - 8) as f32;
-            let iy = world.rng.gen_range_u32(8, world.height as u32 - 8) as f32;
-            let rocky = archipelago_islands.len() % 4 == 3;
+            let ix = world.rng.gen_range_u32(margin, max_x_rng) as f32;
+            let iy = world.rng.gen_range_u32(margin, max_y_rng) as f32;
+            let rocky = raw_islands.len() % 4 == 3;
             let rad = if rocky {
-                (3.0 + world.rng.gen_f32() * 2.1) * scale_r.clamp(0.85, 1.25)
+                (3.2 + world.rng.gen_f32() * 2.1) * minor_scale
             } else {
-                (4.2 + world.rng.gen_f32() * 3.3) * scale_r.clamp(0.85, 1.30)
+                (4.6 + world.rng.gen_f32() * 3.4) * minor_scale
             };
-            let ok = archipelago_islands.iter().all(|&(ox, oy, orad, _)| {
-                let d = ((ix - ox).powi(2) + (iy - oy).powi(2)).sqrt();
-                d >= rad + orad + 3.8
+            let ok = raw_islands.iter().all(|&(ox, oy, orad, _)| {
+                let min_d = rad + orad + sea_gap;
+                (ix - ox).powi(2) + (iy - oy).powi(2) >= min_d * min_d
             });
             if ok {
-                archipelago_islands.push((ix, iy, rad, rocky));
+                raw_islands.push((ix, iy, rad, rocky));
             }
+        }
+        for (ix, iy, rad, rocky) in raw_islands {
+            let reach = rad * 1.04 + 2.0;
+            archipelago_islands.push((ix, iy, 1.0 / (rad * rad), reach * reach, reach, rocky));
         }
     }
 
+    let mut row_islands: Vec<(f32, f32, f32, f32, bool)> = Vec::new();
     for y in 0..world.height {
+        let fy = y as f32;
+        let ny = fy / h; // 0..1
+        let vy = ny * 112.0;
+        let y_edge = y.min(world.height - 1 - y);
+        if y_edge < 3 {
+            for x in 0..world.width {
+                let tile = world.tile_mut(x, y);
+                tile.terrain = TerrainKind::DeepOcean;
+                tile.elevation = 10;
+            }
+            continue;
+        }
+
+        if preset == WorldPreset::ShatteredArchipelago {
+            row_islands.clear();
+            for &(ix, iy, inv_rad_sq, reach_sq, reach, rocky) in &archipelago_islands {
+                let dy = (fy - iy).abs();
+                if dy <= reach {
+                    row_islands.push((ix, dy * dy, inv_rad_sq, reach_sq, rocky));
+                }
+            }
+        }
+
         for x in 0..world.width {
-            let fx = x as f32;
-            let fy = y as f32;
-            let nx = fx / w; // 0..1
-            let ny = fy / h; // 0..1
-            // Normalized virtual coordinates in 160x112 space for clean shape math
-            let vx = nx * 160.0;
-            let vy = ny * 112.0;
-
-            let n = fbm(nx, ny, seed_h);
-            let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
-            let detail = smooth_noise(vx * 0.14, vy * 0.14, seed_t);
-            // Tectonic domain-warped continent coordinates (organic peninsulas, bays & asymmetric coasts!)
-            let c_warp_x = (fbm(nx * 1.15 + 0.13, ny * 1.15 + 0.41, seed_h ^ 0x1111) - 0.5) * 26.0
-                + (fbm(nx * 2.4 + 0.52, ny * 2.4 + 0.17, seed_h ^ 0x4444) - 0.5) * 10.0;
-            let c_warp_y = (fbm(nx * 1.15 + 0.67, ny * 1.15 + 0.23, seed_h ^ 0x2222) - 0.5) * 20.0
-                + (fbm(nx * 2.4 + 0.29, ny * 2.4 + 0.73, seed_h ^ 0x5555) - 0.5) * 8.0;
-            let wx = vx + c_warp_x;
-            let wy = vy + c_warp_y;
-            let coast_rough = (n - 0.5) * 0.66
-                + (fbm(nx * 2.1 + 0.09, ny * 2.1 + 0.61, seed_h ^ 0x3333) - 0.5) * 0.34;
-            // Domain-warped multi-octave fbm mountain massifs (~7-12% of land, zero grid spiderwebs!)
-            let warp_x = (fbm(nx + 0.17, ny + 0.63, seed_t) - 0.5) * 0.22;
-            let warp_y = (fbm(nx + 0.71, ny + 0.19, seed_t.wrapping_add(4099)) - 0.5) * 0.22;
-            let mtn = fbm(
-                (nx + warp_x) * 1.35,
-                (ny + warp_y) * 1.35,
-                seed_t.wrapping_add(9973),
-            );
-
-            // Mandatory navigable ocean frame (3 tiles on border)
-            let edge_margin = (x.min(world.width - 1 - x)).min(y.min(world.height - 1 - y));
-            if edge_margin < 3 {
-                world.tile_mut(x, y).terrain = TerrainKind::DeepOcean;
-                world.tile_mut(x, y).elevation = 10;
+            // Mandatory navigable ocean frame (3 tiles on border) — checked before any noise evaluations!
+            let x_edge = x.min(world.width - 1 - x);
+            if x_edge < 3 {
+                let tile = world.tile_mut(x, y);
+                tile.terrain = TerrainKind::DeepOcean;
+                tile.elevation = 10;
                 continue;
             }
 
-            let terrain = match preset {
+            let fx = x as f32;
+            let nx = fx / w; // 0..1
+            let vx = nx * 160.0;
+
+            let (terrain, n_elev) = match preset {
+                WorldPreset::ShatteredArchipelago => {
+                    // Fast spatial pre-reject: skip all fbm calls on open-ocean tiles outside island reaches!
+                    let mut in_any_reach = false;
+                    for &(ix, dy_sq, _, reach_sq, _) in &row_islands {
+                        let dx = fx - ix;
+                        if dx * dx + dy_sq <= reach_sq {
+                            in_any_reach = true;
+                            break;
+                        }
+                    }
+                    if !in_any_reach {
+                        let tile = world.tile_mut(x, y);
+                        tile.terrain = TerrainKind::DeepOcean;
+                        tile.elevation = 14;
+                        continue;
+                    }
+                    let n = fbm(nx, ny, seed_h);
+                    let mut best_val = -1.0f32;
+                    let mut is_rocky = false;
+                    for &(ix, dy_sq, inv_rad_sq, reach_sq, rocky) in &row_islands {
+                        let dx = fx - ix;
+                        let d2 = dx * dx + dy_sq;
+                        if d2 <= reach_sq {
+                            let v = 1.0 - d2 * inv_rad_sq + (n - 0.5) * 0.34;
+                            if v > best_val {
+                                best_val = v;
+                                is_rocky = rocky;
+                            }
+                        }
+                    }
+                    let t = if best_val <= 0.14 {
+                        TerrainKind::DeepOcean
+                    } else if is_rocky {
+                        if best_val > 0.72 {
+                            TerrainKind::Mountain
+                        } else if best_val > 0.36 {
+                            TerrainKind::Hills
+                        } else {
+                            TerrainKind::Plains
+                        }
+                    } else {
+                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
+                        let detail = smooth_noise(vx * 0.14, vy * 0.14, seed_t);
+                        if best_val > 0.76 && detail > 0.65 {
+                            TerrainKind::Hills
+                        } else if moist > 0.76 {
+                            TerrainKind::DenseDeepwoods
+                        } else if moist > 0.58 {
+                            TerrainKind::Forest
+                        } else {
+                            TerrainKind::Plains
+                        }
+                    };
+                    (t, n)
+                }
+
+                WorldPreset::FracturedFjordsNorth => {
+                    // Only 1-2 fbm calls per tile (zero redundant continent-warp or mountain-warp calls!)
+                    let n = fbm(nx, ny, seed_h);
+                    let cont_d = ((vx - 80.0) / 68.0).powi(2) + ((vy - 56.0) / 46.0).powi(2);
+                    let fjord_wave = ((vx * 0.17 + n * 2.2).sin() * (vy * 0.06).cos()).abs();
+                    let land_val = 1.0 - cont_d + (n - 0.5) * 0.55 - fjord_wave * 0.48;
+                    let t = if land_val <= 0.16 {
+                        TerrainKind::DeepOcean
+                    } else {
+                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
+                        if ny < 0.38 || (ny < 0.55 && moist < 0.45) {
+                            if land_val > 0.72 {
+                                TerrainKind::Mountain
+                            } else if land_val > 0.52 {
+                                TerrainKind::Hills
+                            } else if moist > 0.58 {
+                                TerrainKind::DenseDeepwoods
+                            } else {
+                                TerrainKind::Tundra
+                            }
+                        } else if land_val > 0.70 {
+                            TerrainKind::Hills
+                        } else if moist > 0.54 {
+                            TerrainKind::Forest
+                        } else {
+                            TerrainKind::Plains
+                        }
+                    };
+                    (t, n)
+                }
+
                 WorldPreset::OldWorldAndNewWorld => {
-                    // Asymmetric Western Old World + meandering Open Ocean + Eastern New World
+                    let n = fbm(nx, ny, seed_h);
+                    let (wx, wy, _, _, coast_rough) =
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
                     let old_a = ((wx - 34.0) / 29.0).powi(2) + ((wy - 48.0) / 36.0).powi(2);
                     let old_b = ((wx - 44.0) / 22.0).powi(2) + ((wy - 74.0) / 26.0).powi(2);
                     let new_a = ((wx - 126.0) / 26.0).powi(2) + ((wy - 44.0) / 34.0).powi(2);
@@ -408,79 +548,72 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                     } else {
                         1.0 - new_dist + coast_rough
                     };
-                    classify_temperate_land(land_val, moist, mtn, ny, false)
+                    let t = if land_val <= 0.14 {
+                        TerrainKind::DeepOcean
+                    } else {
+                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
+                        let mtn = sample_mtn(nx, ny, seed_t);
+                        classify_temperate_land(land_val, moist, mtn, ny, false)
+                    };
+                    (t, n)
                 }
 
                 WorldPreset::TwinContinentsStrait => {
-                    let west_a = ((wx - 35.0) / 28.0).powi(2) + ((wy - 48.0) / 36.0).powi(2);
-                    let west_b = ((wx - 42.0) / 23.0).powi(2) + ((wy - 74.0) / 26.0).powi(2);
-                    let east_a = ((wx - 124.0) / 28.0).powi(2) + ((wy - 46.0) / 36.0).powi(2);
-                    let east_b = ((wx - 118.0) / 23.0).powi(2) + ((wy - 74.0) / 26.0).powi(2);
-                    let pen_w = ((wx - 68.0) / 11.5).powi(2) + ((wy - 56.0) / 10.5).powi(2);
-                    let pen_e = ((wx - 92.0) / 11.5).powi(2) + ((wy - 56.0) / 10.5).powi(2);
-                    let isl_n = ((wx - 80.0) / 8.0).powi(2) + ((wy - 22.0) / 6.8).powi(2);
-                    let isl_s = ((wx - 80.0) / 8.2).powi(2) + ((wy - 90.0) / 6.8).powi(2);
+                    let n = fbm(nx, ny, seed_h);
+                    let (wx, wy, _, _, coast_rough) =
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
+                    let west_a = ((wx - 34.0) / 27.5).powi(2) + ((wy - 44.0) / 35.0).powi(2);
+                    let west_b = ((wx - 41.0) / 23.0).powi(2) + ((wy - 74.0) / 26.5).powi(2);
+                    let pen_w = ((wx - 64.5) / 12.5).powi(2) + ((wy - 56.0) / 11.0).powi(2);
 
-                    let strait_x = vx + (detail - 0.5) * 4.0;
-                    let strait_gap = (77.0..=83.0).contains(&strait_x) && (43.0..=69.0).contains(&vy);
-                    let best_d = west_a
-                        .min(west_b)
-                        .min(east_a)
-                        .min(east_b)
-                        .min(pen_w)
-                        .min(pen_e)
-                        .min(isl_n)
-                        .min(isl_s);
-                    let land_val = if strait_gap {
+                    let east_a = ((wx - 126.0) / 27.5).powi(2) + ((wy - 44.0) / 35.0).powi(2);
+                    let east_b = ((wx - 119.0) / 23.0).powi(2) + ((wy - 74.0) / 26.5).powi(2);
+                    let pen_e = ((wx - 95.5) / 12.5).powi(2) + ((wy - 56.0) / 11.0).powi(2);
+
+                    // Continuous N-to-S domain-warped navigable strait preventing N/S lobe fusion!
+                    let detail = smooth_noise(vx * 0.14, vy * 0.14, seed_t);
+                    let strait_meander =
+                        (fbm(0.52, ny * 1.55 + 0.19, seed_h ^ 0x8811) - 0.5) * 9.0
+                            + ((ny * std::f32::consts::TAU).sin() * 2.2);
+                    let strait_cx = 80.0 + strait_meander;
+                    let pinch = ((vy - 56.0) / 18.0).powi(2).min(1.8);
+                    let strait_hw = (3.8 + pinch * 5.8 + (detail - 0.5) * 1.6).max(3.0);
+                    let dx_strait = vx - strait_cx;
+
+                    let land_val = if dx_strait.abs() <= strait_hw {
                         -1.0
+                    } else if dx_strait < 0.0 {
+                        let taper = ((dx_strait.abs() - strait_hw) / 4.5).min(1.0);
+                        let best_d = west_a.min(west_b).min(pen_w);
+                        (1.0 - best_d + coast_rough * 0.90) * taper - (1.0 - taper) * 0.20
                     } else {
-                        1.0 - best_d + coast_rough * 0.92
+                        let taper = ((dx_strait.abs() - strait_hw) / 4.5).min(1.0);
+                        let best_d = east_a.min(east_b).min(pen_e);
+                        (1.0 - best_d + coast_rough * 0.90) * taper - (1.0 - taper) * 0.20
                     };
-                    classify_temperate_land(land_val, moist, mtn, ny, false)
-                }
-
-                WorldPreset::ShatteredArchipelago => {
-                    let mut best_val = -1.0f32;
-                    let mut is_rocky = false;
-                    for &(ix, iy, rad, rocky) in &archipelago_islands {
-                        let d = ((fx - ix).powi(2) + (fy - iy).powi(2)).sqrt();
-                        if d <= rad + 2.5 {
-                            let v = 1.0 - (d / rad).powi(2) + (n - 0.5) * 0.34;
-                            if v > best_val {
-                                best_val = v;
-                                is_rocky = rocky;
-                            }
-                        }
-                    }
-                    if best_val <= 0.14 {
+                    let t = if land_val <= 0.14 {
                         TerrainKind::DeepOcean
-                    } else if is_rocky {
-                        if best_val > 0.72 {
-                            TerrainKind::Mountain
-                        } else if best_val > 0.36 {
-                            TerrainKind::Hills
-                        } else {
-                            TerrainKind::Plains
-                        }
-                    } else if best_val > 0.76 && detail > 0.65 {
-                        TerrainKind::Hills
-                    } else if moist > 0.76 {
-                        TerrainKind::DenseDeepwoods
-                    } else if moist > 0.58 {
-                        TerrainKind::Forest
                     } else {
-                        TerrainKind::Plains
-                    }
+                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
+                        let mtn = sample_mtn(nx, ny, seed_t);
+                        classify_temperate_land(land_val, moist, mtn, ny, false)
+                    };
+                    (t, n)
                 }
 
                 WorldPreset::MountainSpinePangaea => {
+                    let n = fbm(nx, ny, seed_h);
+                    let (wx, wy, _, _, coast_rough) =
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
                     let lobe_w = ((wx - 54.0) / 46.0).powi(2) + ((wy - 52.0) / 39.0).powi(2);
                     let lobe_e = ((wx - 108.0) / 44.0).powi(2) + ((wy - 60.0) / 38.0).powi(2);
                     let cont_d = lobe_w.min(lobe_e);
                     let land_val = 1.0 - cont_d + coast_rough * 0.85;
-                    if land_val <= 0.14 {
+                    let t = if land_val <= 0.14 {
                         TerrainKind::DeepOcean
                     } else {
+                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
+                        let detail = smooth_noise(vx * 0.14, vy * 0.14, seed_t);
                         let spine_x = 80.0 + ((vy * 0.08).sin() * 4.5);
                         let dx_spine = (vx - spine_x).abs();
                         let in_pass = (vy - 28.0).abs() <= 2.0
@@ -501,18 +634,23 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                                 TerrainKind::Steppe
                             }
                         } else {
+                            let mtn = sample_mtn(nx, ny, seed_t);
                             classify_temperate_land(land_val, moist, mtn, ny, false)
                         }
-                    }
+                    };
+                    (t, n)
                 }
 
                 WorldPreset::GreatRiverlandsDelta => {
+                    let n = fbm(nx, ny, seed_h);
+                    let (wx, wy, _, _, coast_rough) =
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
                     let south_bay = ((wx - 82.0) / 38.0).powi(2) + ((wy - 108.0) / 22.0).powi(2);
                     let lobe_w = ((wx - 54.0) / 48.0).powi(2) + ((wy - 46.0) / 38.0).powi(2);
                     let lobe_e = ((wx - 108.0) / 46.0).powi(2) + ((wy - 52.0) / 38.0).powi(2);
                     let cont_d = lobe_w.min(lobe_e);
                     let land_val = 1.0 - cont_d + coast_rough * 0.78;
-                    if land_val <= 0.12 || south_bay < 0.72 {
+                    let t = if land_val <= 0.12 || south_bay < 0.72 {
                         TerrainKind::DeepOcean
                     } else if vy < 22.0 || vx < 24.0 {
                         if n > 0.66 {
@@ -520,79 +658,114 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                         } else {
                             TerrainKind::Hills
                         }
-                    } else if vy > 72.0 && (vx - 80.0).abs() < 36.0 {
-                        if moist > 0.52 {
-                            TerrainKind::Marsh
-                        } else {
-                            TerrainKind::FertileFloodplain
-                        }
-                    } else if moist > 0.58 {
-                        TerrainKind::FertileFloodplain
-                    } else if moist > 0.44 {
-                        TerrainKind::Forest
                     } else {
-                        TerrainKind::Plains
-                    }
+                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
+                        if vy > 72.0 && (vx - 80.0).abs() < 36.0 {
+                            if moist > 0.52 {
+                                TerrainKind::Marsh
+                            } else {
+                                TerrainKind::FertileFloodplain
+                            }
+                        } else if moist > 0.58 {
+                            TerrainKind::FertileFloodplain
+                        } else if moist > 0.44 {
+                            TerrainKind::Forest
+                        } else {
+                            TerrainKind::Plains
+                        }
+                    };
+                    (t, n)
                 }
 
                 WorldPreset::InlandSeaRing => {
-                    let rx = vx + c_warp_x * 0.55;
-                    let ry = vy + c_warp_y * 0.55;
-                    let outer_d = ((rx - 80.0) / 67.0).powi(2) + ((ry - 56.0) / 46.0).powi(2);
-                    let inner_d = ((rx - 80.0) / 32.0).powi(2) + ((ry - 56.0) / 21.0).powi(2);
-                    let west_strait = vx < 52.0 && (vy - 56.0 + (n - 0.5) * 4.0).abs() <= 3.2;
-                    let east_strait = vx > 108.0 && (vy - 56.0 + (n - 0.5) * 4.0).abs() <= 3.2;
-                    let ring_val = (1.0 - outer_d).min(inner_d - 0.86) + coast_rough * 0.65;
-                    if west_strait || east_strait || inner_d < 0.78 || ring_val <= 0.08 {
+                    let n = fbm(nx, ny, seed_h);
+                    let (_, _, c_warp_x, c_warp_y, coast_rough) =
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
+                    // Organic domain-warped ring & inner sea + domain-warped straits in the same (rx, ry) frame!
+                    let rx = vx + c_warp_x * 0.72;
+                    let ry = vy + c_warp_y * 0.72;
+                    let lobe_warp =
+                        (fbm(nx * 1.75 + 0.37, ny * 1.75 + 0.83, seed_h ^ 0x6666) - 0.5) * 0.28;
+                    let outer_d = ((rx - 80.0) / 68.0).powi(2)
+                        + ((ry - 56.0) / 47.0).powi(2)
+                        + lobe_warp * 0.42;
+                    let inner_d = ((rx - 80.0) / 26.5).powi(2)
+                        + ((ry - 56.0) / 17.5).powi(2)
+                        + lobe_warp * 0.65
+                        + coast_rough * 0.42;
+
+                    let west_cy = 53.5
+                        + (fbm(nx * 1.6 + 0.21, 0.35, seed_h ^ 0x7711) - 0.5) * 16.0
+                        + ((rx * 0.09).sin() * 4.2);
+                    let west_flare = (((rx - 44.0) / 22.0).powi(2) * 2.2).min(3.6);
+                    let west_hw = (3.4 + (n - 0.5) * 2.2 + west_flare).max(2.4);
+                    let west_dy = (ry - west_cy).abs();
+                    let in_west_strait = rx < 70.0 && west_dy <= west_hw;
+                    let west_bank_dip = if rx < 72.0 && west_dy < west_hw + 3.5 {
+                        (1.0 - ((west_dy - west_hw).max(0.0) / 3.5)) * 0.35
+                    } else {
+                        0.0
+                    };
+
+                    let east_cy = 58.5
+                        + (fbm(nx * 1.6 + 0.73, 0.65, seed_h ^ 0x7722) - 0.5) * 16.0
+                        + ((rx * 0.085 + 1.3).sin() * 4.2);
+                    let east_flare = (((rx - 116.0) / 22.0).powi(2) * 2.2).min(3.6);
+                    let east_hw = (3.4 + (n - 0.5) * 2.2 + east_flare).max(2.4);
+                    let east_dy = (ry - east_cy).abs();
+                    let in_east_strait = rx > 90.0 && east_dy <= east_hw;
+                    let east_bank_dip = if rx > 88.0 && east_dy < east_hw + 3.5 {
+                        (1.0 - ((east_dy - east_hw).max(0.0) / 3.5)) * 0.35
+                    } else {
+                        0.0
+                    };
+
+                    let ring_val = (1.0 - outer_d).min(inner_d - 0.90) + coast_rough * 0.62
+                        - west_bank_dip
+                        - east_bank_dip;
+                    let t = if in_west_strait || in_east_strait || ring_val <= 0.08 {
                         TerrainKind::DeepOcean
                     } else {
+                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
+                        let mtn = sample_mtn(nx, ny, seed_t);
                         classify_temperate_land(ring_val + 0.30, moist, mtn, ny, false)
-                    }
+                    };
+                    (t, n)
                 }
 
                 WorldPreset::ThreeCrowns => {
+                    let n = fbm(nx, ny, seed_h);
+                    let (wx, wy, _, _, coast_rough) =
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
                     let nw = ((wx - 36.0) / 28.0).powi(2) + ((wy - 30.0) / 23.0).powi(2);
                     let ne = ((wx - 124.0) / 28.0).powi(2) + ((wy - 30.0) / 23.0).powi(2);
                     let south = ((wx - 80.0) / 34.0).powi(2) + ((wy - 86.0) / 21.0).powi(2);
                     let center_isl = ((wx - 80.0) / 11.5).powi(2) + ((wy - 53.0) / 9.5).powi(2);
                     let best_d = nw.min(ne).min(south).min(center_isl);
                     let land_val = 1.0 - best_d + coast_rough * 0.85;
-                    classify_temperate_land(land_val, moist, mtn, ny, false)
-                }
-
-                WorldPreset::FracturedFjordsNorth => {
-                    let cont_d = ((vx - 80.0) / 68.0).powi(2) + ((vy - 56.0) / 46.0).powi(2);
-                    let fjord_wave = ((vx * 0.17 + n * 2.2).sin() * (vy * 0.06).cos()).abs();
-                    let land_val = 1.0 - cont_d + (n - 0.5) * 0.55 - fjord_wave * 0.48;
-                    if land_val <= 0.16 {
+                    let t = if land_val <= 0.14 {
                         TerrainKind::DeepOcean
-                    } else if ny < 0.38 || (ny < 0.55 && moist < 0.45) {
-                        if land_val > 0.72 {
-                            TerrainKind::Mountain
-                        } else if land_val > 0.52 {
-                            TerrainKind::Hills
-                        } else if moist > 0.58 {
-                            TerrainKind::DenseDeepwoods
-                        } else {
-                            TerrainKind::Tundra
-                        }
-                    } else if land_val > 0.70 {
-                        TerrainKind::Hills
-                    } else if moist > 0.54 {
-                        TerrainKind::Forest
                     } else {
-                        TerrainKind::Plains
-                    }
+                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
+                        let mtn = sample_mtn(nx, ny, seed_t);
+                        classify_temperate_land(land_val, moist, mtn, ny, false)
+                    };
+                    (t, n)
                 }
 
                 WorldPreset::GreatSteppeOasis => {
+                    let n = fbm(nx, ny, seed_h);
+                    let (wx, wy, _, _, coast_rough) =
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
                     let lobe_w = ((wx - 56.0) / 48.0).powi(2) + ((wy - 54.0) / 40.0).powi(2);
                     let lobe_e = ((wx - 108.0) / 46.0).powi(2) + ((wy - 58.0) / 39.0).powi(2);
                     let cont_d = lobe_w.min(lobe_e);
                     let land_val = 1.0 - cont_d + coast_rough * 0.80;
-                    if land_val <= 0.14 {
+                    let t = if land_val <= 0.14 {
                         TerrainKind::DeepOcean
                     } else {
+                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
+                        let detail = smooth_noise(vx * 0.14, vy * 0.14, seed_t);
                         let oasis_centers = [(48.0, 56.0), (80.0, 44.0), (80.0, 72.0), (114.0, 56.0)];
                         let near_oasis = oasis_centers
                             .iter()
@@ -613,10 +786,14 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                         } else {
                             TerrainKind::Steppe
                         }
-                    }
+                    };
+                    (t, n)
                 }
 
                 WorldPreset::Classic | WorldPreset::Random => {
+                    let n = fbm(nx, ny, seed_h);
+                    let (wx, wy, _, _, coast_rough) =
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
                     let main_a = ((wx - 64.0) / 46.0).powi(2) + ((wy - 50.0) / 36.0).powi(2);
                     let main_b = ((wx - 94.0) / 36.0).powi(2) + ((wy - 66.0) / 32.0).powi(2);
                     let isl1 = ((wx - 138.0) / 12.0).powi(2) + ((wy - 32.0) / 10.5).powi(2);
@@ -624,13 +801,20 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                     let isl3 = ((wx - 22.0) / 11.0).powi(2) + ((wy - 86.0) / 9.5).powi(2);
                     let best_d = main_a.min(main_b).min(isl1).min(isl2).min(isl3);
                     let land_val = 1.0 - best_d + coast_rough;
-                    classify_temperate_land(land_val, moist, mtn, ny, true)
+                    let t = if land_val <= 0.14 {
+                        TerrainKind::DeepOcean
+                    } else {
+                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
+                        let mtn = sample_mtn(nx, ny, seed_t);
+                        classify_temperate_land(land_val, moist, mtn, ny, true)
+                    };
+                    (t, n)
                 }
             };
 
             let tile = world.tile_mut(x, y);
             tile.terrain = terrain;
-            tile.elevation = elevation_for(terrain, n);
+            tile.elevation = elevation_for(terrain, n_elev);
         }
     }
 
@@ -1504,7 +1688,11 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
     };
     let mid_w = world.width / 2;
 
-    let scan_step = (world.width / 160).max(1) as usize;
+    let scan_step = if world.preset == WorldPreset::ShatteredArchipelago {
+        (world.width / 320).clamp(1, 4) as usize
+    } else {
+        (world.width / 160).max(1) as usize
+    };
     for y in (6..world.height.saturating_sub(6)).step_by(scan_step) {
         for x in (6..max_x).step_by(scan_step) {
             let t = world.tile(x, y);
@@ -1621,6 +1809,37 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
 
     if world.preset == WorldPreset::ShatteredArchipelago {
         let mut used_islands: BTreeSet<u16> = BTreeSet::new();
+        // Guarantee coastal harbour ports on distinct islands first so maritime fleets always launch,
+        // while also placing viable inland island starts on larger archipelago landmasses!
+        let target_coastal = desired.div_ceil(2).max(1).min(desired);
+        let mut coastal_picked = 0usize;
+        for &(_, pos) in &coastal_candidates {
+            if coastal_picked >= target_coastal || chosen.len() >= desired {
+                break;
+            }
+            let lid = crate::topology::landmass_at(world, pos.0, pos.1);
+            if used_islands.contains(&lid) {
+                continue;
+            }
+            if site_respects_spacing(pos, &chosen, min_sq_strict) {
+                chosen.push(pos);
+                used_islands.insert(lid);
+                coastal_picked += 1;
+            }
+        }
+        for &(_, pos) in &inland_candidates {
+            if chosen.len() >= desired {
+                break;
+            }
+            let lid = crate::topology::landmass_at(world, pos.0, pos.1);
+            if used_islands.contains(&lid) {
+                continue;
+            }
+            if site_respects_spacing(pos, &chosen, min_sq_strict) {
+                chosen.push(pos);
+                used_islands.insert(lid);
+            }
+        }
         for &(_, pos) in &all_candidates {
             if chosen.len() >= desired {
                 break;
@@ -1968,6 +2187,7 @@ fn create_starting_town(
         colonial_charter_vassal: false,
         food_price_bp: 100,
         dynamic_wage_bp: 100,
+        buildings_rev: 0,
         senate_last_vote: None,
     };
     world.towns.push(town);
@@ -2600,6 +2820,7 @@ pub fn found_town_from_band(world: &mut SimWorld, band_idx: usize) -> TownId {
         colonial_charter_vassal: false,
         food_price_bp: 100,
         dynamic_wage_bp: 100,
+        buildings_rev: 0,
         senate_last_vote: None,
     };
     world.towns.push(town);
@@ -3068,7 +3289,11 @@ fn find_biome_matched_site_tile(
     existing: &[(u16, u16)],
 ) -> Option<(u16, u16)> {
     let mut best: Vec<(u16, u16)> = Vec::new();
-    let scan_step = (world.width / 160).max(1) as usize;
+    let scan_step = if world.preset == WorldPreset::ShatteredArchipelago {
+        (world.width / 320).clamp(1, 4) as usize
+    } else {
+        (world.width / 160).max(1) as usize
+    };
     for y in (6..world.height.saturating_sub(6)).step_by(scan_step) {
         for x in (6..world.width.saturating_sub(6)).step_by(scan_step) {
             let t = world.tile(x, y);
@@ -3482,5 +3707,140 @@ pub fn random_appearance(rng: &mut SimRng) -> CharacterAppearance {
         hair_color_idx: rng.gen_range_u32(0, 7) as u8,
         hair_style_idx: rng.gen_range_u32(0, 6) as u8,
         tunic_color_idx: rng.gen_range_u32(0, 12) as u8,
+    }
+}
+
+#[cfg(test)]
+mod wave5_worldgen_preset_tests {
+    use super::*;
+
+    #[test]
+    fn twin_continents_strait_keeps_distinct_continents_and_navigable_strait() {
+        let rules = WorldRules {
+            map_size: WorldSize::Standard,
+            wanderer_start: false,
+            ..WorldRules::default()
+        };
+        for seed in [101u64, 683_132, 999_991] {
+            let mut world =
+                SimWorld::new_with_rules(seed, WorldPreset::TwinContinentsStrait, rules);
+
+            // Count tiles per landmass on West vs East half -> two distinct major continents!
+            let mut west_lms: BTreeMap<u16, usize> = BTreeMap::new();
+            let mut east_lms: BTreeMap<u16, usize> = BTreeMap::new();
+            let mid_x = world.width / 2;
+            for y in 0..world.height {
+                for x in 0..world.width {
+                    let lm = crate::topology::landmass_at(&world, x, y);
+                    if lm != 0 {
+                        if x < mid_x {
+                            *west_lms.entry(lm).or_insert(0) += 1;
+                        } else {
+                            *east_lms.entry(lm).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            let (&dom_west, &west_area) = west_lms
+                .iter()
+                .max_by_key(|&(_, &c)| c)
+                .expect("west continent must exist");
+            let (&dom_east, &east_area) = east_lms
+                .iter()
+                .max_by_key(|&(_, &c)| c)
+                .expect("east continent must exist");
+            assert_ne!(
+                dom_west, dom_east,
+                "TwinContinentsStrait seed {} fused N/S lobes into one landmass!",
+                seed
+            );
+            assert!(west_area >= 1500 && east_area >= 1500);
+
+            // Verify continuous N-to-S navigable sea route through the central strait
+            let north_sea = (world.width / 2, 1);
+            let south_sea = (world.width / 2, world.height - 2);
+            assert!(
+                crate::topology::find_sea_route(&mut world, north_sea, south_sea).is_some(),
+                "TwinContinentsStrait seed {} strait is not navigable N-to-S",
+                seed
+            );
+        }
+    }
+
+    #[test]
+    fn inland_sea_ring_warps_organically_and_connects_straits() {
+        let rules = WorldRules {
+            map_size: WorldSize::Standard,
+            wanderer_start: false,
+            ..WorldRules::default()
+        };
+        for seed in [909_090u64, 100_023, 314_159] {
+            let mut world = SimWorld::new_with_rules(seed, WorldPreset::InlandSeaRing, rules);
+            let (w, h) = (world.width, world.height);
+            let center_sea = (w / 2, h / 2);
+            assert!(
+                crate::topology::is_ocean_tile(&world, center_sea.0, center_sea.1),
+                "InlandSeaRing seed {} center must be navigable ocean",
+                seed
+            );
+            // Both outer West and outer East oceans must connect via navigable straits to the Inland Sea!
+            assert!(
+                crate::topology::find_sea_route(&mut world, (1, h / 2), center_sea).is_some(),
+                "InlandSeaRing seed {} west strait sealed!",
+                seed
+            );
+            assert!(
+                crate::topology::find_sea_route(&mut world, (w - 2, h / 2), center_sea).is_some(),
+                "InlandSeaRing seed {} east strait sealed!",
+                seed
+            );
+        }
+    }
+
+    #[test]
+    fn titanic_shattered_archipelago_scales_islands_with_inland_viability() {
+        let rules = WorldRules {
+            map_size: WorldSize::Titanic,
+            mysticism: MysticismMode::Historical,
+            starting_camps: Some(8),
+            wanderer_start: false,
+        };
+        let world = SimWorld::new_with_rules(424_242, WorldPreset::ShatteredArchipelago, rules);
+        let mut lm_sizes: BTreeMap<u16, usize> = BTreeMap::new();
+        for &lm in &world.topology.landmass_id {
+            if lm != 0 {
+                *lm_sizes.entry(lm).or_insert(0) += 1;
+            }
+        }
+        let mut sizes: Vec<usize> = lm_sizes.values().copied().collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        assert!(
+            sizes.len() >= 30,
+            "Expected >= 30 distinct islands on Titanic ShatteredArchipelago, got {}",
+            sizes.len()
+        );
+        assert!(
+            sizes[0] >= 5_000,
+            "Expected major Titanic archipelago landmass >= 5000 tiles, got {}",
+            sizes[0]
+        );
+        let living_towns = world.towns.iter().filter(|t| t.alive).count();
+        let coastal_ports = world
+            .towns
+            .iter()
+            .filter(|t| t.alive && t.has_ocean_access)
+            .count();
+        let inland_towns = world
+            .towns
+            .iter()
+            .filter(|t| t.alive && !t.has_ocean_access)
+            .count();
+        assert_eq!(living_towns, 8);
+        assert!(
+            coastal_ports >= 2 && inland_towns >= 1,
+            "Expected both coastal ports ({}) and viable inland starts ({}) on Titanic ShatteredArchipelago",
+            coastal_ports,
+            inland_towns
+        );
     }
 }
