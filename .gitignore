@@ -24,3 +24,8 @@ desktop.ini
 .idea/
 *.swp
 *.swo
+
+# Local agent & orchestrator configuration (keep local only)
+.gemini/
+.agents/
+GEMINI.md
