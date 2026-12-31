@@ -9,8 +9,9 @@ use crate::theme;
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
 use genesis_art::{ArtEngine, CameraView, MapMode as ArtMapMode, RenderOptions, RgbaBuffer};
 use genesis_sim::{
-    text, ActivityMode, CommandResult, GodPower, HouseId, HookId, MysticismMode, PersonId,
-    PlayerCommand, SimWorld, TitleId, TitleTier, TownId, WorldPreset, WorldRules, WorldSize,
+    text, ActivityMode, CampId, CommandResult, CultureId, FaithId, GodPower, GuildId, HouseId,
+    HookId, MysticismMode, PersonId, PinnedEntity, PlayerCommand, RuinId, SchemeId, SimWorld,
+    SiteId, TitleId, TitleTier, TownId, WorldPreset, WorldRules, WorldSize,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -78,6 +79,18 @@ pub enum Selection {
     None,
     Town(TownId),
     Person(PersonId),
+    Culture(CultureId),
+    Faith(FaithId),
+    Landmark(u16),
+    MythicSite(SiteId),
+    HistoricSite(u32),
+    Ruin(RuinId),
+    Guild(GuildId),
+    Domicile(u32),
+    SpyNetwork(u32),
+    Camp(CampId),
+    TradePost(u32),
+    Scheme(SchemeId),
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -104,17 +117,20 @@ pub enum PlacesTab {
     Intrigue,
     Econ,
     Sites,
+    NonState,
     Milestones,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum HistoryTab {
     Timeline,
+    ArcsAndStruggles,
     Dynasties,
     RealmsAndAges,
     Wars,
     Faiths,
     Ruins,
+    Relics,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -209,6 +225,11 @@ pub struct GenesisApp {
     pub chronicle_category_filter: Option<genesis_sim::ChronicleCategory>,
     pub chronicle_search: String,
     pub chronicle_hide_minor: bool,
+    pub chronicle_turning_points_only: bool,
+    pub timelapse_idx: Option<usize>,
+    pub nav_back: Vec<Selection>,
+    pub nav_forward: Vec<Selection>,
+    pub last_seen_chronicle_len: usize,
     pub quick_search_query: String,
     pub places_town_sort: u8,
     pub selected_hook_for_action: Option<HookId>,
@@ -305,6 +326,11 @@ impl GenesisApp {
             chronicle_category_filter: None,
             chronicle_search: String::new(),
             chronicle_hide_minor: true,
+            chronicle_turning_points_only: false,
+            timelapse_idx: None,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            last_seen_chronicle_len: 0,
             quick_search_query: String::new(),
             places_town_sort: 0,
             selected_hook_for_action: None,
@@ -378,6 +404,10 @@ impl GenesisApp {
         }
         if is_new_world && res.ok {
             self.selection = Selection::None;
+            self.nav_back.clear();
+            self.nav_forward.clear();
+            self.last_seen_chronicle_len = self.world.chronicle.len();
+            self.timelapse_idx = None;
             self.follow_person = None;
             self.active_god_power = None;
             self.pending_move_camp_click = false;
@@ -441,9 +471,42 @@ impl GenesisApp {
         self.focus_tile(tile, Some(1.65));
     }
 
-    pub fn select_town(&mut self, id: TownId, jump: bool) {
-        self.selection = Selection::Town(id);
+    pub fn set_selection(&mut self, next: Selection) {
+        if self.selection != next {
+            if self.selection != Selection::None {
+                self.nav_back.push(self.selection);
+                if self.nav_back.len() > 32 {
+                    self.nav_back.remove(0);
+                }
+            }
+            self.nav_forward.clear();
+            self.selection = next;
+        }
         self.selected_hook_for_action = None;
+    }
+
+    pub fn nav_go_back(&mut self) {
+        if let Some(prev) = self.nav_back.pop() {
+            if self.selection != Selection::None {
+                self.nav_forward.push(self.selection);
+            }
+            self.selection = prev;
+            self.selected_hook_for_action = None;
+        }
+    }
+
+    pub fn nav_go_forward(&mut self) {
+        if let Some(next) = self.nav_forward.pop() {
+            if self.selection != Selection::None {
+                self.nav_back.push(self.selection);
+            }
+            self.selection = next;
+            self.selected_hook_for_action = None;
+        }
+    }
+
+    pub fn select_town(&mut self, id: TownId, jump: bool) {
+        self.set_selection(Selection::Town(id));
         if jump {
             if let Some(t) = self.world.town(id) {
                 let c = t.center;
@@ -453,13 +516,90 @@ impl GenesisApp {
     }
 
     pub fn select_person(&mut self, id: PersonId, jump: bool) {
-        self.selection = Selection::Person(id);
-        self.selected_hook_for_action = None;
+        self.set_selection(Selection::Person(id));
         if jump {
             if let Some(p) = self.world.person(id) {
                 let tile = p.tile;
                 self.focus_tile(tile, Some(2.0));
             }
+        }
+    }
+
+    pub fn select_culture(&mut self, id: CultureId) {
+        self.set_selection(Selection::Culture(id));
+    }
+
+    pub fn select_faith(&mut self, id: FaithId) {
+        self.set_selection(Selection::Faith(id));
+    }
+
+    pub fn toggle_pinned_entity(&mut self, ent: PinnedEntity) {
+        if self.world.pinned_entities.contains(&ent) {
+            self.world.pinned_entities.remove(&ent);
+            self.push_toast(true, "Unpinned from Pinboard.");
+        } else {
+            self.world.pinned_entities.insert(ent);
+            self.push_toast(true, "Pinned to Pinboard.");
+        }
+    }
+
+    pub fn pulse_hover_tile(&mut self, tile: (u16, u16), label: impl Into<String>) {
+        let now = self.elapsed_secs();
+        self.map_pin = Some(PulsingPin {
+            tile,
+            label: label.into(),
+            created_at: now,
+            expires_at: now + 1.2,
+        });
+    }
+
+    pub fn check_pinned_entity_toasts(&mut self) {
+        let cur_len = self.world.chronicle.len();
+        if cur_len < self.last_seen_chronicle_len {
+            self.last_seen_chronicle_len = cur_len;
+            return;
+        }
+        if self.world.pinned_entities.is_empty() || cur_len == self.last_seen_chronicle_len {
+            self.last_seen_chronicle_len = cur_len;
+            return;
+        }
+        let start = self.last_seen_chronicle_len;
+        self.last_seen_chronicle_len = cur_len;
+        let pins: Vec<PinnedEntity> = self.world.pinned_entities.iter().copied().collect();
+        let mut to_toast: Vec<String> = Vec::new();
+        for entry in self.world.chronicle.iter().skip(start).take(16) {
+            if !entry.major {
+                continue;
+            }
+            let hit = pins.iter().any(|p| match *p {
+                PinnedEntity::Town(tid) => entry.town_id == Some(tid),
+                PinnedEntity::Person(pid) => entry.actors.contains(&pid),
+                PinnedEntity::Title(rid) => {
+                    entry.town_id.is_some_and(|tid| {
+                        self.world
+                            .town(tid)
+                            .map(|t| genesis_sim::titles::top_liege(&self.world, t.barony_title) == rid)
+                            .unwrap_or(false)
+                    })
+                }
+                PinnedEntity::Culture(cid) => {
+                    entry.town_id.is_some_and(|tid| {
+                        self.world.town(tid).map(|t| t.culture_id) == Some(cid)
+                    })
+                }
+                PinnedEntity::Faith(fid) => {
+                    entry.town_id.is_some_and(|tid| {
+                        self.world.town(tid).and_then(|t| t.faith_id) == Some(fid)
+                    })
+                }
+                PinnedEntity::Artifact(_) => false,
+            });
+            if hit {
+                to_toast.push(format!("[Pinned] Y{}: {}", entry.year, entry.headline));
+            }
+        }
+        for msg in to_toast.into_iter().take(3) {
+            self.push_toast(true, msg);
         }
     }
 
@@ -1214,31 +1354,57 @@ impl GenesisApp {
                     return;
                 }
 
-                // 6. Click Mythic Site
+                // 6. Click Mythic Site -> open dedicated MythicSite Inspector card
                 if let Some(sid) = self.world.tile(tile.0, tile.1).site {
-                    if let Some(site) = self.world.mythic_sites.get(sid.index()) {
-                        let name = site.kind.name();
-                        let eff = site.kind.effect_summary();
-                        if let Some(ctrl) = site.controlling_town {
-                            self.select_town(ctrl, false);
-                            self.push_toast(true, format!("{} - {}", name, eff));
-                        } else {
-                            self.active_modal = ActiveModal::Places(PlacesTab::Sites);
-                            self.push_toast(true, format!("{} (Wild) - {}", name, eff));
-                        }
+                    if self.world.mythic_sites.get(sid.index()).is_some() {
+                        self.set_selection(Selection::MythicSite(sid));
                         return;
                     }
                 }
 
-                // 7. Click Historical Ruin
+                // 6b. Click World Landmark (within 2 tiles) -> dedicated Landmark Inspector card
+                if let Some(lm_id) = self.world.landmarks.iter().find(|lm| {
+                    let dx = (lm.tile.0 as i32 - tile.0 as i32).abs();
+                    let dy = (lm.tile.1 as i32 - tile.1 as i32).abs();
+                    dx <= 2 && dy <= 2
+                }).map(|lm| lm.id) {
+                    self.set_selection(Selection::Landmark(lm_id));
+                    return;
+                }
+
+                // 6c. Click Historic Site (within 2 tiles) -> dedicated HistoricSite Inspector card
+                if let Some(hs_id) = self.world.historic_sites.iter().find(|hs| {
+                    let dx = (hs.tile.0 as i32 - tile.0 as i32).abs();
+                    let dy = (hs.tile.1 as i32 - tile.1 as i32).abs();
+                    dx <= 2 && dy <= 2
+                }).map(|hs| hs.id) {
+                    self.set_selection(Selection::HistoricSite(hs_id));
+                    return;
+                }
+
+                // 7. Click Historical Ruin -> dedicated Ruin Inspector card
                 if let Some(rid) = self.world.tile(tile.0, tile.1).ruin {
-                    if let Some(ruin) = self.world.ruins.get(rid.index()) {
-                        let msg = format!(
-                            "Ruins of {} (Y{}-Y{}, {})",
-                            ruin.old_town_name, ruin.founded_year, ruin.fell_year, ruin.fall_cause
-                        );
-                        self.active_modal = ActiveModal::History(HistoryTab::Ruins);
-                        self.push_toast(true, msg);
+                    if self.world.ruins.get(rid.index()).is_some() {
+                        self.set_selection(Selection::Ruin(rid));
+                        return;
+                    }
+                }
+
+                // 7b. Contextual Map-Mode click: Faiths mode -> Faith inspector; Peoples mode -> Culture inspector
+                if self.opts.map_mode == ArtMapMode::Faiths {
+                    let target_tid = self
+                        .pick_town_at(tile.0, tile.1)
+                        .or(self.world.tile(tile.0, tile.1).owner_town);
+                    if let Some(fid) = target_tid.and_then(|tid| self.world.town(tid).and_then(|t| t.faith_id)) {
+                        self.select_faith(fid);
+                        return;
+                    }
+                } else if self.opts.map_mode == ArtMapMode::Peoples {
+                    let target_tid = self
+                        .pick_town_at(tile.0, tile.1)
+                        .or(self.world.tile(tile.0, tile.1).owner_town);
+                    if let Some(cid) = target_tid.and_then(|tid| self.world.town(tid).map(|t| t.culture_id)) {
+                        self.select_culture(cid);
                         return;
                     }
                 }
@@ -1921,6 +2087,9 @@ impl eframe::App for GenesisApp {
 
         // Advance simulation within <= 8ms frame budget
         self.advance_simulation(dt_secs);
+
+        // Push compact edge toasts when a pinned entity experiences a major event
+        self.check_pinned_entity_toasts();
 
         // 1. Top Bar (docked top)
         if !self.hud_hidden {

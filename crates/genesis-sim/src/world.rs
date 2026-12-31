@@ -168,6 +168,8 @@ pub struct RuntimeCounters {
     pub next_pact_id: u32,
     #[serde(default)]
     pub next_betrothal_id: u32,
+    #[serde(default)]
+    pub disconnected_peace_annexation: u32,
 }
 
 /// Complete, lossless, deterministic world state for Genesis: Civilisation Simulator.
@@ -189,6 +191,7 @@ pub struct TownAnchorsCache {
     pub library_b: Option<(BuildingId, (u16, u16))>,
     pub guardhouse_b: Option<(BuildingId, (u16, u16))>,
     pub dock_b: Option<(BuildingId, (u16, u16))>,
+    pub graveyard_b: Option<(BuildingId, (u16, u16))>,
     pub dwellings: Vec<(BuildingId, (u16, u16))>,
     pub farms: Vec<(BuildingId, (u16, u16))>,
     pub workshops: Vec<(BuildingId, (u16, u16))>,
@@ -305,6 +308,8 @@ pub struct SimWorld {
     pub gatherings: Vec<PeacetimeGathering>,
     pub chronicle: Vec<ChronicleEntry>,
     pub named_ages: Vec<NamedAge>,
+    #[serde(default)]
+    pub seen_ages: BTreeSet<String>,
     pub prayers: Vec<PrayerRequest>,
     pub milestones: [bool; TOTAL_MILESTONES],
     pub divine_favour: u32,
@@ -317,6 +322,50 @@ pub struct SimWorld {
     pub auto_slow_filter: AutoSlowFilter,
     pub auto_slow_alert: Option<AutoSlowAlert>,
     pub counters: RuntimeCounters,
+
+    // Wave 6 World Geography, Story Engine, Geopolitics, Domiciles, Milestones & Timelapse
+    #[serde(default)]
+    pub landmarks: Vec<WorldLandmark>,
+    #[serde(default)]
+    pub seed_quirks: Vec<WorldSeedQuirk>,
+    #[serde(default)]
+    pub tile_ecology: Vec<TileEcology>,
+    #[serde(default)]
+    pub town_edges: Vec<TownEdge>,
+    #[serde(default)]
+    pub director: HistoricalDirector,
+    #[serde(default)]
+    pub story_arcs: Vec<StoryArc>,
+    #[serde(default)]
+    pub struggles: Vec<RegionalStruggle>,
+    #[serde(default)]
+    pub historic_sites: Vec<HistoricSite>,
+    #[serde(default)]
+    pub stu_tracker: StUSurpriseTracker,
+    #[serde(default)]
+    pub diplomatic_plays: Vec<DiplomaticPlay>,
+    #[serde(default)]
+    pub trade_posts: Vec<ForeignTradePost>,
+    #[serde(default)]
+    pub spy_networks: Vec<SpyNetwork>,
+    #[serde(default)]
+    pub domiciles: Vec<LandlessDomicile>,
+    #[serde(default)]
+    pub milestone_records: Vec<MilestoneRecord>,
+    #[serde(default)]
+    pub pinned_entities: BTreeSet<PinnedEntity>,
+    #[serde(default)]
+    pub timelapse_frames: Vec<TimelapseFrame>,
+
+    // Wave 6B Closed-System Demographic Conservation Counters
+    #[serde(default)]
+    pub initial_year0_population: u32,
+    #[serde(default)]
+    pub total_births: u32,
+    #[serde(default)]
+    pub total_deaths: u32,
+    #[serde(default)]
+    pub external_spawns_after_y0: u32,
 }
 
 impl SimWorld {
@@ -609,7 +658,10 @@ impl SimWorld {
         // Keep wars, regencies, town economy breakdowns, and milestones 100% reconciled
         // at end of every day so live frames AND Tick-0 Save->Reload stay bit-exact!
         prof_time!(17, self.reconcile_wars_and_regencies());
-        prof_time!(18, self.reconcile_camps_and_outlaws_daily());
+        prof_time!(18, {
+            self.reconcile_camps_and_outlaws_daily();
+            crate::politics::prune_empty_landless_camps(self);
+        });
         prof_time!(19, crate::economy::recompute_all_town_economies(self));
         prof_time!(20, crate::chronicle::update_milestones(self));
 
@@ -778,7 +830,18 @@ impl SimWorld {
         prof_time!(23, crate::economy::step_season_economy(self));
         prof_time!(24, crate::buildings::step_season_buildings_and_works(self));
         prof_time!(25, crate::tech::step_season_tech_and_blocs(self));
-        prof_time!(26, crate::politics::step_season_politics(self));
+        prof_time!(26, {
+            crate::politics::step_season_politics(self);
+            let living_tids: Vec<TownId> = self
+                .towns
+                .iter()
+                .filter(|t| t.alive)
+                .map(|t| t.id)
+                .collect();
+            for tid in living_tids {
+                crate::politics::step_season_revolt_pressure(self, tid);
+            }
+        });
         prof_time!(27, crate::culture_faith::step_season_culture_faith(self));
         prof_time!(28, crate::war::step_season_wars(self));
         prof_time!(29, crate::maritime::step_season_maritime(self));
@@ -805,6 +868,31 @@ impl SimWorld {
         prof_time!(37, crate::buildings::step_year_ecology_and_ruins(self));
         prof_time!(38, crate::mystic::step_year_mystic(self));
         prof_time!(39, crate::chronicle::step_year_history(self));
+        crate::director::step_year_director(self);
+        crate::arcs::step_year_arcs(self);
+        crate::struggles::step_year_struggles(self);
+        if self.clock.year.is_multiple_of(5)
+            && self
+                .timelapse_frames
+                .last()
+                .is_none_or(|f| f.year < self.clock.year)
+        {
+            let total_pop = self.living_population() as u32;
+            let town_owners: Vec<(TownId, Option<TitleId>, u8)> = self
+                .towns
+                .iter()
+                .filter(|t| t.alive)
+                .map(|t| {
+                    let top = crate::titles::top_liege(self, t.barony_title);
+                    (t.id, Some(top), t.development.min(255) as u8)
+                })
+                .collect();
+            self.timelapse_frames.push(TimelapseFrame {
+                year: self.clock.year,
+                total_pop,
+                town_owners,
+            });
+        }
         if self.clock.year > 1 && self.clock.year.is_multiple_of(50) {
             self.archive_old_history();
         }
@@ -923,6 +1011,9 @@ impl SimWorld {
             && self.topology.water_body_id.len() == expected_tiles;
         if !topology_intact {
             crate::topology::rebuild_topology(self);
+        }
+        if self.tile_ecology.len() != expected_tiles {
+            self.tile_ecology = vec![TileEcology::default(); expected_tiles];
         }
         self.reconcile_wars_and_regencies();
         crate::titles::reconcile_all_titles(self);

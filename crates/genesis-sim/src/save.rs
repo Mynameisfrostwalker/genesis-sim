@@ -249,6 +249,9 @@ fn validate_and_finalize_loaded_world(world: &mut SimWorld) -> Result<(), SaveEr
     if world.road_wear.len() != expected_tiles {
         world.road_wear = vec![0; expected_tiles];
     }
+    if world.tile_ecology.len() != expected_tiles {
+        world.tile_ecology = vec![crate::types::TileEcology::default(); expected_tiles];
+    }
     // Prevent post-reload `"sowed the first field"` spam on mature towns (`late_first_field_spam == 0`).
     let cur_year = world.clock.year;
     let farm_towns: std::collections::BTreeSet<crate::id::TownId> = world

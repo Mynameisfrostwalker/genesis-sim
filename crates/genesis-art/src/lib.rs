@@ -462,6 +462,8 @@ mod tests {
                 delves_completed: 1,
                 last_delved_year: Some(12),
                 effect_ticks: 4,
+            cooldown_until_year: 0,
+            vault_era: 0,
             },
             MythicSite {
                 id: SiteId::new(1),
@@ -472,6 +474,8 @@ mod tests {
                 delves_completed: 0,
                 last_delved_year: None,
                 effect_ticks: 2,
+            cooldown_until_year: 0,
+            vault_era: 0,
             },
         ];
         tiles[idx(25, 14)].site = Some(SiteId::new(0));
@@ -511,6 +515,11 @@ mod tests {
             peak_towns: 1,
             peak_tier: TitleTier::Kingdom,
             fall_cause: None,
+            rally_cooldown_days: 0,
+            last_law_change_year: 0,
+            threat: 0,
+            herd_strength: 0,
+            vassal_obedience: 75,
         }];
 
         let people = vec![
@@ -542,6 +551,7 @@ mod tests {
                     primary_title: TitleId::new(0),
                 },
                 occupation_locked: false,
+            workplace: None,
                 daily_order: DailyOrder::WorkFocus,
                 activity: ActivityMode::InTown {
                     task: TownTask::Governing,
@@ -587,6 +597,9 @@ mod tests {
                 memories: Vec::new(),
                 epitaph: None,
                 cooldowns: BTreeMap::new(),
+            memory_bank: None,
+            conqueror_until_year: None,
+        immune_strains_mask: 0,
             },
             Person {
                 id: PersonId::new(1),
@@ -617,6 +630,7 @@ mod tests {
                     is_head: true,
                 },
                 occupation_locked: false,
+            workplace: None,
                 daily_order: DailyOrder::WorkFocus,
                 activity: ActivityMode::InTown {
                     task: TownTask::Preaching,
@@ -662,6 +676,9 @@ mod tests {
                 memories: Vec::new(),
                 epitaph: None,
                 cooldowns: BTreeMap::new(),
+            memory_bank: None,
+            conqueror_until_year: None,
+        immune_strains_mask: 0,
             },
             Person {
                 id: PersonId::new(2),
@@ -689,6 +706,7 @@ mod tests {
                 faith_id: None,
                 role: SocialRole::Child,
                 occupation_locked: false,
+            workplace: None,
                 daily_order: DailyOrder::RestRecover,
                 activity: ActivityMode::InTown {
                     task: TownTask::Studying,
@@ -734,6 +752,9 @@ mod tests {
                 memories: Vec::new(),
                 epitaph: None,
                 cooldowns: BTreeMap::new(),
+            memory_bank: None,
+            conqueror_until_year: None,
+        immune_strains_mask: 0,
             },
             Person {
                 id: PersonId::new(3),
@@ -764,6 +785,7 @@ mod tests {
                     rank: genesis_sim::BurgherRank::Master,
                 },
                 occupation_locked: false,
+            workplace: None,
                 daily_order: DailyOrder::WorkFocus,
                 activity: ActivityMode::InTown {
                     task: TownTask::TrainingAtArms,
@@ -809,6 +831,9 @@ mod tests {
                 memories: Vec::new(),
                 epitaph: None,
                 cooldowns: BTreeMap::new(),
+            memory_bank: None,
+            conqueror_until_year: None,
+        immune_strains_mask: 0,
             },
         ];
 
@@ -916,6 +941,30 @@ mod tests {
             food_price_bp: 120,
             dynamic_wage_bp: 100,
             buildings_rev: 0,
+            shipyard_queue: Vec::new(),
+            biome_archetype: genesis_sim::BiomeArchetype::Floodplain,
+            control: 100,
+            is_exclave: false,
+            active_festival: None,
+            domestic_pride: 20,
+            former_names: Vec::new(),
+            cultural_control_years: BTreeMap::new(),
+            years_under_foreign_culture: 0,
+            years_isolated_from_core: 0,
+            dormant_techs: BTreeSet::new(),
+            tech_exposure: BTreeMap::new(),
+            literacy_pct: 5,
+            openness_score: 50,
+            guild_import_bounty: None,
+            secret_followers: BTreeMap::new(),
+        wild_food_base: 10,
+        sustainable_food_ema: 24,
+        consecutive_starve_seasons: 0,
+        crowding_bp: 5000,
+        last_unrest_breakdown: Vec::new(),
+        pacification_dread: 0,
+        rebel_organization: 0,
+        rebel_war_chest: 0,
             senate_last_vote: Some("Senate approved Granary expansion (5 yea, 1 nay)".to_string()),
         }];
 
@@ -1023,6 +1072,15 @@ mod tests {
                 way_of_life: WayOfLife::FeudalKingdom,
                 acceptance: BTreeMap::new(),
                 created_year: 1,
+            ethos: [0; 4],
+            dialect_seed: 0,
+            heritage_id: genesis_sim::HeritageId(0),
+            formed_year: 0,
+            prestige_gravity: 10,
+            extinct_year: None,
+            obsession: None,
+            aesthetics: genesis_sim::CultureAesthetics::default(),
+            phonetics: genesis_sim::PhoneticProfile::default(),
             }],
             faiths: vec![Faith {
                 id: FaithId::new(0),
@@ -1039,6 +1097,10 @@ mod tests {
                 founded_year: 5,
                 clerical_decadence: 0,
                 syncretic_with: BTreeSet::new(),
+            organization: genesis_sim::FaithOrganization::Organized,
+            formed_year: 0,
+            liturgical_language_heritage: None,
+            precepts: Vec::new(),
             }],
             relics: Vec::new(),
             buildings,
@@ -1101,6 +1163,7 @@ mod tests {
                 port_blockaded: true,
                 siege_plague_active: false,
                 bread_riot_pressure: 20,
+                origin_chronicle_id: None,
             }],
             ships: vec![
                 Ship {
@@ -1109,6 +1172,7 @@ mod tests {
                     owner_town: Some(TownId::new(0)),
                     realm_id: Some(TitleId::new(0)),
                     captain_id: None,
+                    crew_count: 4,
                     tile: (4, 18),
                     prev_tile: (4, 18),
                     target_tile: (4, 18),
@@ -1129,6 +1193,7 @@ mod tests {
                     owner_town: Some(TownId::new(0)),
                     realm_id: Some(TitleId::new(0)),
                     captain_id: None,
+                    crew_count: 4,
                     tile: (3, 15),
                     prev_tile: (3, 15),
                     target_tile: (6, 18),
@@ -1152,6 +1217,7 @@ mod tests {
             gatherings: Vec::new(),
             chronicle: Vec::new(),
             named_ages: Vec::new(),
+            seen_ages: BTreeSet::new(),
             prayers: vec![PrayerRequest {
                 id: PrayerId::new(0),
                 petitioner: PersonId::new(1),
@@ -1173,6 +1239,26 @@ mod tests {
             auto_slow_filter: genesis_sim::AutoSlowFilter::MyRealmAndWars,
             auto_slow_alert: None,
             counters: Default::default(),
+        landmarks: Vec::new(),
+        seed_quirks: Vec::new(),
+        tile_ecology: Vec::new(),
+        town_edges: Vec::new(),
+        director: genesis_sim::HistoricalDirector::default(),
+        story_arcs: Vec::new(),
+        struggles: Vec::new(),
+        historic_sites: Vec::new(),
+        stu_tracker: genesis_sim::StUSurpriseTracker::default(),
+        diplomatic_plays: Vec::new(),
+        trade_posts: Vec::new(),
+        spy_networks: Vec::new(),
+        domiciles: Vec::new(),
+        milestone_records: Vec::new(),
+        pinned_entities: BTreeSet::new(),
+        timelapse_frames: Vec::new(),
+        initial_year0_population: 0,
+        total_births: 0,
+        total_deaths: 0,
+        external_spawns_after_y0: 0,
         }
     }
 

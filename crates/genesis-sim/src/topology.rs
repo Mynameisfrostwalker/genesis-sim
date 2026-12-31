@@ -5,7 +5,8 @@
 
 use crate::id::TownId;
 use crate::types::{
-    BridgeMaterial, RoadTier, SeaGraph, TerrainKind, WallKind, LAKE_MIN_TILES, OCEAN_MIN_TILES,
+    BridgeMaterial, EdgeKind, LandmarkKind, RoadTier, SeaGraph, TerrainKind, TownEdge, WallKind,
+    LAKE_MIN_TILES, OCEAN_MIN_TILES,
 };
 use crate::world::SimWorld;
 use std::cell::RefCell;
@@ -130,6 +131,36 @@ pub fn is_solid_wall(wall: WallKind) -> bool {
     )
 }
 
+/// Returns true iff `(x, y)` lies on an active `SunkenCauseway` landmark crossing.
+#[inline]
+fn is_active_sunken_causeway_tile(world: &SimWorld, x: u16, y: u16) -> bool {
+    world.landmarks.iter().any(|lm| {
+        lm.kind == LandmarkKind::SunkenCauseway
+            && lm.active_toggle
+            && lm.tile.0.abs_diff(x) <= 1
+            && lm.tile.1.abs_diff(y) <= 1
+    })
+}
+
+/// Toggles a `SunkenCauseway` landmark's seasonal/tidal passability and refreshes landmasses & routes.
+pub fn set_sunken_causeway_active(world: &mut SimWorld, landmark_id: u16, active: bool) -> bool {
+    let mut changed = false;
+    for lm in &mut world.landmarks {
+        if lm.id == landmark_id && lm.kind == LandmarkKind::SunkenCauseway {
+            if lm.active_toggle != active {
+                lm.active_toggle = active;
+                changed = true;
+            }
+            break;
+        }
+    }
+    if changed {
+        rebuild_landmasses_only(world);
+        invalidate_and_rebuild_incremental(world);
+    }
+    changed
+}
+
 /// Returns true iff the underlying terrain or an intact bridge supports foot travel
 /// (ignoring solid wall rings — used for landmass connectivity so walls don't fragment continents).
 #[inline]
@@ -139,6 +170,9 @@ pub fn is_walkable_terrain_or_bridge(world: &SimWorld, x: u16, y: u16) -> bool {
     }
     let tile = world.tile(x, y);
     if matches!(tile.bridge, BridgeMaterial::Timber | BridgeMaterial::StoneArch) {
+        return true;
+    }
+    if tile.terrain == TerrainKind::ShallowWater && is_active_sunken_causeway_tile(world, x, y) {
         return true;
     }
     tile.terrain.is_walkable_land()
@@ -451,13 +485,121 @@ pub fn rebuild_topology(world: &mut SimWorld) {
         sync_town_topology_fields(world, tid);
     }
 
-    // 5. Recompute contiguous multi-source BFS territory ownership grid.
+    // 5. Recompute contiguous multi-source BFS territory ownership grid & Gabriel Graph town edges.
     recompute_territory_owner(world);
+    rebuild_town_edges(world);
+}
+
+/// Builds the deterministic **Gabriel Graph** (`world.town_edges`) over all living towns,
+/// classifying each edge as `Overland`, `River`, `MountainPass`, or `SeaLane` and recording
+/// its natural chokepoint tile if any.
+pub fn rebuild_town_edges(world: &mut SimWorld) {
+    world.town_edges.clear();
+    type LivingTownNode = (TownId, (u16, u16), u16, Option<(u16, u16)>);
+    let living: Vec<LivingTownNode> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive)
+        .map(|t| (t.id, t.center, t.landmass_id, t.port_tile))
+        .collect();
+    let m = living.len();
+    if m < 2 {
+        return;
+    }
+
+    let mut line_buf: Vec<(u16, u16)> = Vec::with_capacity(96);
+    for i in 0..m {
+        let (id_a, pa, lm_a, port_a) = living[i];
+        for j in (i + 1)..m {
+            let (id_b, pb, lm_b, port_b) = living[j];
+            let dx = pa.0 as i64 - pb.0 as i64;
+            let dy = pa.1 as i64 - pb.1 as i64;
+            let d2_ab = (dx * dx + dy * dy) as u64;
+            if d2_ab == 0 {
+                continue;
+            }
+
+            // Gabriel Graph condition: no third living town lies strictly inside the diametral disk
+            let mut is_gabriel = true;
+            for (k, &(_, pk, _, _)) in living.iter().enumerate() {
+                if k == i || k == j {
+                    continue;
+                }
+                let dxa = pk.0 as i64 - pa.0 as i64;
+                let dya = pk.1 as i64 - pa.1 as i64;
+                let dxb = pk.0 as i64 - pb.0 as i64;
+                let dyb = pk.1 as i64 - pb.1 as i64;
+                let d2_ak = (dxa * dxa + dya * dya) as u64;
+                let d2_bk = (dxb * dxb + dyb * dyb) as u64;
+                if d2_ak.saturating_add(d2_bk) < d2_ab {
+                    is_gabriel = false;
+                    break;
+                }
+            }
+            if !is_gabriel {
+                continue;
+            }
+
+            let distance = ((d2_ab as f64).sqrt().round() as u16).max(1);
+            let same_landmass = lm_a != 0 && lm_a == lm_b;
+            let (kind, chokepoint_tile) = if same_landmass {
+                trace_cardinal_line(pa, pb, &mut line_buf);
+                let mut pass_choke = None;
+                let mut river_choke = None;
+                for &(lx, ly) in &line_buf {
+                    if !world.in_bounds(lx as i32, ly as i32) {
+                        continue;
+                    }
+                    match world.tile(lx, ly).terrain {
+                        TerrainKind::MountainPass if pass_choke.is_none() => {
+                            pass_choke = Some((lx, ly));
+                        }
+                        TerrainKind::River if river_choke.is_none() => {
+                            river_choke = Some((lx, ly));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(cp) = pass_choke {
+                    (EdgeKind::MountainPass, Some(cp))
+                } else if let Some(cp) = river_choke {
+                    (EdgeKind::River, Some(cp))
+                } else {
+                    (EdgeKind::Overland, None)
+                }
+            } else if let (Some(p_a), Some(p_b)) = (port_a, port_b) {
+                let wa = water_body_at(world, p_a.0, p_a.1);
+                let wb = water_body_at(world, p_b.0, p_b.1);
+                if wa != 0 && wa == wb {
+                    (EdgeKind::SeaLane, None)
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+
+            let (a, b) = if id_a <= id_b {
+                (id_a, id_b)
+            } else {
+                (id_b, id_a)
+            };
+            world.town_edges.push(TownEdge {
+                a,
+                b,
+                kind,
+                distance,
+                chokepoint_tile,
+            });
+        }
+    }
+    world.town_edges.sort_by_key(|e| (e.a, e.b));
 }
 
 /// Recomputes `SimWorld::territory_owner` (and syncs `Tile::owner_town`) via bounded
-/// multi-source Dijkstra/BFS weighted by `(pop + dev/2 + wall_tier * 15)` up to radius `12..=24`,
-/// stopping at `DeepOcean`, `ShallowWater`, and impassable `Mountain` peaks.
+/// power-weighted multi-source integer Dijkstra where expansion cost scales inversely with
+/// `development + wall_tier * 8 + garrison_strength`, while `Mountain`/`SnowPeak` ridges
+/// and `River`s add natural border resistance so rising capitals swell & snap along terrain.
 pub fn recompute_territory_owner(world: &mut SimWorld) {
     let w = world.width as usize;
     let h = world.height as usize;
@@ -496,6 +638,7 @@ pub fn recompute_territory_owner(world: &mut SimWorld) {
     type TerritoryNode = (u32, u16, u32, u16, u16);
     let mut heap: BinaryHeap<Reverse<TerritoryNode>> = BinaryHeap::new();
     let mut max_radius_by_town: Vec<u16> = vec![12; world.towns.len()];
+    let mut max_cost_by_town: Vec<u32> = vec![1600; world.towns.len()];
     let mut step_weight_by_town: Vec<u32> = vec![100; world.towns.len()];
     let use_sparse = n > 1_000_000;
     let mut dense_cost: Vec<u32> = if use_sparse { Vec::new() } else { vec![u32::MAX; n] };
@@ -509,11 +652,17 @@ pub fn recompute_territory_owner(world: &mut SimWorld) {
         if !world.in_bounds(cx as i32, cy as i32) {
             continue;
         }
-        let pop = town.residents.len() as u32;
-        let influence = pop + (town.development as u32) / 2 + (town.wall_tier as u32) * 15;
-        let max_r = (12 + influence / 10 + size_bonus).clamp(12, 24 + size_bonus) as u16;
-        let step_w = 120u32.saturating_sub((influence / 3).min(55)).max(55);
+        let power = (town.development as u32)
+            .saturating_add((town.wall_tier as u32) * 8)
+            .saturating_add(town.garrison_strength as u32);
+        let pop_bonus = (town.residents.len() as u32) / 5;
+        let effective_power = power.saturating_add(pop_bonus);
+        // Expansion step cost scales inversely with town power so rising capitals swell smoothly.
+        let step_w = (4800u32 / (40 + effective_power)).clamp(24, 120);
+        let max_r = (12 + effective_power / 8 + size_bonus).clamp(12, 28 + size_bonus) as u16;
+        let max_c = (16 + size_bonus).saturating_mul(100);
         max_radius_by_town[town.id.index()] = max_r;
+        max_cost_by_town[town.id.index()] = max_c;
         step_weight_by_town[town.id.index()] = step_w;
 
         let idx = (cy as usize) * w + (cx as usize);
@@ -539,7 +688,8 @@ pub fn recompute_territory_owner(world: &mut SimWorld) {
         }
         let tid = TownId(tid_raw);
         let max_r = max_radius_by_town[tid.index()];
-        if steps >= max_r {
+        let max_c = max_cost_by_town[tid.index()];
+        if steps >= max_r || cur_cost >= max_c {
             continue;
         }
         let step_w = step_weight_by_town[tid.index()];
@@ -553,18 +703,25 @@ pub fn recompute_territory_owner(world: &mut SimWorld) {
             let (ux, uy) = (nx as u16, ny as u16);
             let nidx = (uy as usize) * w + (ux as usize);
             let t = world.tiles[nidx].terrain;
-            if matches!(
-                t,
-                TerrainKind::DeepOcean | TerrainKind::ShallowWater | TerrainKind::Mountain
-            ) {
+            if matches!(t, TerrainKind::DeepOcean | TerrainKind::ShallowWater) {
+                continue;
+            }
+            // Mountain & SnowPeak ridges and Rivers add strong natural border resistance
+            // so borders snap cleanly along mountain crests and riverbanks.
+            if t.is_mountain() {
                 continue;
             }
             let terrain_mult = match t {
-                TerrainKind::River | TerrainKind::Lake => 135,
-                TerrainKind::Hills | TerrainKind::MountainPass | TerrainKind::Marsh => 120,
+                TerrainKind::River | TerrainKind::Lake => 220,
+                TerrainKind::MountainPass => 165,
+                TerrainKind::Hills | TerrainKind::Marsh => 140,
+                TerrainKind::DenseDeepwoods | TerrainKind::Jungle | TerrainKind::Taiga => 120,
                 _ => 100,
             };
             let next_cost = cur_cost.saturating_add((step_w * terrain_mult) / 100);
+            if next_cost > max_c {
+                continue;
+            }
             let prev_best = if use_sparse {
                 sparse_cost.get(&nidx).copied().unwrap_or(u32::MAX)
             } else {
@@ -684,6 +841,7 @@ pub fn invalidate_and_rebuild_incremental(world: &mut SimWorld) {
         sync_town_topology_fields(world, tid);
     }
     recompute_territory_owner(world);
+    rebuild_town_edges(world);
 }
 
 fn rebuild_landmasses_only(world: &mut SimWorld) {
@@ -890,6 +1048,9 @@ pub fn is_passable_on_foot(world: &SimWorld, x: u16, y: u16) -> bool {
         return false;
     }
     if matches!(tile.bridge, BridgeMaterial::Timber | BridgeMaterial::StoneArch) {
+        return true;
+    }
+    if tile.terrain == TerrainKind::ShallowWater && is_active_sunken_causeway_tile(world, x, y) {
         return true;
     }
     tile.terrain.is_walkable_land()
@@ -1144,12 +1305,15 @@ fn land_tile_step_cost(world: &SimWorld, idx: usize) -> u32 {
             TerrainKind::Plains
             | TerrainKind::FertileFloodplain
             | TerrainKind::Steppe
+            | TerrainKind::Savanna
             | TerrainKind::BeachSand
             | TerrainKind::Oasis => 5,
             TerrainKind::Forest
+            | TerrainKind::Taiga
             | TerrainKind::Tundra
             | TerrainKind::Desert
             | TerrainKind::SaltFlat => 7,
+            TerrainKind::Mountain | TerrainKind::SnowPeak => 255,
             _ => 9,
         }
     }
@@ -2749,5 +2913,69 @@ mod wave4_port_persistence_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave6_power_weighted_voronoi_territory_and_snowpeak_borders() {
+        let rules = WorldRules {
+            map_size: WorldSize::Standard,
+            wanderer_start: false,
+            starting_camps: Some(2),
+            ..WorldRules::default()
+        };
+        let mut world = SimWorld::new_with_rules(5151, WorldPreset::Classic, rules);
+
+        // Clear a clean open Plains arena
+        for y in 20..90 {
+            for x in 20..140 {
+                let t = world.tile_mut(x, y);
+                t.terrain = TerrainKind::Plains;
+                t.wall = WallKind::None;
+                t.bridge = BridgeMaterial::None;
+                t.road = RoadTier::None;
+            }
+        }
+        assert!(world.towns.len() >= 2);
+        let ta = world.towns[0].id;
+        let tb = world.towns[1].id;
+        world.town_mut(ta).unwrap().center = (55, 55);
+        world.town_mut(tb).unwrap().center = (75, 55);
+
+        // Give Town A much higher power (development + wall_tier * 8 + garrison_strength)
+        {
+            let a = world.town_mut(ta).unwrap();
+            a.development = 85;
+            a.wall_tier = 3;
+            a.garrison_strength = 60;
+        }
+        {
+            let b = world.town_mut(tb).unwrap();
+            b.development = 10;
+            b.wall_tier = 0;
+            b.garrison_strength = 5;
+        }
+        recompute_territory_owner(&mut world);
+
+        let a_tiles = world.territory_owner.iter().filter(|&&o| o == Some(ta)).count();
+        let b_tiles = world.territory_owner.iter().filter(|&&o| o == Some(tb)).count();
+        assert!(
+            a_tiles > b_tiles * 2,
+            "Stronger capital A ({}) must swell to claim >2x territory of weaker town B ({})",
+            a_tiles,
+            b_tiles
+        );
+
+        // Place an impassable SnowPeak wall between them at x=65
+        for y in 20..90 {
+            world.tile_mut(65, y).terrain = TerrainKind::SnowPeak;
+        }
+        assert!(!is_passable_on_foot(&world, 65, 55));
+        recompute_territory_owner(&mut world);
+        assert_eq!(world.tile(65, 55).owner_town, None, "SnowPeak ridge must block territory");
+        assert_ne!(
+            world.tile(67, 55).owner_town,
+            Some(ta),
+            "SnowPeak ridge must cleanly stop Town A's territory expansion"
+        );
     }
 }

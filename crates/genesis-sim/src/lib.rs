@@ -40,6 +40,12 @@ pub mod war;
 pub mod diagnostics;
 pub mod save;
 
+// Wave 6 — Story Engine modules
+pub mod arcs;
+pub mod director;
+pub mod narrative_db;
+pub mod struggles;
+
 pub use id::*;
 pub use rng::SimRng;
 pub use types::{

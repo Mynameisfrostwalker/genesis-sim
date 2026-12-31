@@ -125,6 +125,18 @@ pub fn seasonal_harvest_multiplier_bp(world: &SimWorld, town_id: TownId) -> u32 
         return 10_000;
     };
     let shielded = town_has_climate_shield(world, town_id);
+    let terrain = world.tile(town.center.0, town.center.1).terrain;
+    let lat_pct = ((town.center.1 as i32) * 100) / (world.height.max(1) as i32);
+    let is_north_or_high = lat_pct <= 35
+        || matches!(
+            terrain,
+            TerrainKind::Tundra | TerrainKind::Taiga | TerrainKind::Hills | TerrainKind::MountainPass
+        );
+    let is_south_or_arid = lat_pct >= 62
+        || matches!(
+            terrain,
+            TerrainKind::Savanna | TerrainKind::Steppe | TerrainKind::Desert
+        );
 
     let mut mult: i32 = match world.climate.cycle {
         ClimateCycle::Mild => 10_000,
@@ -132,6 +144,10 @@ pub fn seasonal_harvest_multiplier_bp(world: &SimWorld, town_id: TownId) -> u32 
         ClimateCycle::GreatDrought => {
             if shielded {
                 9_400
+            } else if is_south_or_arid {
+                4_800 // Great Drought scorches south/steppe/savanna hardest!
+            } else if matches!(terrain, TerrainKind::FertileFloodplain | TerrainKind::Jungle | TerrainKind::Taiga) {
+                7_400
             } else {
                 6_200
             }
@@ -139,6 +155,10 @@ pub fn seasonal_harvest_multiplier_bp(world: &SimWorld, town_id: TownId) -> u32 
         ClimateCycle::LittleIceAge => {
             if shielded {
                 9_200
+            } else if is_north_or_high {
+                5_400 // Little Ice Age hits north/highlands hardest!
+            } else if lat_pct >= 65 {
+                8_200
             } else {
                 7_200
             }
@@ -146,10 +166,12 @@ pub fn seasonal_harvest_multiplier_bp(world: &SimWorld, town_id: TownId) -> u32 
     };
 
     match town.weather {
-        WeatherKind::SpringRain => mult += 1_000,
+        WeatherKind::SpringRain => {
+            mult += if terrain == TerrainKind::Jungle { 1_500 } else { 1_000 };
+        }
         WeatherKind::DroughtHeat => {
             if !shielded {
-                mult -= 1_400;
+                mult -= if terrain == TerrainKind::Savanna { 2_200 } else { 1_400 };
             }
         }
         WeatherKind::SummerStorm | WeatherKind::AutumnGale => mult -= 500,
@@ -251,13 +273,29 @@ pub fn step_season_climate(world: &mut SimWorld) {
         // 1. River Floods (Spring/Autumn on floodplains/marsh or riverbanks)
         let near_river = matches!(terrain, TerrainKind::FertileFloodplain | TerrainKind::Marsh)
             || has_nearby_terrain(world, center, TerrainKind::River, 3);
+        let wet_spring = season == Season::Spring
+            && (world.town(tid).is_some_and(|t| t.weather == WeatherKind::SpringRain)
+                || cycle == ClimateCycle::BountifulEra);
+        let flood_chance = if cycle == ClimateCycle::GreatDrought {
+            4
+        } else if wet_spring {
+            24
+        } else {
+            14
+        };
         if matches!(season, Season::Spring | Season::Autumn)
             && near_river
-            && world.rng.chance_pct(if cycle == ClimateCycle::GreatDrought { 4 } else { 14 })
+            && world.rng.chance_pct(flood_chance)
         {
+            let has_canal_locks = world
+                .town(tid)
+                .is_some_and(|t| t.known_techs.contains(&TechId::CanalLocksAndDikes));
             let mut severity = world.rng.gen_range_u32(30, 80) as i32;
             if levees > 0 {
                 severity -= 35;
+            }
+            if has_canal_locks {
+                severity -= 45; // Canal Locks & Dikes prevent flood devastation!
             }
             if canals > 0 {
                 severity -= 15;
@@ -294,6 +332,39 @@ pub fn step_season_climate(world: &mut SimWorld) {
                         t.stockpiles[GoodKind::Grain as usize].saturating_sub(grain_loss);
                     t.unrest = t.unrest.saturating_add(sev / 18).min(100);
                 }
+                // Wet Spring floods risk damaging un-leveed FertileFloodplain buildings while refreshing soil!
+                if season == Season::Spring && levees == 0 {
+                    let b_ids: Vec<crate::id::BuildingId> = world
+                        .town(tid)
+                        .map(|t| t.buildings.clone())
+                        .unwrap_or_default();
+                    let dmg = (14 + sev / 5).min(30);
+                    for bid in b_ids {
+                        let Some((b_tile, b_kind)) = world
+                            .buildings
+                            .get(bid.index())
+                            .map(|b| (b.tile, b.kind))
+                        else {
+                            continue;
+                        };
+                        let bt = *world.tile(b_tile.0, b_tile.1);
+                        if bt.terrain == TerrainKind::FertileFloodplain && !bt.has_levee {
+                            if b_kind == BuildingKind::FarmPlot {
+                                if let Some(b) = world.buildings.get_mut(bid.index()) {
+                                    b.soil_health = b.soil_health.saturating_add(8).min(100);
+                                }
+                            } else if !matches!(
+                                b_kind,
+                                BuildingKind::TownHall | BuildingKind::Temple | BuildingKind::Dock
+                            ) && world.rng.chance_pct(45)
+                            {
+                                if let Some(b) = world.buildings.get_mut(bid.index()) {
+                                    b.condition = b.condition.saturating_sub(dmg).max(20);
+                                }
+                            }
+                        }
+                    }
+                }
                 // Floods enrich local soil fertility!
                 for dy in -2i32..=2 {
                     for dx in -2i32..=2 {
@@ -302,7 +373,7 @@ pub fn step_season_climate(world: &mut SimWorld) {
                         if world.in_bounds(nx, ny) {
                             let tile = world.tile_mut(nx as u16, ny as u16);
                             if !tile.terrain.is_water() {
-                                tile.fertility = tile.fertility.saturating_add(3).min(100);
+                                tile.fertility = tile.fertility.saturating_add(4).min(100);
                             }
                         }
                     }
@@ -378,10 +449,13 @@ pub fn step_season_climate(world: &mut SimWorld) {
             }
         }
 
-        // 4. Winter Predator Packs (Deepwoods/Forest/Tundra frontier towns)
+        // 4. Winter Predator Packs (Deepwoods/Forest/Taiga/Tundra frontier towns)
         let wild_frontier = matches!(
             terrain,
-            TerrainKind::Forest | TerrainKind::DenseDeepwoods | TerrainKind::Tundra
+            TerrainKind::Forest
+                | TerrainKind::DenseDeepwoods
+                | TerrainKind::Taiga
+                | TerrainKind::Tundra
         );
         if season == Season::Winter && wild_frontier && wall_tier == 0 && world.rng.chance_pct(18) {
             let sev = world.rng.gen_range_u32(20, 60) as u8;
@@ -427,13 +501,59 @@ pub fn step_season_climate(world: &mut SimWorld) {
         }
     }
 
-    // Gently roam deer herds across nearby walkable tiles (never onto water!)
+    // Seasonal biome-flavored wildlife migration & hunting pressure near dense towns (pop >= 40)
+    let dense_towns: Vec<(TownId, (u16, u16))> = world
+        .towns
+        .iter()
+        .filter(|t| t.alive && t.residents.len() >= 40)
+        .map(|t| (t.id, t.center))
+        .collect();
     let herd_count = world.deer_herds.len();
     for i in 0..herd_count {
         let cur = world.deer_herds[i].tile;
         world.deer_herds[i].prev_tile = cur;
-        let dx = world.rng.gen_inclusive_i32(-2, 2);
-        let dy = world.rng.gen_inclusive_i32(-2, 2);
+        let cur_terrain = world.tile(cur.0, cur.1).terrain;
+
+        // Check hunting pressure from nearby dense towns (<= 6 tiles)
+        let nearby_dense = dense_towns.iter().find(|&&(_, tc)| {
+            tc.0.abs_diff(cur.0).max(tc.1.abs_diff(cur.1)) <= 6
+        });
+        let (dx, dy) = if let Some(&(dtid, tc)) = nearby_dense {
+            // Hunting pressure trims herd count, provides wild game food, and drives herd away!
+            if world.deer_herds[i].count > 1 {
+                world.deer_herds[i].count = world.deer_herds[i].count.saturating_sub(1);
+                if let Some(dt) = world.town_mut(dtid) {
+                    dt.stockpiles[GoodKind::Grain as usize] =
+                        dt.stockpiles[GoodKind::Grain as usize].saturating_add(2);
+                }
+            }
+            let away_x = (cur.0 as i32 - tc.0 as i32).signum() * 2;
+            let away_y = (cur.1 as i32 - tc.1 as i32).signum() * 2;
+            (
+                away_x + world.rng.gen_inclusive_i32(-1, 1),
+                away_y + world.rng.gen_inclusive_i32(-1, 1),
+            )
+        } else {
+            // Quiet wildlands recover herd size in Spring/Summer
+            let far_from_dense = dense_towns.iter().all(|&(_, tc)| {
+                tc.0.abs_diff(cur.0).max(tc.1.abs_diff(cur.1)) > 10
+            });
+            if far_from_dense && matches!(season, Season::Spring | Season::Summer) {
+                world.deer_herds[i].count = world.deer_herds[i].count.saturating_add(1).min(8);
+            }
+            // Seasonal biome-flavored migration (boreal/tundra herds drift south in Autumn/Winter, north in Spring/Summer)
+            let lat_bias_y = match (season, cur_terrain) {
+                (Season::Autumn | Season::Winter, TerrainKind::Tundra | TerrainKind::Taiga) => {
+                    world.rng.gen_inclusive_i32(0, 2)
+                }
+                (Season::Spring | Season::Summer, TerrainKind::Plains | TerrainKind::Savanna | TerrainKind::Forest) => {
+                    world.rng.gen_inclusive_i32(-2, 0)
+                }
+                _ => world.rng.gen_inclusive_i32(-2, 2),
+            };
+            (world.rng.gen_inclusive_i32(-2, 2), lat_bias_y)
+        };
+
         let nx = cur.0 as i32 + dx;
         let ny = cur.1 as i32 + dy;
         if world.in_bounds(nx, ny)
@@ -445,8 +565,11 @@ pub fn step_season_climate(world: &mut SimWorld) {
     }
 }
 
-/// Annual multi-year `ClimateCycle` oscillation (5-10 year eras).
+/// Annual multi-year `ClimateCycle` oscillation (5-10 year eras) & systemic Global Crises.
 pub fn step_year_climate(world: &mut SimWorld) {
+    // Evaluate systemic global crises (replaces blind `year % 15` dice rolls!)
+    maybe_trigger_systemic_crisis(world);
+
     if world.climate.cycle_years_remaining > 1 {
         world.climate.cycle_years_remaining -= 1;
         return;
@@ -521,6 +644,175 @@ pub fn step_year_climate(world: &mut SimWorld) {
     for town in &mut world.towns {
         if town.alive && !town.weather.is_valid_for_season(season) {
             town.weather = w;
+        }
+    }
+}
+
+/// Systemic Global Crises (replaces blind `year % 15` dice rolls):
+/// 1. Crowded unsanitary trade hub -> Great Pestilence
+/// 2. High `clerical_decadence` dominant faith -> Great Schism (targeting that faith's towns!)
+/// 3. Era IV+ high-tax / high-autonomy towns with `Broadsheets`/`GuildCharters` -> Charter Wave
+pub fn maybe_trigger_systemic_crisis(world: &mut SimWorld) {
+    let year = world.clock.year;
+    if year < 50 {
+        return;
+    }
+    let recent_crisis = world.chronicle.iter().rev().take(120).any(|e| {
+        e.major
+            && year < e.year.saturating_add(45)
+            && e.headline.starts_with("Global Crisis:")
+    });
+    if recent_crisis {
+        return;
+    }
+
+    // 1. Systemic Great Pestilence: crowded unsanitary trade hub without PublicHospitals
+    if world.plagues.iter().all(|p| !p.active) {
+        let hub = world
+            .towns
+            .iter()
+            .filter(|t| {
+                if !t.alive || t.plague_id.is_some() || t.residents.len() < 28 {
+                    return false;
+                }
+                let trade_hub = t.trade_trips_this_year.max(t.trade_trips_last_year) >= 3
+                    || t.has_ocean_access;
+                let has_hospitals = t.known_techs.contains(&TechId::PublicHospitals);
+                let has_apoth = t.buildings.iter().any(|bid| {
+                    world
+                        .buildings
+                        .get(bid.index())
+                        .is_some_and(|b| b.kind == BuildingKind::Apothecary)
+                });
+                let unsanitary = t.granary_food < (t.residents.len() as u32) * 3
+                    || !has_apoth
+                    || (world.tile(t.center.0, t.center.1).terrain == TerrainKind::Jungle
+                        && !t.known_techs.contains(&TechId::Herbalism));
+                trade_hub && !has_hospitals && unsanitary
+            })
+            .max_by_key(|t| t.residents.len() + (t.trade_trips_last_year as usize) * 2)
+            .map(|t| t.id);
+
+        if let Some(epicenter) = hub {
+            if world.rng.chance_pct(22) {
+                let pid = crate::plague::spawn_plague_at_town(
+                    world,
+                    epicenter,
+                    Some(format!("The Great Pestilence of Year {}", year)),
+                    28,
+                    "Crowded wharves and unsanitary markets at a bustling trade hub ignited a virulent epidemic.",
+                );
+                let origin_cid = pid.and_then(|id| {
+                    world
+                        .plagues
+                        .get(id.index())
+                        .and_then(|w| w.origin_chronicle_id)
+                });
+                crate::chronicle::log_chronicle(
+                    world,
+                    ChronicleCategory::Climate,
+                    true,
+                    format!("Global Crisis: The Great Pestilence of Year {}", year),
+                    "Crowded, unsanitary trade hubs carried a generation-defining epidemic along merchant lanes."
+                        .to_string(),
+                    Some(epicenter),
+                    world.town(epicenter).map(|t| t.center),
+                    Vec::new(),
+                    origin_cid,
+                );
+                return;
+            }
+        }
+    }
+
+    // 2. Systemic Great Schism: dominant faith (>= 2 living towns) with high `clerical_decadence`
+    let mut decadent_faith: Option<(crate::id::FaithId, String, Vec<TownId>)> = None;
+    for faith in &world.faiths {
+        if faith.clerical_decadence < 50 && !(faith.clerical_decadence >= 42 && faith.fervor <= 55) {
+            continue;
+        }
+        let faith_towns: Vec<TownId> = world
+            .towns
+            .iter()
+            .filter(|t| t.alive && t.faith_id == Some(faith.id))
+            .map(|t| t.id)
+            .collect();
+        if faith_towns.len() >= 2 {
+            decadent_faith = Some((faith.id, faith.name.clone(), faith_towns));
+            break;
+        }
+    }
+    if let Some((fid, fname, faith_towns)) = decadent_faith {
+        if world.rng.chance_pct(28) {
+            if let Some(f) = world.faiths.get_mut(fid.index()) {
+                f.fervor = f.fervor.saturating_sub(18).max(18);
+                f.clerical_decadence = f.clerical_decadence.saturating_sub(15);
+            }
+            for &tid in &faith_towns {
+                if let Some(t) = world.town_mut(tid) {
+                    t.unrest = t.unrest.saturating_add(16).min(100);
+                }
+            }
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Faith,
+                true,
+                format!("Global Crisis: The Great Schism of Year {}", year),
+                format!(
+                    "Mounting clerical decadence within {} fractured temples and sparked reformist upheaval across its towns.",
+                    fname
+                ),
+                faith_towns.first().copied(),
+                None,
+                Vec::new(),
+                None,
+            );
+            return;
+        }
+    }
+
+    // 3. Systemic Charter Wave: Era IV+ high-tax / high-autonomy towns with Broadsheets or GuildCharters
+    if world.highest_era() >= Era::Era4 {
+        let restless_charter_towns: Vec<TownId> = world
+            .towns
+            .iter()
+            .filter(|t| {
+                if !t.alive || t.residents.len() < 12 {
+                    return false;
+                }
+                let has_press_or_guild = t.known_techs.contains(&TechId::Broadsheets)
+                    || t.known_techs.contains(&TechId::GuildCharters);
+                if !has_press_or_guild {
+                    return false;
+                }
+                let top_realm = crate::titles::top_liege(world, t.barony_title);
+                let high_tax = world
+                    .title(top_realm)
+                    .is_some_and(|ti| ti.tax_law == ObligationLevel::High);
+                high_tax || t.colonial_autonomy_desire >= 40
+            })
+            .map(|t| t.id)
+            .collect();
+        if restless_charter_towns.len() >= 2 && world.rng.chance_pct(26) {
+            for &tid in &restless_charter_towns {
+                if let Some(t) = world.town_mut(tid) {
+                    t.unrest = t.unrest.saturating_add(16).min(100);
+                    t.colonial_autonomy_desire =
+                        t.colonial_autonomy_desire.saturating_add(18).min(100);
+                }
+            }
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Politics,
+                true,
+                format!("Global Crisis: The Charter Wave of Year {}", year),
+                "Broadsheets and guild charters galvanized heavily taxed and restless towns into demanding constitutional rights."
+                    .to_string(),
+                restless_charter_towns.first().copied(),
+                None,
+                Vec::new(),
+                None,
+            );
         }
     }
 }

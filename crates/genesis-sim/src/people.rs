@@ -73,9 +73,6 @@ pub fn is_walkable_villager_tile(world: &SimWorld, x: u16, y: u16) -> bool {
     ) {
         return true;
     }
-    if tile.terrain == TerrainKind::River && tile.road == crate::types::RoadTier::None {
-        return false;
-    }
     tile.terrain.is_walkable_land()
 }
 
@@ -105,9 +102,6 @@ fn is_walkable_tile_slice(
         crate::types::BridgeMaterial::Timber | crate::types::BridgeMaterial::StoneArch
     ) {
         return true;
-    }
-    if tile.terrain == TerrainKind::River && tile.road == crate::types::RoadTier::None {
-        return false;
     }
     tile.terrain.is_walkable_land()
 }
@@ -433,6 +427,12 @@ pub fn describe_villager_live_action(world: &SimWorld, pid: PersonId) -> String 
                     crate::types::FieldMissionKind::CampMarch(_) => {
                         "Marching with a roving band, because the road is their home".to_string()
                     }
+                    crate::types::FieldMissionKind::EconomicMigrant => {
+                        format!("Migrating from {} in search of better wages and hearth", town_name)
+                    }
+                    crate::types::FieldMissionKind::RefugeeExodus => {
+                        format!("Fleeing terminal famine from {} with kin", town_name)
+                    }
                 }
             }
         }
@@ -639,6 +639,10 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
     // Pre-collect nearby town centers & campfire positions for O(1) dusk gathering
     let town_centers: Vec<(u16, u16)> = world.towns.iter().map(|t| t.center).collect();
     let town_under_siege: Vec<bool> = world.towns.iter().map(|t| t.under_siege.is_some()).collect();
+    let has_roaming_nomads = world
+        .wanderer_bands
+        .iter()
+        .any(|b| b.is_nomadic && b.founded_town.is_none());
 
     for idx in 0..people_len {
         let (alive, pid, age, role, carrying, cur_tile, home_town, activity_task, is_field) = {
@@ -647,10 +651,18 @@ pub fn step_visual_kinematics(world: &mut SimWorld, dt_secs: f32, speed_mult: f3
                 ActivityMode::InTown { task } => Some(task),
                 _ => None,
             };
-            let in_field = matches!(
-                p.activity,
-                ActivityMode::InFieldMission { .. } | ActivityMode::InArmy { .. }
-            );
+            let is_roaming_band_member = has_roaming_nomads
+                && world
+                    .wanderer_bands
+                    .iter()
+                    .any(|b| b.is_nomadic && b.founded_town.is_none() && b.members.contains(&p.id));
+            let in_field = is_roaming_band_member
+                || matches!(
+                    p.activity,
+                    ActivityMode::InFieldMission { .. }
+                        | ActivityMode::InArmy { .. }
+                        | ActivityMode::WildernessExile { .. }
+                );
             (
                 p.alive,
                 p.id,
@@ -949,9 +961,9 @@ pub fn step_day_wanderer_bands(world: &mut SimWorld) {
             let w_max = world.width as i32 - 1;
             let h_max = world.height as i32 - 1;
             for (mi, &pid) in members.iter().enumerate() {
-                let (ox, oy) = ring_offset(mi);
-                let px = (next.0 as i32 + (ox / 2)).clamp(0, w_max) as u16;
-                let py = (next.1 as i32 + (oy / 2)).clamp(0, h_max) as u16;
+                let (ox, oy) = if mi == 0 { (0, 0) } else { ring_offset(mi) };
+                let px = (next.0 as i32 + ox.clamp(-2, 2)).clamp(0, w_max) as u16;
+                let py = (next.1 as i32 + oy.clamp(-2, 2)).clamp(0, h_max) as u16;
                 let dest = if is_walkable_villager_tile(world, px, py) {
                     (px, py)
                 } else {
@@ -961,10 +973,13 @@ pub fn step_day_wanderer_bands(world: &mut SimWorld) {
                     if p.alive {
                         p.prev_tile = p.tile;
                         p.tile = dest;
-                        p.walk_target = Some(target);
+                        p.walk_target = None;
+                        p.walk_path.clear();
                         p.activity = ActivityMode::InTown {
                             task: if mi == 0 {
                                 TownTask::Exploring
+                            } else if mi % 3 == 1 {
+                                TownTask::ChoppingWood
                             } else {
                                 TownTask::Foraging
                             },
@@ -1026,6 +1041,10 @@ pub fn record_terrain_discovery(world: &mut SimWorld, person_id: PersonId, cente
             TerrainKind::Marsh => Some("the marshlands"),
             TerrainKind::Steppe => Some("the open steppe"),
             TerrainKind::River => Some("the great river"),
+            TerrainKind::Jungle => Some("the emerald jungle"),
+            TerrainKind::Savanna => Some("the sunlit savanna"),
+            TerrainKind::Taiga => Some("the northern taiga"),
+            TerrainKind::SnowPeak => Some("the snow-crowned peaks"),
             _ => None,
         };
         let Some(label) = phrase else {
@@ -1603,6 +1622,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                 c.library_b = None;
                 c.guardhouse_b = None;
                 c.dock_b = None;
+                c.graveyard_b = None;
                 c.dwellings.clear();
                 c.farms.clear();
                 c.workshops.clear();
@@ -1618,6 +1638,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                             BuildingKind::Library => c.library_b = Some((bid, b.tile)),
                             BuildingKind::Guardhouse => c.guardhouse_b = Some((bid, b.tile)),
                             BuildingKind::Dock => c.dock_b = Some((bid, b.tile)),
+                            BuildingKind::Graveyard => c.graveyard_b = Some((bid, b.tile)),
                             BuildingKind::Dwelling => c.dwellings.push((bid, b.tile)),
                             BuildingKind::FarmPlot | BuildingKind::Pasture => {
                                 c.farms.push((bid, b.tile))
@@ -1650,7 +1671,10 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                             continue;
                         }
                         let t = world.tiles[(uy as usize) * (width as usize) + (ux as usize)].terrain;
-                        if matches!(t, TerrainKind::Forest | TerrainKind::DenseDeepwoods) {
+                        if matches!(
+                            t,
+                            TerrainKind::Forest | TerrainKind::DenseDeepwoods | TerrainKind::Taiga
+                        ) {
                             c.forest_edges[c.forest_len] = (ux, uy);
                             c.forest_len += 1;
                         } else if matches!(t, TerrainKind::Hills | TerrainKind::MountainPass) {
@@ -1684,6 +1708,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
 
             // Disjoint field borrows: ZERO double lookups in world.people and ZERO heap allocs!
             let residents = &world.towns[t_idx].residents;
+            let town_buildings = &world.towns[t_idx].buildings;
             let people = &mut world.people;
             let tiles = &world.tiles;
             let road_wear = &mut world.road_wear;
@@ -1691,6 +1716,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
             let properties = &world.properties;
             let rng = &mut world.rng;
             let cache = &world.town_anchors_cache[t_idx];
+            let graveyard_b = cache.graveyard_b;
 
             let town_hall_b = cache.town_hall_b;
             let temple_b = cache.temple_b;
@@ -1846,23 +1872,95 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                     }
                 };
 
-                let (farm_b, smithy_b) = if need_work {
-                    let owned_work_b = if !p.owned_properties.is_empty() {
-                        p.owned_properties.iter().find_map(|&prid| {
-                            properties.get(prid.index()).and_then(|pr| {
-                                if pr.kind != BuildingKind::Dwelling {
-                                    buildings
-                                        .get(pr.building_id.index())
-                                        .map(|b| (b.id, b.tile, b.kind))
-                                } else {
-                                    None
+                let (farm_b, smithy_b, workplace_destroyed) = if need_work {
+                    // Check exact `Person.workplace` binding first (fixes flat `workshops` modulo bug!)
+                    let mut wp_broken = false;
+                    let mut bound_wp = p.workplace.and_then(|bid| {
+                        let b = buildings.get(bid.index())?;
+                        if b.town_id == town_id && b.condition > 0 {
+                            Some((b.id, b.tile, b.kind))
+                        } else {
+                            wp_broken = true;
+                            None
+                        }
+                    });
+                    if wp_broken {
+                        p.workplace = None;
+                        p.stress = p.stress.saturating_add(4).min(100);
+                    }
+                    // Auto-bind to an exact matching building kind in this town if unbound
+                    if bound_wp.is_none() && !wp_broken {
+                        let want_kind = |k: BuildingKind| -> bool {
+                            match role {
+                                SocialRole::Ruler { .. } => k == BuildingKind::TownHall,
+                                SocialRole::Clergy { .. } => k == BuildingKind::Temple,
+                                SocialRole::ImpoverishedGentry { .. } => {
+                                    matches!(k, BuildingKind::Guardhouse | BuildingKind::TownHall)
                                 }
-                            })
-                        })
-                    } else {
-                        None
-                    };
-                    let fb = owned_work_b
+                                SocialRole::Burgher { craft, .. } => match craft {
+                                    CraftKind::Blacksmith => k == BuildingKind::Smithy,
+                                    CraftKind::Miller => k == BuildingKind::Windmill,
+                                    CraftKind::Weaver => k == BuildingKind::Weaver,
+                                    CraftKind::PotterKiln => k == BuildingKind::Kiln,
+                                    CraftKind::Tavernkeep => k == BuildingKind::Tavern,
+                                    CraftKind::Merchant => {
+                                        matches!(k, BuildingKind::Market | BuildingKind::Dock)
+                                    }
+                                    CraftKind::Scholar => k == BuildingKind::Library,
+                                    CraftKind::Apothecary => k == BuildingKind::Apothecary,
+                                    CraftKind::Shipwright => k == BuildingKind::Dock,
+                                    CraftKind::MasonBuilder => {
+                                        matches!(k, BuildingKind::Kiln | BuildingKind::TownHall)
+                                    }
+                                },
+                                SocialRole::Commoner { work } => match work {
+                                    CommonerWork::FreeholderFarmer | CommonerWork::TenantFarmer => {
+                                        matches!(k, BuildingKind::FarmPlot | BuildingKind::Pasture)
+                                    }
+                                    CommonerWork::Shepherd => {
+                                        matches!(k, BuildingKind::Pasture | BuildingKind::FarmPlot)
+                                    }
+                                    CommonerWork::Fisher | CommonerWork::Sailor => {
+                                        k == BuildingKind::Dock
+                                    }
+                                    CommonerWork::Watchman => k == BuildingKind::Guardhouse,
+                                    _ => false,
+                                },
+                                _ => false,
+                            }
+                        };
+                        let owned_match = p.owned_properties.iter().find_map(|&prid| {
+                            let pr = properties.get(prid.index())?;
+                            let b = buildings.get(pr.building_id.index())?;
+                            if b.town_id == town_id && b.condition > 0 && want_kind(b.kind) {
+                                Some((b.id, b.tile, b.kind))
+                            } else {
+                                None
+                            }
+                        });
+                        let town_match = owned_match.or_else(|| {
+                            let mut matches_found = 0usize;
+                            let mut chosen = None;
+                            for &bid in town_buildings {
+                                if let Some(b) = buildings.get(bid.index()) {
+                                    if b.condition > 0 && want_kind(b.kind) {
+                                        if matches_found == 0
+                                            || (pid.0 as usize).is_multiple_of(matches_found + 1)
+                                        {
+                                            chosen = Some((b.id, b.tile, b.kind));
+                                        }
+                                        matches_found += 1;
+                                    }
+                                }
+                            }
+                            chosen
+                        });
+                        if let Some((bid, tile, k)) = town_match {
+                            p.workplace = Some(bid);
+                            bound_wp = Some((bid, tile, k));
+                        }
+                    }
+                    let fb = bound_wp
                         .and_then(|(bid, tile, k)| {
                             if matches!(k, BuildingKind::FarmPlot | BuildingKind::Pasture) {
                                 Some((bid, tile))
@@ -1877,7 +1975,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                                 Some(farms[(pid.0 as usize) % farms.len()])
                             }
                         });
-                    let sb = owned_work_b
+                    let sb = bound_wp
                         .and_then(|(bid, tile, k)| {
                             if !matches!(
                                 k,
@@ -1897,9 +1995,9 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                                 Some(workshops[(pid.0 as usize) % workshops.len()])
                             }
                         });
-                    (fb, sb)
+                    (fb, sb, wp_broken)
                 } else {
-                    (None, None)
+                    (None, None, false)
                 };
 
                 let day_salt = total_days as usize + pid.0 as usize;
@@ -2377,38 +2475,254 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                     }
                 };
 
-                let (new_task, mut dest_tile) = if !under_siege && phase != DayPhase::Night {
-                    if thirst < 45 || hunger < 45 {
-                        if role.is_exempt_from_menial_labor() {
-                            (
-                                TownTask::Feasting,
-                                town_hall_b
-                                    .or(tavern_b)
-                                    .map(|x| x.1)
-                                    .unwrap_or_else(&resolve_home_tile),
-                            )
-                        } else if thirst < 45 {
-                            (TownTask::Idle, well_b.map(|x| x.1).unwrap_or(center))
-                        } else if let Some((_, gt)) = granary_b.or(market_b).or(tavern_b) {
-                            (TownTask::Socializing, gt)
+                // Living 4-Phase Integer Utility AI + Visible Interruption Rules!
+                // Evaluates local affordances (Work, Eat/Buy Food, Rest, Tavern/Socialize,
+                // Temple/Pray, Graveyard/Mourn, Train/Study, Market/Browse) weighted by MindAxes,
+                // traits, life stage, and decaying memory modifiers — while strictly respecting
+                // `occ_locked` DailyOrder and siege/famine/grief/destroyed-workplace interruptions.
+                let is_grieving = p
+                    .cooldowns
+                    .get("mod_grieving")
+                    .is_some_and(|&exp| exp > total_days);
+                let is_elder = p.age >= 53;
+                let is_young_adult = (16..=28).contains(&p.age);
+                let mind = p.mind;
+                let health = p.health;
+                let stress = p.stress;
+                let wealth = p.wealth;
+
+                let (new_task, mut dest_tile) = if occ_locked {
+                    (new_task, dest_tile)
+                } else if workplace_destroyed && need_work {
+                    // Interruption 1: Destroyed workplace -> visibly react (haul at scaffold or forage/idle)
+                    if !under_siege && !active_scaffolds.is_empty() {
+                        let (sc_tile, needs_stone) =
+                            active_scaffolds[(pid.0 as usize) % active_scaffolds.len()];
+                        carry = if needs_stone {
+                            CarryKind::Stone
                         } else {
-                            (TownTask::Foraging, center)
-                        }
-                    } else if energy < 35 {
-                        (TownTask::Sleeping, resolve_home_tile())
-                    } else if company < 45 {
+                            CarryKind::Timber
+                        };
+                        (TownTask::Hauling, sc_tile)
+                    } else {
+                        (TownTask::Idle, center)
+                    }
+                } else if under_siege {
+                    // Interruption 2: Siege horn -> Watchmen/Knights/Nobles defend; civilians shelter inside perimeter
+                    if matches!(
+                        role,
+                        SocialRole::Commoner {
+                            work: CommonerWork::Watchman
+                        } | SocialRole::ImpoverishedGentry { .. }
+                    ) || p.is_knight
+                    {
+                        carry = CarryKind::Torch;
                         (
-                            TownTask::Socializing,
-                            tavern_b
-                                .or(town_hall_b)
-                                .map(|x| x.1)
-                                .unwrap_or_else(&resolve_social_tile),
+                            TownTask::Patrolling,
+                            guardhouse_b.map(|x| x.1).unwrap_or(center),
                         )
+                    } else if phase == DayPhase::Night {
+                        (TownTask::Sleeping, resolve_home_tile())
                     } else {
                         (new_task, dest_tile)
                     }
+                } else if !town_has_food && hunger < 65 && phase != DayPhase::Night {
+                    // Interruption 3: Dry granary -> hungry villagers break routine to forage or gather at granary
+                    if !role.is_exempt_from_menial_labor() {
+                        (
+                            TownTask::Foraging,
+                            pick_walkable_ring_tile_slice(
+                                tiles,
+                                width,
+                                height,
+                                center,
+                                4 + (day_salt % 4) as i32,
+                                day_salt,
+                            )
+                            .unwrap_or(center),
+                        )
+                    } else {
+                        (
+                            TownTask::Inspecting,
+                            granary_b.or(town_hall_b).map(|x| x.1).unwrap_or(center),
+                        )
+                    }
+                } else if is_grieving && matches!(phase, DayPhase::Dawn | DayPhase::Dusk) {
+                    // Interruption 4: Spouse/kin death -> mourn at Graveyard (or Temple/Home)
+                    let mourn_tile = graveyard_b
+                        .or(temple_b)
+                        .map(|x| x.1)
+                        .unwrap_or_else(&resolve_home_tile);
+                    (TownTask::Idle, mourn_tile)
                 } else {
-                    (new_task, dest_tile)
+                    // Integer Utility AI scoring across 8 local affordances
+                    let mut best_score: i32 = match phase {
+                        DayPhase::Dawn | DayPhase::Day => {
+                            68 + (mind.ambitious_vs_content as i32) / 5
+                                - if is_elder { 14 } else { 0 }
+                        }
+                        DayPhase::Dusk => 22,
+                        DayPhase::Night => {
+                            if matches!(
+                                role,
+                                SocialRole::Commoner {
+                                    work: CommonerWork::Watchman
+                                }
+                            ) {
+                                90
+                            } else {
+                                10
+                            }
+                        }
+                    };
+                    let mut chosen = (new_task, dest_tile);
+
+                    // 1. Eat / Drink / Buy Food
+                    if thirst < 52 || hunger < 52 {
+                        let food_score =
+                            (100 - hunger.min(thirst) as i32) * 2 + if phase == DayPhase::Night { -35 } else { 15 };
+                        if food_score > best_score {
+                            best_score = food_score;
+                            chosen = if role.is_exempt_from_menial_labor() {
+                                (
+                                    TownTask::Feasting,
+                                    town_hall_b
+                                        .or(tavern_b)
+                                        .map(|x| x.1)
+                                        .unwrap_or_else(&resolve_home_tile),
+                                )
+                            } else if thirst < hunger {
+                                (TownTask::Idle, well_b.map(|x| x.1).unwrap_or(center))
+                            } else if let Some((_, gt)) = granary_b.or(market_b).or(tavern_b) {
+                                (TownTask::Trading, gt)
+                            } else {
+                                (TownTask::Foraging, center)
+                            };
+                        }
+                    }
+
+                    // 2. Rest at Home (healthy villagers ALWAYS wake up at Dawn/Day!)
+                    let rest_score = match phase {
+                        DayPhase::Night => 95,
+                        DayPhase::Dusk => {
+                            if energy < 25 || health < 35 {
+                                80
+                            } else if is_elder {
+                                42
+                            } else {
+                                10
+                            }
+                        }
+                        DayPhase::Dawn | DayPhase::Day => {
+                            if energy < 20 || health < 30 {
+                                82
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    if rest_score > best_score
+                        && !(phase == DayPhase::Night
+                            && matches!(
+                                role,
+                                SocialRole::Commoner {
+                                    work: CommonerWork::Watchman
+                                }
+                            ))
+                    {
+                        best_score = rest_score;
+                        chosen = (TownTask::Sleeping, resolve_home_tile());
+                    }
+
+                    // 3. Tavern / Socialize
+                    if phase != DayPhase::Night {
+                        let soc_score = if phase == DayPhase::Dusk { 54 } else { 18 }
+                            + ((60 - company as i32).max(0))
+                            + (mind.gregarious_vs_shy as i32) / 3
+                            + (stress as i32) / 4;
+                        if soc_score > best_score {
+                            best_score = soc_score;
+                            chosen = (
+                                TownTask::Socializing,
+                                tavern_b
+                                    .or(well_b)
+                                    .map(|x| x.1)
+                                    .unwrap_or_else(&resolve_social_tile),
+                            );
+                        }
+                    }
+
+                    // 4. Temple / Pray
+                    if let Some((_, t_tile)) = temple_b {
+                        if phase != DayPhase::Night {
+                            let pray_score = if matches!(phase, DayPhase::Dawn | DayPhase::Dusk) {
+                                30
+                            } else {
+                                12
+                            } + (mind.zealous_vs_cynical as i32) / 2
+                                + (stress as i32) / 3
+                                + if is_elder { 16 } else { 0 }
+                                + if is_grieving { 28 } else { 0 };
+                            if pray_score > best_score {
+                                best_score = pray_score;
+                                chosen = (TownTask::Preaching, t_tile);
+                            }
+                        }
+                    }
+
+                    // 5. Graveyard / Mourn
+                    if let Some((_, g_tile)) = graveyard_b {
+                        if is_grieving && phase != DayPhase::Night {
+                            let mourn_score = 78 + (stress as i32) / 4;
+                            if mourn_score > best_score {
+                                best_score = mourn_score;
+                                chosen = (TownTask::Idle, g_tile);
+                            }
+                        }
+                    }
+
+                    // 6. Train / Study (young adults, knights, gentry, scholars)
+                    if phase != DayPhase::Night {
+                        let train_score = if matches!(
+                            role,
+                            SocialRole::ImpoverishedGentry { .. }
+                        ) || p.is_knight
+                        {
+                            64 + (mind.brave_vs_cautious as i32) / 3
+                        } else if is_young_adult {
+                            36 + (mind.ambitious_vs_content as i32) / 3
+                        } else {
+                            14
+                        };
+                        if train_score > best_score {
+                            if let Some((_, gh)) = guardhouse_b {
+                                if p.skills.combat >= p.skills.scholarship || p.is_knight {
+                                    best_score = train_score;
+                                    chosen = (TownTask::TrainingAtArms, gh);
+                                }
+                            }
+                            if let Some((_, lib)) = library_b {
+                                if p.skills.scholarship > p.skills.combat && train_score > best_score
+                                {
+                                    best_score = train_score;
+                                    chosen = (TownTask::Studying, lib);
+                                }
+                            }
+                        }
+                    }
+
+                    // 7. Market / Browse
+                    if let Some((_, m_tile)) = market_b.or(dock_b) {
+                        if matches!(phase, DayPhase::Dawn | DayPhase::Dusk) && wealth >= 20 {
+                            let browse_score =
+                                38 - (mind.generous_vs_greedy as i32) / 3 + (wealth.min(80) as i32) / 4;
+                            if browse_score > best_score {
+                                chosen = (TownTask::Trading, m_tile);
+                            }
+                        }
+                    }
+
+                    chosen
                 };
 
                 if under_siege
@@ -2496,7 +2810,7 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                         if final_task == TownTask::Patrolling {
                             p.energy = energy.saturating_sub(6).max(20);
                         } else {
-                            p.energy = energy.saturating_add(22).min(100);
+                            p.energy = energy.saturating_add(34).min(100);
                         }
                         p.hunger = if town_has_food {
                             hunger.saturating_sub(4).max(20.min(hunger))
@@ -2507,7 +2821,11 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                         p.company = company.saturating_sub(2).max(25);
                     }
                     DayPhase::Dawn => {
-                        p.energy = energy.saturating_sub(6).max(20);
+                        p.energy = if final_task == TownTask::Sleeping {
+                            energy.saturating_add(24).min(100)
+                        } else {
+                            energy.saturating_sub(6).max(20)
+                        };
                         p.company = company.saturating_sub(4).max(25);
                         if !under_siege {
                             if town_has_food {
@@ -2519,7 +2837,11 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                         }
                     }
                     DayPhase::Day => {
-                        p.energy = energy.saturating_sub(12).max(20);
+                        p.energy = if final_task == TownTask::Sleeping {
+                            energy.saturating_add(24).min(100)
+                        } else {
+                            energy.saturating_sub(12).max(20)
+                        };
                         p.company = company.saturating_sub(6).max(25);
                         if !under_siege {
                             if town_has_food {
@@ -2531,7 +2853,11 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                         }
                     }
                     DayPhase::Dusk => {
-                        p.energy = energy.saturating_sub(4).max(25);
+                        p.energy = if final_task == TownTask::Sleeping {
+                            energy.saturating_add(20).min(100)
+                        } else {
+                            energy.saturating_sub(4).max(25)
+                        };
                         p.company = if final_task == TownTask::Socializing {
                             company.saturating_add(14).min(100)
                         } else {
@@ -2633,8 +2959,287 @@ pub fn step_phase_villagers(world: &mut SimWorld) {
                 let b_pid = to_banish[i];
                 crate::travel::banish_person(world, b_pid, town_id);
             }
+
+            // Amortized Co-located Dusk Socializing & Situated Gossip (`t_idx % 8 == total_days % 8`)
+            if phase == DayPhase::Dusk && (t_idx % 8) == ((total_days as usize) % 8) {
+                step_dusk_socializing_and_gossip(world, town_id);
+            }
         }
     });
+}
+
+/// Amortized Dusk co-located socializing & situated gossip (`town_idx % 8` bucket):
+/// - Compatible coworkers/neighbors -> `Friend` / `BestFriend` / `Lover` + hearth warmth
+/// - Rivals / cruel temperaments -> insults, tavern brawls, `Rival` grudges & `"mod_bitter"`
+/// - Situated gossip spreads real known secrets (`world.secrets`) between co-located friends!
+fn step_dusk_socializing_and_gossip(world: &mut SimWorld, town_id: TownId) {
+    let Some(residents) = world.town(town_id).map(|t| t.residents.clone()) else {
+        return;
+    };
+    let total_days = world.clock.total_days;
+    let year = world.clock.year;
+    let mut social_adults: Vec<(PersonId, (u16, u16), Option<crate::id::BuildingId>)> = Vec::new();
+    for &pid in &residents {
+        if let Some(p) = world.person(pid) {
+            if p.alive
+                && p.age >= 16
+                && matches!(
+                    p.activity,
+                    ActivityMode::InTown {
+                        task: TownTask::Socializing
+                            | TownTask::Feasting
+                            | TownTask::Trading
+                            | TownTask::Idle
+                    }
+                )
+            {
+                social_adults.push((pid, p.tile, p.workplace));
+            }
+        }
+    }
+    if social_adults.len() < 2 {
+        return;
+    }
+
+    let mut pairs_done = 0usize;
+    let len = social_adults.len();
+    let start = ((total_days as usize) + town_id.0 as usize) % len;
+    for offset in 0..len {
+        if pairs_done >= 5 {
+            break;
+        }
+        let (a, a_tile, a_wp) = social_adults[(start + offset) % len];
+        // Find a co-located partner (within 2 tiles or same workplace)
+        let partner = social_adults.iter().find_map(|&(b, b_tile, b_wp)| {
+            if b == a {
+                return None;
+            }
+            let near = a_tile.0.abs_diff(b_tile.0) <= 2 && a_tile.1.abs_diff(b_tile.1) <= 2;
+            let coworkers = a_wp.is_some() && a_wp == b_wp;
+            if near || coworkers {
+                Some(b)
+            } else {
+                None
+            }
+        });
+        let Some(b) = partner else {
+            continue;
+        };
+        pairs_done += 1;
+
+        let op = compute_opinion_breakdown(world, a, b).total;
+        let (
+            a_mind,
+            b_mind,
+            a_gender,
+            b_gender,
+            a_age,
+            b_age,
+            a_spouse,
+            b_spouse,
+            existing_rel,
+            same_family,
+        ) = {
+            let pa = &world.people[a.index()];
+            let pb = &world.people[b.index()];
+            let kin = (pa.father.is_some() && pa.father == pb.father)
+                || (pa.mother.is_some() && pa.mother == pb.mother)
+                || pa.father == Some(b)
+                || pa.mother == Some(b)
+                || pb.father == Some(a)
+                || pb.mother == Some(a);
+            (
+                pa.mind,
+                pb.mind,
+                pa.gender,
+                pb.gender,
+                pa.age,
+                pb.age,
+                pa.spouse,
+                pb.spouse,
+                pa.relations.get(&b).copied(),
+                kin,
+            )
+        };
+        let axis_compat = (100 - (a_mind.compassionate_vs_cruel as i32 - b_mind.compassionate_vs_cruel as i32).abs())
+            + (100 - (a_mind.honest_vs_deceitful as i32 - b_mind.honest_vs_deceitful as i32).abs())
+            + (a_mind.gregarious_vs_shy as i32 + b_mind.gregarious_vs_shy as i32) / 2;
+
+        if op >= 15 || axis_compat >= 165 {
+            // Warm socializing -> build Friend / BestFriend / Lover
+            if let Some(pa) = world.person_mut(a) {
+                pa.company = pa.company.saturating_add(12).min(100);
+                pa.stress = pa.stress.saturating_sub(4);
+            }
+            if let Some(pb) = world.person_mut(b) {
+                pb.company = pb.company.saturating_add(12).min(100);
+                pb.stress = pb.stress.saturating_sub(4);
+            }
+            if !same_family
+                && a_spouse.is_none()
+                && b_spouse.is_none()
+                && a_gender != b_gender
+                && a_age.abs_diff(b_age) <= 12
+                && op >= 28
+                && world.rng.chance_pct(22)
+            {
+                set_relationship(world, a, b, RelationshipKind::Lover);
+            } else if existing_rel == Some(RelationshipKind::Friend) && op >= 40 && world.rng.chance_pct(18) {
+                set_relationship(world, a, b, RelationshipKind::BestFriend);
+            } else if existing_rel.is_none() && world.rng.chance_pct(35) {
+                set_relationship(world, a, b, RelationshipKind::Friend);
+            }
+            // Situated Gossip: whisper a real known secret from A to friend/coworker B!
+            if world.rng.chance_pct(25) {
+                let shared_secret_idx = world.secrets.iter().position(|s| {
+                    !s.exposed
+                        && s.owner_id != a
+                        && s.owner_id != b
+                        && s.known_by.contains(&a)
+                        && !s.known_by.contains(&b)
+                });
+                if let Some(si) = shared_secret_idx {
+                    world.secrets[si].known_by.insert(b);
+                }
+            }
+        } else if op <= -22
+            || matches!(existing_rel, Some(RelationshipKind::Rival | RelationshipKind::Nemesis))
+            || (a_mind.compassionate_vs_cruel <= -35 && world.rng.chance_pct(20))
+        {
+            // Insults, tavern brawl, grudge & decaying Bitter modifier
+            add_opinion_modifier(world, a, b, "Tavern Grudge".to_string(), -12, Some(4));
+            add_opinion_modifier(world, b, a, "Tavern Grudge".to_string(), -12, Some(4));
+            if existing_rel.is_none() && world.rng.chance_pct(40) {
+                set_relationship(world, a, b, RelationshipKind::Rival);
+            }
+            let bitter_exp = total_days.saturating_add(365 * 4);
+            if let Some(pa) = world.person_mut(a) {
+                pa.stress = pa.stress.saturating_add(6).min(100);
+                pa.health = pa.health.saturating_sub(3).max(20);
+                pa.cooldowns.insert("mod_bitter".to_string(), bitter_exp);
+            }
+            if let Some(pb) = world.person_mut(b) {
+                pb.stress = pb.stress.saturating_add(6).min(100);
+                pb.health = pb.health.saturating_sub(3).max(20);
+                pb.cooldowns.insert("mod_bitter".to_string(), bitter_exp);
+            }
+        }
+    }
+
+    // Bottom-up unrest & revolt leaders + readable `town.last_unrest_breakdown`!
+    let _ = year;
+    let (unrest, food_price_bp, crowding_bp, war_scar, plague_sev, homeless_cnt) = world
+        .town(town_id)
+        .map(|t| {
+            let hl = t
+                .residents
+                .iter()
+                .filter(|&&rid| {
+                    world
+                        .person(rid)
+                        .is_some_and(|p| p.alive && p.age >= 16 && p.home_property.is_none())
+                })
+                .count();
+            (
+                t.unrest,
+                t.food_price_bp,
+                t.crowding_bp,
+                t.war_scar_seasons,
+                t.plague_severity,
+                hl,
+            )
+        })
+        .unwrap_or((0, 100, 0, 0, 0, 0));
+
+    let mut reasons: Vec<String> = Vec::new();
+    if food_price_bp >= 200 {
+        reasons.push(format!(
+            "High bread prices ({}.{}x normal)",
+            food_price_bp / 100,
+            (food_price_bp % 100) / 10
+        ));
+    }
+    if homeless_cnt >= 3 {
+        reasons.push(format!("{} unsheltered adults lacking cottages", homeless_cnt));
+    }
+    if crowding_bp >= 10_000 {
+        reasons.push("Overcrowded hearths & strained granaries".to_string());
+    }
+    if war_scar > 0 {
+        reasons.push("War scars & military exhaustion".to_string());
+    }
+    if plague_sev > 0 {
+        reasons.push("Plague dread & grief in the wards".to_string());
+    }
+
+    if unrest >= 55 || food_price_bp >= 240 {
+        if let Some((agitator, _, _)) = social_adults.iter().copied().find(|&(pid, _, _)| {
+            world.person(pid).is_some_and(|p| {
+                p.alive
+                    && !p.occupation_locked
+                    && matches!(p.role, SocialRole::Commoner { .. })
+                    && (p.mind.ambitious_vs_content >= 20
+                        || p.cooldowns.contains_key("mod_bitter")
+                        || p.stress >= 55)
+            })
+        }) {
+            let ag_name = world.full_name(agitator);
+            reasons.push(format!("{} agitating discontent in the square", ag_name));
+            if let Some(tw) = world.town_mut(town_id) {
+                tw.unrest = tw.unrest.saturating_add(2).min(100);
+            }
+            crate::arcs::arc_action_nudge(
+                world,
+                agitator,
+                crate::types::StoryArcKind::PeasantTribune,
+                12,
+            );
+        }
+    }
+    if !reasons.is_empty() || unrest >= 25 {
+        if let Some(tw) = world.town_mut(town_id) {
+            tw.last_unrest_breakdown = reasons;
+        }
+    }
+
+    // Everyday citizen memories: attending seasonal festivals or witnessing town unrest/revolt
+    let (town_name, festival_name, rebel_org) = world
+        .town(town_id)
+        .map(|t| {
+            (
+                t.name.clone(),
+                t.active_festival
+                    .as_ref()
+                    .filter(|f| f.ends_total_day >= total_days)
+                    .map(|f| f.name.clone()),
+                t.rebel_organization,
+            )
+        })
+        .unwrap_or_default();
+    if let Some(fname) = festival_name {
+        for &(pid, _, _) in social_adults.iter().take(6) {
+            push_unique_memory(
+                world,
+                pid,
+                format!("festival_{}_{}", town_id.0, year),
+                format!("Joined the {} in {}.", fname, town_name),
+                None,
+                None,
+            );
+        }
+    }
+    if unrest >= 65 || rebel_org >= 50 {
+        for &(pid, _, _) in social_adults.iter().take(4) {
+            push_unique_memory(
+                world,
+                pid,
+                format!("revolt_unrest_{}_{}", town_id.0, year),
+                format!("Witnessed unrest and defiance in the square of {}.", town_name),
+                None,
+                None,
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2697,9 +3302,14 @@ fn pick_role_work_task(
                 }
             }
         },
-        SocialRole::ImpoverishedGentry { .. } | SocialRole::Outcast { .. } => {
-            (TownTask::Socializing, center)
+        SocialRole::ImpoverishedGentry { .. } => {
+            if let Some((bid, tile)) = town_hall {
+                (TownTask::InspectingEstate(bid), tile)
+            } else {
+                (TownTask::TrainingAtArms, center)
+            }
         }
+        SocialRole::Outcast { .. } => (TownTask::Socializing, center),
     }
 }
 
@@ -3395,6 +4005,7 @@ pub fn relocate_person_to_town(world: &mut SimWorld, person_id: PersonId, dest_t
         p.walk_target = None;
         if old_town != dest_town {
             p.home_property = None;
+            p.workplace = None;
         }
         p.visited_towns.insert(dest_town);
         p.activity = ActivityMode::InTown {
@@ -3556,7 +4167,102 @@ pub fn promote_to_ruler_or_noble(world: &mut SimWorld, person_id: PersonId, new_
     }
 }
 
-/// Appends a memory only if `person_id` does not already hold a memory with the same dedup `key`.
+/// Normalizes memory text to lowercase alphanumeric words for robust cross-bank deduplication.
+fn normalize_memory_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Checks if two normalized memory strings describe the same event (exact match or strong substring overlap).
+fn memories_overlap(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || (a.len() >= 14 && b.contains(a)) || (b.len() >= 14 && a.contains(b))
+}
+
+/// Records a deduplicated everyday or notable memory on `person_id`:
+/// - Guarantees the exact same event (same `key` OR same `year` + overlapping normalized text)
+///   is NEVER duplicated across `p.memories`, `bank.core`, `bank.personal`, or `bank.world`!
+/// - Optionally promotes high-significance events into `NotableMemoryBank` via `narrative_db::push_notable_memory`.
+pub fn push_unique_memory(
+    world: &mut SimWorld,
+    person_id: PersonId,
+    key: String,
+    text: String,
+    other_person: Option<PersonId>,
+    notable: Option<(crate::types::MemoryGroup, u8, &str, bool)>,
+) {
+    let year = world.clock.year;
+    let season = world.clock.season;
+    let norm = normalize_memory_text(&text);
+
+    let Some(p) = world.person_mut(person_id) else {
+        return;
+    };
+
+    // Check existing log + notable bank for duplicates in the same year
+    let dup_in_log = p.memories.iter().any(|m| {
+        m.key == key || (m.year == year && memories_overlap(&normalize_memory_text(&m.text), &norm))
+    });
+    let dup_in_bank = p.memory_bank.as_ref().is_some_and(|bank| {
+        bank.core
+            .as_ref()
+            .is_some_and(|c| c.year == year && memories_overlap(&normalize_memory_text(&c.text), &norm))
+            || bank
+                .personal
+                .iter()
+                .chain(bank.world.iter())
+                .any(|m| m.year == year && memories_overlap(&normalize_memory_text(&m.text), &norm))
+    });
+
+    if let Some((group, weight, tag, promote_core)) = notable {
+        let bank = p.memory_bank.get_or_insert_with(Default::default);
+        if promote_core && bank.core.is_none() && !dup_in_bank {
+            bank.core = Some(crate::types::CoreMemory {
+                year,
+                tag: tag.to_string(),
+                text,
+                origin_chronicle_id: None,
+            });
+            return;
+        }
+        if !dup_in_bank {
+            crate::narrative_db::push_notable_memory(
+                bank,
+                crate::types::TimedMemory {
+                    year,
+                    group,
+                    weight,
+                    tag: tag.to_string(),
+                    text,
+                },
+            );
+            return;
+        }
+    }
+
+    if !dup_in_log && !dup_in_bank {
+        p.memories.push(Memory {
+            year,
+            season,
+            key,
+            text,
+            other_person,
+        });
+        if p.memories.len() > 48 {
+            p.memories.remove(0);
+        }
+    }
+}
+
+/// Appends a memory only if `person_id` does not already hold a memory with the same dedup `key`
+/// or overlapping normalized text in the same year.
 pub fn add_memory_dedup(
     world: &mut SimWorld,
     person_id: PersonId,
@@ -3564,22 +4270,7 @@ pub fn add_memory_dedup(
     text: String,
     other_person: Option<PersonId>,
 ) {
-    let year = world.clock.year;
-    let season = world.clock.season;
-    if let Some(p) = world.person_mut(person_id) {
-        if !p.memories.iter().any(|m| m.key == key) {
-            p.memories.push(Memory {
-                year,
-                season,
-                key,
-                text,
-                other_person,
-            });
-            if p.memories.len() > 48 {
-                p.memories.remove(0);
-            }
-        }
-    }
+    push_unique_memory(world, person_id, key, text, other_person, None);
 }
 
 // ============================================================================
@@ -3611,6 +4302,7 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
     let deceased_name = world.full_name(person_id);
 
     // 1. Mark dead & clear ActivityMode atomically (impossible to remain Imprisoned or InArmy!)
+    // Increment `world.total_deaths` EXACTLY ONCE when `alive` transitions `true -> false`!
     if let Some(p) = world.person_mut(person_id) {
         p.alive = false;
         p.health = 0;
@@ -3624,11 +4316,26 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
         p.guardian = None;
         p.is_diplomatic_hostage_of = None;
     }
+    world.total_deaths = world.total_deaths.saturating_add(1);
+    crate::arcs::reconcile_on_death_or_ruin(world);
 
-    // 2. Remove from ALL towns' resident lists (never leave dangling dead residents!)
+    // 2. Remove from ALL towns' resident lists AND all roaming WandererBands (zero orphaned_wanderer_or_refugee!)
     for town in &mut world.towns {
         town.residents.retain(|&id| id != person_id);
     }
+    for band in &mut world.wanderer_bands {
+        if band.founded_town.is_none() {
+            band.members.retain(|&id| id != person_id);
+            if band.leader == person_id {
+                if let Some(&new_leader) = band.members.first() {
+                    band.leader = new_leader;
+                }
+            }
+        }
+    }
+    world
+        .wanderer_bands
+        .retain(|b| b.founded_town.is_some() || !b.members.is_empty());
 
     // 3. Pick personal/family heir for properties, wealth, and artifacts
     let personal_heir = pick_personal_heir(world, person_id, &snapshot);
@@ -3794,11 +4501,15 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
     }
 
     // 4. Clear spouse, betrothals, guardian, and ward references
+    let grieve_spouse_until = world.clock.total_days.saturating_add(365 * 3);
+    let grieve_kin_until = world.clock.total_days.saturating_add(365 * 2);
     if let Some(sp) = snapshot.spouse {
         if let Some(spp) = world.person_mut(sp) {
             if spp.spouse == Some(person_id) {
                 spp.spouse = None;
             }
+            spp.cooldowns
+                .insert("mod_grieving".to_string(), grieve_spouse_until);
         }
         add_memory_dedup(
             world,
@@ -4002,27 +4713,35 @@ pub fn on_person_died(world: &mut SimWorld, person_id: PersonId, cause: DeathCau
         }
     }
 
-    // 7. Deduplicated grief memories on children & parents
+    // 7. Deduplicated grief memories on children & parents + decaying Grieving modifier
     for &c in &snapshot.children {
-        if world.person(c).is_some_and(|p| p.alive) {
-            add_memory_dedup(
-                world,
-                c,
-                format!("mourned_parent_{}", person_id.0),
-                format!("Mourned my parent {} who {}.", deceased_name, cause.label()),
-                Some(person_id),
-            );
+        if let Some(cp) = world.person_mut(c) {
+            if cp.alive {
+                cp.cooldowns
+                    .insert("mod_grieving".to_string(), grieve_kin_until);
+                add_memory_dedup(
+                    world,
+                    c,
+                    format!("mourned_parent_{}", person_id.0),
+                    format!("Mourned my parent {} who {}.", deceased_name, cause.label()),
+                    Some(person_id),
+                );
+            }
         }
     }
     for par in [snapshot.father, snapshot.mother].into_iter().flatten() {
-        if world.person(par).is_some_and(|p| p.alive) {
-            add_memory_dedup(
-                world,
-                par,
-                format!("mourned_child_{}", person_id.0),
-                format!("Mourned my child {} who {}.", deceased_name, cause.label()),
-                Some(person_id),
-            );
+        if let Some(pp) = world.person_mut(par) {
+            if pp.alive {
+                pp.cooldowns
+                    .insert("mod_grieving".to_string(), grieve_kin_until);
+                add_memory_dedup(
+                    world,
+                    par,
+                    format!("mourned_child_{}", person_id.0),
+                    format!("Mourned my child {} who {}.", deceased_name, cause.label()),
+                    Some(person_id),
+                );
+            }
         }
     }
 
@@ -4173,7 +4892,7 @@ pub fn step_year_people(world: &mut SimWorld) {
             prestige,
             occ_locked,
             imprisoned,
-            has_owned_props,
+            _has_owned_props,
             has_confidant,
             has_artifacts,
             stress_cur,
@@ -4213,161 +4932,31 @@ pub fn step_year_people(world: &mut SimWorld) {
             continue;
         }
         let pid = PersonId(idx as u32);
+        let _ = father;
 
-        // 2. Coming of age at 16: graduate from Child & release Hostage/Ward bond
-        if age >= 16 && matches!(role, SocialRole::Child) {
-            let was_hostage = world
-                .person(pid)
-                .is_some_and(|p| p.is_diplomatic_hostage_of.is_some());
-            if was_hostage {
-                release_diplomatic_hostage(world, pid);
-            } else {
-                if let Some(g) = guardian {
-                    if let Some(gp) = world.person_mut(g) {
-                        gp.wards.retain(|&w| w != pid);
-                    }
-                }
-                if let Some(p) = world.person_mut(pid) {
-                    p.guardian = None;
-                    p.is_diplomatic_hostage_of = None;
-                }
-            }
-            let mother = world.person(pid).and_then(|p| p.mother);
-            let noble_parent = father
-                .filter(|&f| {
-                    world.person(f).is_some_and(|fp| {
-                        matches!(fp.role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. })
-                    })
-                })
-                .or_else(|| {
-                    mother.filter(|&m| {
-                        world.person(m).is_some_and(|mp| {
-                            matches!(mp.role, SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. })
-                        })
-                    })
-                });
-            let owns_noble_estate = has_owned_props
-                && world.person(pid).is_some_and(|p| {
-                    p.owned_properties.iter().any(|&prid| {
-                        world
-                            .properties
-                            .get(prid.index())
-                            .is_some_and(|pr| pr.is_noble_estate)
-                    })
-                });
-            let is_primary_noble_heir = noble_parent.is_some_and(|par| {
-                world.person(par).is_some_and(|pp| {
-                    let parent_landed = matches!(pp.role, SocialRole::Ruler { .. })
-                        || pp.owned_properties.iter().any(|&prid| {
-                            world
-                                .properties
-                                .get(prid.index())
-                                .is_some_and(|pr| pr.is_noble_estate)
-                        });
-                    if !parent_landed {
-                        return false;
-                    }
-                    let eldest = pp
-                        .children
-                        .iter()
-                        .copied()
-                        .filter(|&c| world.person(c).is_some_and(|cp| cp.alive && !cp.is_bastard))
-                        .max_by_key(|&c| (world.person(c).map(|cp| cp.age).unwrap_or(0), std::cmp::Reverse(c.0)));
-                    eldest == Some(pid)
-                })
-            });
+        // Note: Age-16 coming-of-age is handled exclusively by the unified slot-based
+        // labor board in `demography::transition_youth_to_adult` (zero duplicate block!).
 
-            let new_role = if let Some(pt) = crate::titles::primary_title(world, pid) {
-                SocialRole::Ruler { primary_title: pt }
-            } else if is_primary_noble_heir || owns_noble_estate {
-                SocialRole::LandedNoble { house: house_id }
-            } else if noble_parent.is_some() {
-                // Younger noble scions serve as knights/gentry, clergy, or scholars/merchants (NEVER idle bloat!)
-                if let Some(fid) = faith_id.filter(|_| skills.scholarship >= 28 || world.rng.chance_pct(20)) {
-                    SocialRole::Clergy {
-                        faith: fid,
-                        is_head: false,
-                    }
-                } else if skills.trading >= 28 || skills.scholarship >= 26 {
-                    let craft = if skills.scholarship >= skills.trading {
-                        CraftKind::Scholar
-                    } else {
-                        CraftKind::Merchant
-                    };
-                    SocialRole::Burgher {
-                        craft,
-                        rank: BurgherRank::Journeyman,
-                    }
-                } else {
-                    SocialRole::ImpoverishedGentry { house: house_id }
-                }
-            } else if skills.scholarship >= 28
-                && world.town(home_town).is_some_and(|t| {
-                    let has_lib = t.buildings.iter().any(|bid| {
-                        world
-                            .buildings
-                            .get(bid.index())
-                            .is_some_and(|b| b.kind == BuildingKind::Library)
-                    });
-                    let scholar_cnt = t
-                        .residents
-                        .iter()
-                        .filter(|&&rid| {
-                            world.person(rid).is_some_and(|rp| {
-                                rp.alive
-                                    && matches!(
-                                        rp.role,
-                                        SocialRole::Burgher {
-                                            craft: CraftKind::Scholar,
-                                            ..
-                                        }
-                                    )
-                            })
-                        })
-                        .count();
-                    has_lib && scholar_cnt < 4
-                })
-            {
-                SocialRole::Burgher {
-                    craft: CraftKind::Scholar,
-                    rank: BurgherRank::Apprentice,
-                }
-            } else if skills.crafting >= 34 || skills.trading >= 34 {
-                let craft = match world.rng.gen_range_usize(4) {
-                    0 => CraftKind::Blacksmith,
-                    1 => CraftKind::Merchant,
-                    2 => CraftKind::MasonBuilder,
-                    _ => CraftKind::Weaver,
-                };
-                SocialRole::Burgher {
-                    craft,
-                    rank: BurgherRank::Apprentice,
-                }
-            } else {
-                let work = if world
-                    .town(home_town)
-                    .is_some_and(|t| t.has_fishing_water)
-                    && world.rng.chance_pct(25)
-                {
-                    CommonerWork::Fisher
-                } else {
-                    CommonerWork::FreeholderFarmer
-                };
-                SocialRole::Commoner { work }
-            };
-            promote_to_ruler_or_noble(world, pid, new_role);
-        }
-
-        // 3. Ward / Apprentice / Diplomatic Hostage mentoring (`age 8..=15`)
+        // 2. Ward / Apprentice / Diplomatic Hostage mentoring (`age 8..=15`)
         if (8..=15).contains(&age) {
             if let Some(gid) = guardian {
-                if let Some((g_alive, g_mind, g_skills, g_culture, g_faith)) =
+                if let Some((g_alive, g_mind, g_skills, g_culture, g_faith, g_children)) =
                     world.person(gid).map(|gp| {
-                        (gp.alive, gp.mind, gp.skills, gp.culture_id, gp.faith_id)
+                        (
+                            gp.alive,
+                            gp.mind,
+                            gp.skills,
+                            gp.culture_id,
+                            gp.faith_id,
+                            gp.children.clone(),
+                        )
                     })
                 {
                     if g_alive {
-                        let assimilate = age >= 12 && world.rng.chance_pct(28);
+                        let is_hostage = world
+                            .person(pid)
+                            .is_some_and(|p| p.is_diplomatic_hostage_of.is_some());
+                        let assimilate = age >= 12 && world.rng.chance_pct(if is_hostage { 38 } else { 28 });
                         let convert = age >= 12
                             && g_faith.is_some()
                             && g_faith != faith_id
@@ -4405,11 +4994,31 @@ pub fn step_year_people(world: &mut SimWorld) {
                                 cp.skills.scholarship =
                                     cp.skills.scholarship.saturating_add(4).min(80);
                             }
+                            if g_skills.crafting >= 40 {
+                                cp.skills.crafting = cp.skills.crafting.saturating_add(3).min(80);
+                            }
+                            if g_skills.trading >= 40 {
+                                cp.skills.trading = cp.skills.trading.saturating_add(3).min(80);
+                            }
+                            if g_skills.farming >= 40 {
+                                cp.skills.farming = cp.skills.farming.saturating_add(3).min(80);
+                            }
                             if assimilate {
                                 cp.culture_id = g_culture;
                             }
                             if convert {
                                 cp.faith_id = g_faith;
+                            }
+                        }
+                        // Hostage court bonds: build friendship with guardian's peer-age children
+                        if is_hostage {
+                            if let Some(&peer) = g_children.iter().find(|&&cid| {
+                                cid != pid
+                                    && world.person(cid).is_some_and(|c| c.alive && c.age.abs_diff(age) <= 5)
+                            }) {
+                                if world.rng.chance_pct(30) {
+                                    set_relationship(world, pid, peer, RelationshipKind::Friend);
+                                }
                             }
                         }
                     }
@@ -4424,6 +5033,7 @@ pub fn step_year_people(world: &mut SimWorld) {
                                     && rp.wards.len() < 2
                                     && !matches!(rp.activity, ActivityMode::Imprisoned { .. })
                                     && (rp.house_id == house_id
+                                        || rp.age >= 53
                                         || matches!(
                                             rp.role,
                                             SocialRole::Burgher { .. }
@@ -4471,6 +5081,40 @@ pub fn step_year_people(world: &mut SimWorld) {
             add_stress(world, pid, stress_delta, "the weight of office and artifacts");
         }
 
+        // 4a. AI Mental Breaks (`stress >= 90`) + bounded NotableMemoryBank record
+        if world.inhabited_person != Some(pid)
+            && world.person(pid).is_some_and(|p| p.alive && p.stress >= 90)
+        {
+            let year_now = world.clock.year;
+            let total_days_now = world.clock.total_days;
+            if let Some(p) = world.person_mut(pid) {
+                p.stress = p.stress.saturating_sub(32);
+                if p.coping_traits.len() < 2 {
+                    let next_cope = if !p.coping_traits.contains(&CopingTrait::Reclusive) {
+                        CopingTrait::Reclusive
+                    } else if !p.coping_traits.contains(&CopingTrait::Drunkard) {
+                        CopingTrait::Drunkard
+                    } else {
+                        CopingTrait::Flagellant
+                    };
+                    p.coping_traits.push(next_cope);
+                }
+                p.cooldowns
+                    .insert("mod_bitter".to_string(), total_days_now.saturating_add(365 * 3));
+                let bank = p.memory_bank.get_or_insert_with(Default::default);
+                crate::narrative_db::push_notable_memory(
+                    bank,
+                    crate::types::TimedMemory {
+                        year: year_now,
+                        group: crate::types::MemoryGroup::Personal,
+                        weight: 8,
+                        tag: "mental_break".to_string(),
+                        text: "Suffered a severe mental break under crushing stress.".to_string(),
+                    },
+                );
+            }
+        }
+
         // 4b. Resident Scholars physically advance their home town's active tech research!
         if !imprisoned
             && matches!(
@@ -4512,11 +5156,520 @@ pub fn step_year_people(world: &mut SimWorld) {
         if !occ_locked && age >= 18 && !imprisoned {
             step_social_mobility_ladder(world, pid, role, skills, wealth, prestige, home_town);
         }
+
+        // 5b. Elder Transition (age 53+): step down from heavy physical labor into lighter craft/farming/mentoring
+        if !occ_locked
+            && age >= 53
+            && !imprisoned
+            && matches!(
+                role,
+                SocialRole::Commoner {
+                    work: CommonerWork::Miner | CommonerWork::Woodcutter | CommonerWork::Watchman
+                }
+            )
+        {
+            let lighter_role = if skills.scholarship >= 38 {
+                SocialRole::Burgher {
+                    craft: CraftKind::Scholar,
+                    rank: BurgherRank::Journeyman,
+                }
+            } else {
+                SocialRole::Commoner {
+                    work: CommonerWork::FreeholderFarmer,
+                }
+            };
+            let wp = crate::demography::find_workplace_for_role(
+                world,
+                home_town,
+                lighter_role,
+                Some(pid),
+            );
+            if let Some(p) = world.person_mut(pid) {
+                p.role = lighter_role;
+                p.workplace = wp;
+            }
+        }
+
+        // 5c. Decaying Memory Modifiers (`mod_grieving`, `mod_war_hardened`, `mod_grateful`, `mod_bitter`)
+        //     + Everyday survival & coronation memories for ordinary citizens!
+        let total_days = world.clock.total_days;
+        let town_mem_info = world.town(home_town).map(|t| {
+            (
+                t.name.clone(),
+                t.under_siege.is_some() || t.war_scar_seasons > 0,
+                t.consecutive_starve_seasons >= 1 || t.food_price_bp >= 240,
+                t.plague_severity > 0 || t.plague_id.is_some(),
+            )
+        });
+        let survived_war = town_mem_info.as_ref().is_some_and(|x| x.1);
+        if let Some(p) = world.person_mut(pid) {
+            p.cooldowns.retain(|k, &mut exp| {
+                !k.starts_with("mod_") || exp > total_days
+            });
+            if age >= 16 && survived_war && !p.cooldowns.contains_key("mod_war_hardened") {
+                p.cooldowns
+                    .insert("mod_war_hardened".to_string(), total_days.saturating_add(365 * 5));
+                p.skills.combat = p.skills.combat.saturating_add(2).min(100);
+            }
+        }
+        if age >= 16 && !imprisoned {
+            if let Some((tname, had_siege, had_famine, had_plague)) = town_mem_info {
+                if had_siege {
+                    push_unique_memory(
+                        world,
+                        pid,
+                        format!("survived_siege_{}_{}", home_town.0, year),
+                        format!("Endured the siege and war scars of {}.", tname),
+                        None,
+                        None,
+                    );
+                }
+                if had_famine {
+                    push_unique_memory(
+                        world,
+                        pid,
+                        format!("survived_famine_{}_{}", home_town.0, year),
+                        format!("Survived the great hunger of Year {} in {}.", year, tname),
+                        None,
+                        None,
+                    );
+                }
+                if had_plague {
+                    push_unique_memory(
+                        world,
+                        pid,
+                        format!("survived_plague_{}_{}", home_town.0, year),
+                        format!("Outlived the pestilence that struck {}.", tname),
+                        None,
+                        None,
+                    );
+                }
+                if year > 1 && idx.is_multiple_of(3) {
+                    let new_ruler = world.titles.iter().find_map(|ti| {
+                        if ti.dissolved_year.is_none()
+                            && ti.capital_town == Some(home_town)
+                            && ti.tenure_years_under_liege == 0
+                            && matches!(
+                                ti.tier,
+                                crate::types::TitleTier::Duchy
+                                    | crate::types::TitleTier::Kingdom
+                                    | crate::types::TitleTier::Empire
+                            )
+                        {
+                            ti.holder.filter(|&h| h != pid)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(rid) = new_ruler {
+                        let rname = world.full_name(rid);
+                        push_unique_memory(
+                            world,
+                            pid,
+                            format!("coronation_{}_{}", rid.0, year),
+                            format!("Witnessed the coronation of {} in {}.", rname, tname),
+                            Some(rid),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5d. Active Personal Ambitions (assign, progress, complete)
+        if age >= 16 && !imprisoned {
+            step_person_ambition(world, pid, home_town);
+        }
     }
 
-    // 6. Prune expired House Memories
+    // 6. House Legacies (renown accrual + unlockable house-wide perks) & Cadet Branches (>18 living across >=2 towns)
+    step_year_houses_legacies_and_cadets(world, year);
+
+    // 7. Prune expired House Memories
     for h in &mut world.houses {
         h.house_memories.retain(|m| m.expires_year > year);
+    }
+}
+
+/// Assigns, tracks, and completes organic personal ambitions for living adults.
+fn step_person_ambition(world: &mut SimWorld, pid: PersonId, home_town: TownId) {
+    let Some((ambition_opt, role, wealth, home_prop, mind, skills, is_knight, has_vengeance)) =
+        world.person(pid).map(|p| {
+            let veng = p.relations.iter().any(|(&other, &rk)| {
+                matches!(rk, RelationshipKind::SwornVengeance | RelationshipKind::Nemesis)
+                    && world.person(other).is_some_and(|op| op.alive)
+            });
+            (
+                p.ambition.clone(),
+                p.role,
+                p.wealth,
+                p.home_property,
+                p.mind,
+                p.skills,
+                p.is_knight,
+                veng,
+            )
+        })
+    else {
+        return;
+    };
+
+    let current = match ambition_opt {
+        Some(a) => a,
+        None => {
+            let chosen = if has_vengeance {
+                "Avenge Kin"
+            } else if home_prop.is_none()
+                && matches!(role, SocialRole::Commoner { .. } | SocialRole::Burgher { .. })
+            {
+                "Buy Own Cottage"
+            } else if matches!(
+                role,
+                SocialRole::Burgher {
+                    rank: BurgherRank::Apprentice | BurgherRank::Journeyman,
+                    ..
+                }
+            ) {
+                "Become Guild Master"
+            } else if (matches!(role, SocialRole::ImpoverishedGentry { .. })
+                || matches!(
+                    role,
+                    SocialRole::Commoner {
+                        work: CommonerWork::Watchman
+                    }
+                ))
+                && !is_knight
+                && (skills.combat >= 28 || mind.brave_vs_cautious >= 15)
+            {
+                "Earn Knighthood"
+            } else if mind.zealous_vs_cynical >= 25 {
+                "Pilgrimage"
+            } else if mind.ambitious_vs_content >= 10 || mind.generous_vs_greedy <= -15 {
+                "Save 100g"
+            } else {
+                return;
+            };
+            if let Some(p) = world.person_mut(pid) {
+                p.ambition = Some(chosen.to_string());
+                p.ambition_progress = 10;
+            }
+            return;
+        }
+    };
+
+    let (new_prog, completed) = match current.as_str() {
+        "Buy Own Cottage" => {
+            if home_prop.is_some() {
+                (100, true)
+            } else if wealth >= 35 {
+                // Claim an available dwelling in home_town if one exists!
+                let vacant_dwelling = world
+                    .properties
+                    .iter()
+                    .find(|pr| {
+                        pr.town_id == home_town
+                            && pr.kind == BuildingKind::Dwelling
+                            && pr.owner_id.is_none()
+                    })
+                    .map(|pr| pr.id);
+                if let Some(pr_id) = vacant_dwelling {
+                    let paid = crate::economy::transfer_person_town_gold(world, pid, home_town, 25, true);
+                    if paid >= 20 {
+                        if let Some(pr) = world.properties.get_mut(pr_id.index()) {
+                            pr.owner_id = Some(pid);
+                        }
+                        if let Some(p) = world.person_mut(pid) {
+                            p.home_property = Some(pr_id);
+                            if !p.owned_properties.contains(&pr_id) {
+                                p.owned_properties.push(pr_id);
+                            }
+                        }
+                        (100, true)
+                    } else {
+                        (((wealth * 100) / 35).min(95) as u8, false)
+                    }
+                } else {
+                    (90, false)
+                }
+            } else {
+                (((wealth * 100) / 35).min(95) as u8, false)
+            }
+        }
+        "Become Guild Master" => match role {
+            SocialRole::Burgher {
+                rank: BurgherRank::Master | BurgherRank::Guildmaster | BurgherRank::Patrician,
+                ..
+            } => (100, true),
+            SocialRole::Burgher { .. } => {
+                let best_sk = skills.crafting.max(skills.trading).max(skills.scholarship);
+                (((best_sk as u16 * 100) / 62).min(95) as u8, false)
+            }
+            _ => (0, true), // Role changed; clear stale ambition
+        },
+        "Avenge Kin" => {
+            if !has_vengeance {
+                (100, true)
+            } else {
+                (45, false)
+            }
+        }
+        "Save 100g" => {
+            if wealth >= 100 {
+                (100, true)
+            } else {
+                (wealth.min(99) as u8, false)
+            }
+        }
+        "Earn Knighthood" => {
+            if is_knight || skills.combat >= 60 {
+                if let Some(p) = world.person_mut(pid) {
+                    p.is_knight = true;
+                }
+                (100, true)
+            } else {
+                (((skills.combat as u16 * 100) / 60).min(95) as u8, false)
+            }
+        }
+        "Pilgrimage" => {
+            let cur_prog = world.person(pid).map(|p| p.ambition_progress).unwrap_or(0);
+            let visited_holy = world
+                .person(pid)
+                .is_some_and(|p| p.visited_towns.len() >= 2);
+            if visited_holy || cur_prog >= 85 {
+                (100, true)
+            } else {
+                (cur_prog.saturating_add(20).min(95), false)
+            }
+        }
+        _ => (100, true),
+    };
+
+    if completed {
+        let total_days = world.clock.total_days;
+        let year_now = world.clock.year;
+        let tname = world
+            .town(home_town)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "town".to_string());
+        if let Some(p) = world.person_mut(pid) {
+            p.ambition = None;
+            p.ambition_progress = 0;
+            if new_prog >= 100 {
+                p.prestige += 18;
+                p.stress = p.stress.saturating_sub(18);
+                p.cooldowns.insert(
+                    "mod_grateful".to_string(),
+                    total_days.saturating_add(365 * 3),
+                );
+            }
+        }
+        if new_prog >= 100 {
+            let mem_text = if current == "Buy Own Cottage" {
+                format!("Purchased my first cottage in {}.", tname)
+            } else {
+                format!("Fulfilled life ambition: {}.", current)
+            };
+            push_unique_memory(
+                world,
+                pid,
+                format!("ambition_done_{}_{}", current, year_now),
+                mem_text,
+                None,
+                Some((crate::types::MemoryGroup::Personal, 7, "ambition_fulfilled", true)),
+            );
+        }
+    } else if let Some(p) = world.person_mut(pid) {
+        p.ambition_progress = new_prog;
+    }
+}
+
+/// Annual House Legacy renown accrual, house-wide legacy perk unlocks, and Cadet Branch formation
+/// when a House exceeds 18 living members across multiple towns.
+fn step_year_houses_legacies_and_cadets(world: &mut SimWorld, year: u32) {
+    let house_count = world.houses.len();
+    let mut members_by_house: BTreeMap<crate::id::HouseId, Vec<PersonId>> = BTreeMap::new();
+    let start_idx = world.first_alive_person.min(world.people.len());
+    for p in &world.people[start_idx..] {
+        if p.alive {
+            members_by_house.entry(p.house_id).or_default().push(p.id);
+        }
+    }
+
+    let mut cadet_spawns: Vec<(crate::id::HouseId, PersonId, TownId)> = Vec::new();
+
+    for hi in 0..house_count {
+        let hid = world.houses[hi].id;
+        let Some(members) = members_by_house.get(&hid) else {
+            continue;
+        };
+        if members.is_empty() {
+            continue;
+        }
+        let mut coin_gain = 0u32;
+        let mut iron_gain = 0u32;
+        let mut whisper_gain = 0u32;
+        let mut lore_gain = 0u32;
+        let mut towns_present: BTreeSet<TownId> = BTreeSet::new();
+
+        for &pid in members {
+            if let Some(p) = world.person(pid) {
+                towns_present.insert(p.home_town);
+                if p.wealth >= 80 || matches!(p.role, SocialRole::Burgher { craft: CraftKind::Merchant, .. }) {
+                    coin_gain += 3;
+                }
+                if p.is_knight || p.skills.combat >= 50 {
+                    iron_gain += 3;
+                }
+                if p.skills.intrigue >= 45 {
+                    whisper_gain += 3;
+                }
+                if p.skills.scholarship >= 45
+                    || matches!(
+                        p.role,
+                        SocialRole::Clergy { .. }
+                            | SocialRole::Burgher {
+                                craft: CraftKind::Scholar,
+                                ..
+                            }
+                    )
+                {
+                    lore_gain += 3;
+                }
+            }
+        }
+
+        let h = &mut world.houses[hi];
+        for (track, gain) in [
+            (crate::types::DynasticLegacyTrack::HouseOfCoin, coin_gain),
+            (crate::types::DynasticLegacyTrack::BloodOfIron, iron_gain),
+            (crate::types::DynasticLegacyTrack::WhisperingHouse, whisper_gain),
+            (crate::types::DynasticLegacyTrack::KeepersOfLore, lore_gain),
+        ] {
+            if gain > 0 {
+                let e = h.legacy_renown.entry(track).or_insert(0);
+                *e = (*e).saturating_add(gain.min(18));
+                if *e >= 100 && !h.unlocked_legacies.contains(&track) {
+                    h.unlocked_legacies.insert(track);
+                    h.prestige += 25;
+                }
+            }
+        }
+
+        // Apply subtle house-wide legacy perks to adult members
+        let unlocked = h.unlocked_legacies.clone();
+        if !unlocked.is_empty() && year.is_multiple_of(2) {
+            for &pid in members {
+                if let Some(p) = world.person_mut(pid) {
+                    if p.age >= 16 {
+                        if unlocked.contains(&crate::types::DynasticLegacyTrack::HouseOfCoin) {
+                            p.skills.trading = p.skills.trading.saturating_add(1).min(100);
+                        }
+                        if unlocked.contains(&crate::types::DynasticLegacyTrack::BloodOfIron) {
+                            p.skills.combat = p.skills.combat.saturating_add(1).min(100);
+                        }
+                        if unlocked.contains(&crate::types::DynasticLegacyTrack::WhisperingHouse) {
+                            p.skills.intrigue = p.skills.intrigue.saturating_add(1).min(100);
+                        }
+                        if unlocked.contains(&crate::types::DynasticLegacyTrack::KeepersOfLore) {
+                            p.skills.scholarship = p.skills.scholarship.saturating_add(1).min(100);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cadet Branch formation: > 18 living members across >= 2 towns!
+        if members.len() > 18 && towns_present.len() >= 2 {
+            let head_id = world.houses[hi].head_id;
+            let head_town = head_id.and_then(|hd| world.person(hd).map(|p| p.home_town));
+            if let Some(&founder) = members.iter().find(|&&pid| {
+                Some(pid) != head_id
+                    && world.person(pid).is_some_and(|p| {
+                        p.age >= 24
+                            && (p.spouse.is_some() || !p.children.is_empty())
+                            && Some(p.home_town) != head_town
+                    })
+            }) {
+                let ftown = world.person(founder).map(|p| p.home_town).unwrap_or(TownId(0));
+                cadet_spawns.push((hid, founder, ftown));
+            }
+        }
+    }
+
+    for (parent_hid, founder_id, ftown) in cadet_spawns {
+        let new_hid = crate::id::HouseId(world.houses.len() as u32);
+        let parent_name = world
+            .houses
+            .get(parent_hid.index())
+            .map(|h| h.name.clone())
+            .unwrap_or_else(|| "Vane".to_string());
+        let town_prefix = world
+            .town(ftown)
+            .map(|t| t.name.chars().take(4).collect::<String>())
+            .unwrap_or_else(|| "Cadet".to_string());
+        let cadet_name = format!("{}-{}", parent_name, town_prefix);
+        let parent_bloodline = world.houses.get(parent_hid.index()).and_then(|h| h.bloodline);
+        let parent_color = world
+            .houses
+            .get(parent_hid.index())
+            .map(|h| (h.color_idx + 5) % 24)
+            .unwrap_or(3);
+        world.houses.push(House {
+            id: new_hid,
+            name: cadet_name.clone(),
+            color_idx: parent_color,
+            founder_id,
+            head_id: Some(founder_id),
+            parent_house: Some(parent_hid),
+            founded_year: year,
+            prestige: 15,
+            bloodline: parent_bloodline,
+            legacy_renown: BTreeMap::new(),
+            unlocked_legacies: BTreeSet::new(),
+            house_memories: Vec::new(),
+            blood_feuds: BTreeSet::new(),
+        });
+        let (spouse_opt, kids) = world
+            .person(founder_id)
+            .map(|p| (p.spouse, p.children.clone()))
+            .unwrap_or((None, Vec::new()));
+        let mut to_move = vec![founder_id];
+        if let Some(sp) = spouse_opt {
+            if world.person(sp).is_some_and(|p| p.alive && p.house_id == parent_hid) {
+                to_move.push(sp);
+            }
+        }
+        for c in kids {
+            if world.person(c).is_some_and(|p| p.alive && p.house_id == parent_hid) {
+                to_move.push(c);
+            }
+        }
+        for pid in to_move {
+            if let Some(p) = world.person_mut(pid) {
+                p.house_id = new_hid;
+                if let SocialRole::LandedNoble { house } = &mut p.role {
+                    *house = new_hid;
+                } else if let SocialRole::ImpoverishedGentry { house } = &mut p.role {
+                    *house = new_hid;
+                }
+            }
+        }
+        let fname = world.full_name(founder_id);
+        let ftile = world.town(ftown).map(|t| t.center);
+        crate::chronicle::log_chronicle(
+            world,
+            ChronicleCategory::Dynasty,
+            false,
+            format!("{} founded Cadet Branch House {}", fname, cadet_name),
+            format!(
+                "With House {} flourishing across multiple towns, a cadet branch took root.",
+                parent_name
+            ),
+            Some(ftown),
+            ftile,
+            vec![founder_id],
+            None,
+        );
     }
 }
 
@@ -4632,6 +5785,18 @@ fn step_social_mobility_ladder(
                     };
                     p.prestige += 30;
                 }
+                let tname = world
+                    .town(home_town)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| "town".to_string());
+                push_unique_memory(
+                    world,
+                    pid,
+                    format!("master_craft_{}_{}", craft.label(), world.clock.year),
+                    format!("Earned Master rank as a {} in {}.", craft.label().to_lowercase(), tname),
+                    None,
+                    Some((crate::types::MemoryGroup::Personal, 6, "guild_master", false)),
+                );
             }
             BurgherRank::Master | BurgherRank::Guildmaster if wealth >= 220 && prestige >= 55 => {
                 let free_prop = world
@@ -4655,6 +5820,18 @@ fn step_social_mobility_ladder(
                         };
                         p.prestige += 40;
                     }
+                    let tname = world
+                        .town(home_town)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_else(|| "town".to_string());
+                    push_unique_memory(
+                        world,
+                        pid,
+                        format!("acquired_workshop_{}_{}", pr_id.0, world.clock.year),
+                        format!("Acquired my own holding in {}.", tname),
+                        None,
+                        None,
+                    );
                 }
             }
             BurgherRank::Patrician if wealth >= 650 && prestige >= 200 => {
@@ -4829,6 +6006,8 @@ pub fn walk_person_to_tile(
                     returning_home: false,
                     path: Vec::new(),
                     discovered_towns: Vec::new(),
+        pending_proposal: None,
+        target_realm: None,
                 },
             };
         }
@@ -4962,6 +6141,8 @@ pub fn sponsor_delve(
                 returning_home: false,
                 path: Vec::new(),
                 discovered_towns: Vec::new(),
+        pending_proposal: None,
+        target_realm: None,
             },
         };
     }

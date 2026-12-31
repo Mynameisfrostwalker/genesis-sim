@@ -9,8 +9,9 @@ use crate::palette::{
 };
 use crate::tiles::{season_index, Sprite};
 use genesis_sim::{
-    ActivityMode, BuildingKind, CampKind, CarryKind, CommonerWork, CraftKind, CropKind,
-    FieldMissionKind, GreatWorkKind, Person, Season, ShipKind, SiteKind, SocialRole, TownTask,
+    ActivityMode, BuildingKind, CampKind, CarryKind, ClothingStyle, CommonerWork, CraftKind,
+    CropKind, CultureAesthetics, FieldMissionKind, GreatWorkKind, HeadwearStyle, LandmarkKind,
+    Person, PlazaPropStyle, Season, ShipKind, SiteKind, SocialRole, TownTask,
 };
 
 const WINDOW_DARK: [u8; 3] = [44, 52, 72];
@@ -107,10 +108,30 @@ pub fn render_villager_atomic(
     step_bob: i32,
     show_activity_icon: bool,
 ) -> AtomicSprite16 {
+    render_villager_atomic_cultural(person, realm_rgb, step_bob, show_activity_icon, None, false)
+}
+
+/// Extended cultural & seasonal villager renderer applying Material Culture
+/// `ClothingStyle`, `HeadwearStyle`, dye accents, and Winter fur mantles.
+pub fn render_villager_atomic_cultural(
+    person: &Person,
+    realm_rgb: [u8; 3],
+    step_bob: i32,
+    show_activity_icon: bool,
+    aesthetics: Option<CultureAesthetics>,
+    winter_furs: bool,
+) -> AtomicSprite16 {
     let mut s = AtomicSprite16::new();
     let (skin, skin_dk, _) = skin_palette(person.appearance.skin_tone_idx);
     let (hair, hair_hi) = hair_palette(person.appearance.hair_color_idx, person.age);
-    let tunic_base = palette_color(person.appearance.tunic_color_idx);
+    let tunic_base = match aesthetics {
+        Some(ca) => [
+            ((palette_color(person.appearance.tunic_color_idx)[0] as u16 * 3 + ca.primary_rgb[0] as u16 * 2) / 5) as u8,
+            ((palette_color(person.appearance.tunic_color_idx)[1] as u16 * 3 + ca.primary_rgb[1] as u16 * 2) / 5) as u8,
+            ((palette_color(person.appearance.tunic_color_idx)[2] as u16 * 3 + ca.primary_rgb[2] as u16 * 2) / 5) as u8,
+        ],
+        None => palette_color(person.appearance.tunic_color_idx),
+    };
 
     let is_child = person.age < 16 || matches!(person.role, SocialRole::Child);
     let is_soldier = matches!(person.activity, ActivityMode::InArmy { .. })
@@ -204,6 +225,44 @@ pub fn render_villager_atomic(
         }
     }
 
+    // Material Culture ClothingStyle & Seasonal Winter Furs overlay
+    if let Some(ca) = aesthetics {
+        let acc = ca.accent_rgb;
+        match ca.clothing {
+            ClothingStyle::FurParka => {
+                s.hline(5, 10, body_top, [230, 222, 208]);
+                s.hline(5, 10, body_top + body_h - 1, [202, 194, 178]);
+            }
+            ClothingStyle::KaftanRobe => {
+                s.vline(7, body_top, body_top + body_h - 1, acc);
+                s.hline(5, 10, body_top + body_h - 1, acc);
+            }
+            ClothingStyle::TogaSash => {
+                s.set_rgb(5, body_top, acc);
+                s.set_rgb(6, body_top + 1, acc);
+                s.set_rgb(7, body_top + 2, acc);
+                s.set_rgb(8, body_top + 3, acc);
+            }
+            ClothingStyle::QuiltedCoat => {
+                s.vline(6, body_top + 1, body_top + body_h - 1, garment_dk);
+                s.vline(9, body_top + 1, body_top + body_h - 1, garment_dk);
+            }
+            ClothingStyle::BrigandineVest => {
+                s.set_rgb(6, body_top + 1, [194, 202, 214]);
+                s.set_rgb(9, body_top + 1, [194, 202, 214]);
+                s.set_rgb(7, body_top + 2, [194, 202, 214]);
+                s.set_rgb(8, body_top + 2, [194, 202, 214]);
+            }
+            ClothingStyle::TunicCloak => {}
+        }
+    }
+    if winter_furs {
+        // Warm pale fur mantle around neck & shoulders during Winter!
+        s.hline(4, 11, body_top, [234, 228, 216]);
+        s.set_rgb(5, body_top + 1, [206, 198, 184]);
+        s.set_rgb(10, body_top + 1, [206, 198, 184]);
+    }
+
     // Hands (skin dots at sides)
     s.set_rgb(4, body_top + 2, skin);
     s.set_rgb(11, body_top + 2, skin);
@@ -284,7 +343,35 @@ pub fn render_villager_atomic(
                 s.vline(5, head_top, head_top + 2, [54, 54, 66]);
                 s.vline(10, head_top, head_top + 2, [54, 54, 66]);
             }
-            _ => {}
+            _ => {
+                // Cultural headwear cue for citizens/commoners/artisans
+                if let Some(ca) = aesthetics {
+                    let hc = ca.primary_rgb;
+                    match ca.headwear {
+                        HeadwearStyle::Turban => {
+                            s.fill_rect(5, head_top - 2, 6, 2, hc);
+                            s.hline(6, 9, head_top - 1, ca.accent_rgb);
+                        }
+                        HeadwearStyle::FurCap => {
+                            s.fill_rect(5, head_top - 2, 6, 2, [136, 108, 82]);
+                            s.hline(5, 10, head_top - 1, [226, 216, 200]);
+                        }
+                        HeadwearStyle::KettleHelm => {
+                            s.hline(4, 11, head_top - 1, [166, 176, 192]);
+                            s.hline(6, 9, head_top - 2, [212, 220, 232]);
+                        }
+                        HeadwearStyle::Circlet => {
+                            s.hline(6, 9, head_top - 1, ca.accent_rgb);
+                        }
+                        HeadwearStyle::Hood => {
+                            s.hline(5, 10, head_top - 1, darken(hc, 0.72));
+                            s.set_rgb(5, head_top, darken(hc, 0.72));
+                            s.set_rgb(10, head_top, darken(hc, 0.72));
+                        }
+                        HeadwearStyle::None => {}
+                    }
+                }
+            }
         }
     }
 
@@ -474,6 +561,7 @@ pub struct SpriteAtlas {
     /// Siege weaponry & camp sprites
     pub army_formation: Sprite,
     pub cavalry_rider: Sprite,
+    pub caravan_horse: Sprite,
     pub siege_trebuchet: Sprite,
     pub siege_ram: Sprite,
     pub siege_smoke: [Sprite; 2],
@@ -492,6 +580,12 @@ pub struct SpriteAtlas {
     pub timber_tower: Sprite,
     /// All 12 Mythic Sites `[site_idx 0..12][anim_frame 0..2]`
     pub mythic_sites: [[Sprite; 2]; 12],
+    /// All 8 World Landmarks (`LandmarkKind::ALL`)
+    pub landmarks: [Sprite; 8],
+    /// Historic Battlefield / Event Marker cairn
+    pub historic_marker: Sprite,
+    /// All 6 Material Culture Plaza Props (`PlazaPropStyle`)
+    pub plaza_props: [Sprite; 6],
 }
 
 impl SpriteAtlas {
@@ -592,6 +686,7 @@ impl SpriteAtlas {
             blockade_chain: bake_blockade_chain(),
             army_formation: bake_army_formation(),
             cavalry_rider: bake_cavalry_rider(),
+            caravan_horse: bake_caravan_horse(),
             siege_trebuchet: bake_siege_trebuchet(),
             siege_ram: bake_siege_ram(),
             siege_smoke: [bake_siege_smoke(0), bake_siege_smoke(1)],
@@ -607,6 +702,16 @@ impl SpriteAtlas {
             timber_gate_locked: bake_timber_gate(true),
             timber_tower: bake_timber_tower(),
             mythic_sites,
+            landmarks: LandmarkKind::ALL.map(bake_landmark),
+            historic_marker: bake_historic_marker(),
+            plaza_props: [
+                bake_plaza_prop(PlazaPropStyle::StoneWell),
+                bake_plaza_prop(PlazaPropStyle::Runestone),
+                bake_plaza_prop(PlazaPropStyle::MarketCanopy),
+                bake_plaza_prop(PlazaPropStyle::Fountain),
+                bake_plaza_prop(PlazaPropStyle::FireBrazier),
+                bake_plaza_prop(PlazaPropStyle::Obelisk),
+            ],
         }
     }
 
@@ -655,6 +760,34 @@ impl SpriteAtlas {
     pub fn get_abandoned_dwelling(&self, tier: u8) -> &Sprite {
         let t4 = tier.clamp(1, 4) as usize - 1;
         &self.abandoned_dwellings[t4]
+    }
+
+    #[inline]
+    pub fn get_landmark(&self, kind: LandmarkKind) -> &Sprite {
+        let idx = match kind {
+            LandmarkKind::VolcanicCaldera => 0,
+            LandmarkKind::IronGatePass => 1,
+            LandmarkKind::GrandRiverDelta => 2,
+            LandmarkKind::AncientMeteorCrater => 3,
+            LandmarkKind::TwinFjords => 4,
+            LandmarkKind::SaltFlats => 5,
+            LandmarkKind::SunkenCauseway => 6,
+            LandmarkKind::SacredMonolith => 7,
+        };
+        &self.landmarks[idx]
+    }
+
+    #[inline]
+    pub fn get_plaza_prop(&self, style: PlazaPropStyle) -> &Sprite {
+        let idx = match style {
+            PlazaPropStyle::StoneWell => 0,
+            PlazaPropStyle::Runestone => 1,
+            PlazaPropStyle::MarketCanopy => 2,
+            PlazaPropStyle::Fountain => 3,
+            PlazaPropStyle::FireBrazier => 4,
+            PlazaPropStyle::Obelisk => 5,
+        };
+        &self.plaza_props[idx]
     }
 
     #[inline]
@@ -1643,35 +1776,237 @@ fn bake_army_formation() -> Sprite {
 
 /// Crisp 16x16 armored mounted cavalryman on a chestnut warhorse with raised lance!
 fn bake_cavalry_rider() -> Sprite {
-    let mut s = Sprite::new(16, 16);
-    let horse = [148, 92, 52];
-    let horse_hi = [184, 122, 74];
-    let horse_dk = [96, 58, 34];
+    let mut s = Sprite::with_anchor(18, 18, -1, -2);
+    let coat = [132, 82, 46];
+    let coat_hi = [174, 114, 66];
+    let coat_dk = [86, 50, 28];
+    let mane = [46, 30, 20];
+    let hoof = [32, 26, 22];
     let steel = [188, 198, 214];
-    let steel_hi = [234, 240, 250];
+    let steel_hi = [236, 242, 252];
     let lance = [132, 88, 46];
 
-    // Ground shadow
-    s.hline(2, 13, 14, [20, 22, 30, 140]);
-    // Warhorse body, neck, head, tail & striding legs
-    s.fill_rect(3, 8, 8, 4, rgb_to_rgba(horse, 255));
-    s.hline(4, 9, 8, rgb_to_rgba(horse_hi, 255));
-    s.fill_rect(10, 6, 3, 4, rgb_to_rgba(horse, 255));
-    s.fill_rect(12, 6, 2, 2, rgb_to_rgba(horse_dk, 255)); // muzzle
-    s.vline(2, 9, 12, rgb_to_rgba(horse_dk, 255)); // tail
-    s.vline(4, 12, 14, rgb_to_rgba(horse_dk, 255));
-    s.vline(6, 12, 13, rgb_to_rgba(horse, 255));
-    s.vline(9, 12, 14, rgb_to_rgba(horse_dk, 255));
-    s.vline(11, 12, 13, rgb_to_rgba(horse, 255));
-    // Crimson caparison saddlecloth
-    s.fill_rect(5, 8, 4, 3, [196, 62, 62, 255]);
-    s.hline(5, 8, 10, [242, 206, 78, 255]);
-    // Armored rider + helmet + raised lance
-    s.fill_rect(6, 4, 3, 4, rgb_to_rgba(steel, 255));
-    s.fill_rect(6, 2, 3, 2, rgb_to_rgba(steel_hi, 255));
-    s.vline(10, 0, 8, rgb_to_rgba(lance, 255));
+    // Ground contact shadow
+    s.hline(2, 15, 16, [20, 22, 30, 140]);
+    // Muscular hindquarters, barrel chest & belly tuck
+    s.fill_rect(3, 9, 9, 4, rgb_to_rgba(coat, 255));
+    s.fill_rect(3, 8, 3, 2, rgb_to_rgba(coat_hi, 255)); // croup
+    s.hline(4, 10, 9, rgb_to_rgba(coat_hi, 255));
+    s.hline(4, 10, 12, rgb_to_rgba(coat_dk, 255));
+    s.set_rgb(11, 10, coat_hi); // shoulder muscle
+    // Sweeping arched neck, flowing mane, pricked ears & tapered equine head
+    s.fill_rect(11, 6, 2, 4, rgb_to_rgba(coat, 255));
+    s.set_rgb(12, 7, coat_hi);
+    s.vline(10, 5, 8, rgb_to_rgba(mane, 255)); // mane crest
+    s.set_rgb(11, 5, mane);
+    s.set_rgb(12, 4, coat_dk); // near ear
+    s.set_rgb(14, 4, coat_dk); // far ear
+    s.fill_rect(12, 5, 3, 2, rgb_to_rgba(coat, 255)); // brow & bridge
+    s.set_rgb(13, 5, [28, 22, 20]); // eye
+    s.set_rgb(15, 6, coat_dk); // tapered nostril/muzzle
+    s.set_rgb(15, 7, coat_dk);
+    s.set_rgb(16, 7, [48, 34, 28]); // bit/muzzle tip
+    // Flowing arched tail
+    s.set_rgb(2, 9, mane);
+    s.vline(1, 10, 13, rgb_to_rgba(mane, 255));
+    s.set_rgb(1, 13, coat_dk);
+    // 4 articulated striding legs with dark hooves
+    s.set_rgb(3, 13, coat_dk);
+    s.set_rgb(2, 14, coat_dk);
+    s.set_rgb(2, 15, hoof); // back far leg extended
+    s.vline(5, 13, 14, rgb_to_rgba(coat, 255));
+    s.set_rgb(5, 15, hoof);
+    s.vline(9, 13, 14, rgb_to_rgba(coat_dk, 255));
+    s.set_rgb(9, 15, hoof);
+    s.set_rgb(11, 13, coat);
+    s.set_rgb(12, 14, coat);
+    s.set_rgb(13, 15, hoof); // front near leg striding forward
+    // Royal crimson caparison saddlecloth with gold border
+    s.fill_rect(5, 9, 5, 3, [196, 58, 58, 255]);
+    s.hline(5, 9, 11, [244, 208, 78, 255]);
+    // Armored knight rider + visored helm + raised pennanted lance
+    s.fill_rect(6, 5, 3, 4, rgb_to_rgba(steel, 255));
+    s.fill_rect(6, 2, 3, 3, rgb_to_rgba(steel_hi, 255));
+    s.set_rgb(8, 3, [40, 46, 58]); // visor slit
+    s.vline(10, 0, 9, rgb_to_rgba(lance, 255));
     s.set_rgb(10, 0, steel_hi);
-    s.fill_rect(11, 1, 3, 2, [238, 198, 72, 255]); // lance pennant
+    s.fill_rect(11, 1, 3, 2, [242, 202, 74, 255]);
+    s.add_outline(OUTLINE_DARK);
+    s
+}
+
+fn bake_caravan_horse() -> Sprite {
+    // Crisp unmistakable bay riding/pack horse with ears, arched neck, mane,
+    // tapered muzzle, saddle, flowing tail, and 4 slender articulated legs.
+    let mut s = Sprite::new(16, 16);
+    let coat = [142, 88, 48];
+    let coat_hi = [184, 124, 72];
+    let coat_dk = [92, 54, 30];
+    let mane = [46, 30, 20];
+    let hoof = [32, 26, 22];
+
+    s.hline(2, 13, 14, [20, 22, 30, 135]);
+    // Rounded barrel body, chest & hindquarters
+    s.fill_rect(3, 8, 8, 3, rgb_to_rgba(coat, 255));
+    s.hline(4, 9, 8, rgb_to_rgba(coat_hi, 255));
+    s.hline(3, 10, 11, rgb_to_rgba(coat_dk, 255));
+    s.set_rgb(10, 9, coat_hi); // shoulder
+    // Saddle & bridle accent
+    s.fill_rect(6, 8, 3, 2, [118, 76, 44, 255]);
+    s.set_rgb(7, 8, [232, 194, 86]);
+    // Arched neck + mane + pricked ears + sloped jaw & muzzle
+    s.fill_rect(10, 5, 2, 4, rgb_to_rgba(coat, 255));
+    s.vline(9, 4, 7, rgb_to_rgba(mane, 255));
+    s.set_rgb(11, 3, coat_dk); // near ear
+    s.set_rgb(13, 3, coat_dk); // far ear
+    s.fill_rect(11, 4, 3, 2, rgb_to_rgba(coat, 255));
+    s.set_rgb(12, 4, [28, 22, 20]); // eye
+    s.set_rgb(14, 5, coat_dk); // muzzle bridge
+    s.set_rgb(14, 6, [48, 34, 28]); // nostrils
+    // Flowing arched tail
+    s.set_rgb(2, 8, mane);
+    s.vline(1, 9, 12, rgb_to_rgba(mane, 255));
+    // 4 slender articulated legs + dark hooves
+    s.set_rgb(3, 12, coat_dk);
+    s.set_rgb(3, 13, coat_dk);
+    s.set_rgb(2, 14, hoof);
+    s.vline(5, 12, 13, rgb_to_rgba(coat, 255));
+    s.set_rgb(5, 14, hoof);
+    s.vline(9, 12, 13, rgb_to_rgba(coat_dk, 255));
+    s.set_rgb(9, 14, hoof);
+    s.set_rgb(10, 12, coat);
+    s.set_rgb(11, 13, coat);
+    s.set_rgb(11, 14, hoof);
+    s.add_outline(OUTLINE_DARK);
+    s
+}
+
+fn bake_plaza_prop(style: PlazaPropStyle) -> Sprite {
+    let mut s = Sprite::new(16, 16);
+    match style {
+        PlazaPropStyle::StoneWell => {
+            s.fill_circle(8, 10, 4, [132, 138, 148, 255]);
+            s.fill_circle(8, 10, 2, [58, 124, 178, 255]);
+            s.vline(5, 5, 9, [108, 72, 44, 255]);
+            s.vline(11, 5, 9, [108, 72, 44, 255]);
+            s.hline(4, 12, 5, [154, 96, 54, 255]);
+            s.hline(5, 11, 4, [182, 118, 68, 255]);
+        }
+        PlazaPropStyle::Runestone => {
+            s.fill_rect(6, 4, 4, 10, [132, 142, 154, 255]);
+            s.hline(7, 8, 3, [172, 182, 194, 255]);
+            s.vline(7, 6, 11, [94, 214, 238, 255]);
+            s.set_rgb(8, 7, [218, 246, 255]);
+            s.set_rgb(8, 9, [94, 214, 238]);
+        }
+        PlazaPropStyle::MarketCanopy => {
+            s.vline(4, 7, 13, [118, 78, 46, 255]);
+            s.vline(11, 7, 13, [118, 78, 46, 255]);
+            for x in 3..=12 {
+                let col = if (x / 2) % 2 == 0 { [214, 68, 68, 255] } else { [244, 232, 204, 255] };
+                s.vline(x, 5, 7, col);
+            }
+            s.hline(4, 11, 11, [148, 104, 62, 255]);
+        }
+        PlazaPropStyle::Fountain => {
+            s.fill_circle(8, 10, 5, [168, 176, 188, 255]);
+            s.fill_circle(8, 10, 3, [74, 168, 224, 255]);
+            s.vline(8, 5, 9, [188, 228, 252, 255]);
+            s.set_rgb(7, 6, [232, 248, 255]);
+            s.set_rgb(9, 6, [232, 248, 255]);
+        }
+        PlazaPropStyle::FireBrazier => {
+            s.fill_rect(6, 10, 4, 4, [72, 74, 82, 255]);
+            s.fill_rect(5, 8, 6, 2, [96, 98, 108, 255]);
+            s.fill_rect(6, 5, 4, 3, [242, 112, 34, 255]);
+            s.hline(7, 8, 4, [255, 224, 88, 255]);
+            s.set_rgb(7, 3, [255, 242, 164]);
+        }
+        PlazaPropStyle::Obelisk => {
+            s.fill_rect(5, 12, 6, 2, [196, 186, 162, 255]);
+            s.fill_rect(6, 5, 4, 7, [218, 208, 182, 255]);
+            s.fill_rect(7, 2, 2, 3, [242, 204, 84, 255]);
+            s.set_rgb(7, 1, [255, 238, 148]);
+        }
+    }
+    s.add_outline(OUTLINE_DARK);
+    s
+}
+
+fn bake_landmark(kind: LandmarkKind) -> Sprite {
+    let mut s = Sprite::new(16, 16);
+    match kind {
+        LandmarkKind::VolcanicCaldera => {
+            s.fill_circle(8, 10, 6, [66, 56, 60, 255]);
+            s.fill_circle(8, 8, 4, [42, 36, 40, 255]);
+            s.fill_circle(8, 8, 2, [242, 108, 36, 255]);
+            s.set_rgb(8, 8, [255, 224, 96]);
+            s.set_rgb(6, 12, [196, 82, 32]);
+            s.set_rgb(10, 12, [196, 82, 32]);
+        }
+        LandmarkKind::IronGatePass => {
+            s.fill_rect(1, 4, 4, 11, [94, 98, 108, 255]);
+            s.fill_rect(11, 4, 4, 11, [94, 98, 108, 255]);
+            s.fill_rect(4, 3, 8, 3, [128, 134, 146, 255]);
+            s.fill_rect(5, 6, 6, 9, [48, 52, 62, 180]);
+            s.hline(5, 10, 5, [216, 178, 86, 255]);
+        }
+        LandmarkKind::GrandRiverDelta => {
+            s.fill_circle(8, 9, 6, [74, 154, 198, 255]);
+            s.fill_circle(5, 10, 2, [88, 164, 82, 255]);
+            s.fill_circle(11, 9, 2, [88, 164, 82, 255]);
+            s.fill_circle(8, 13, 2, [94, 170, 86, 255]);
+            s.hline(4, 12, 6, [152, 212, 240, 255]);
+        }
+        LandmarkKind::AncientMeteorCrater => {
+            s.fill_circle(8, 9, 6, [118, 112, 108, 255]);
+            s.fill_circle(8, 9, 4, [62, 58, 66, 255]);
+            s.fill_circle(8, 9, 2, [132, 178, 224, 255]);
+            s.set_rgb(8, 8, [222, 242, 255]);
+        }
+        LandmarkKind::TwinFjords => {
+            s.fill_rect(2, 2, 4, 12, [104, 118, 134, 255]);
+            s.fill_rect(10, 2, 4, 12, [104, 118, 134, 255]);
+            s.fill_rect(6, 2, 4, 12, [58, 124, 184, 255]);
+            s.hline(2, 5, 2, [238, 244, 252, 255]);
+            s.hline(10, 13, 2, [238, 244, 252, 255]);
+            s.hline(7, 8, 7, [142, 206, 242, 255]);
+        }
+        LandmarkKind::SaltFlats => {
+            s.fill_circle(8, 9, 6, [228, 232, 226, 255]);
+            s.hline(4, 12, 7, [188, 194, 188, 255]);
+            s.hline(5, 11, 11, [188, 194, 188, 255]);
+            s.set_rgb(6, 6, [255, 255, 255]);
+            s.set_rgb(10, 9, [255, 255, 255]);
+            s.set_rgb(8, 12, [255, 255, 255]);
+        }
+        LandmarkKind::SunkenCauseway => {
+            s.fill_rect(1, 5, 14, 6, [54, 114, 168, 255]);
+            for bx in [2, 6, 10] {
+                s.fill_rect(bx, 6, 3, 4, [186, 182, 170, 255]);
+                s.hline(bx, bx + 2, 6, [222, 218, 204, 255]);
+            }
+        }
+        LandmarkKind::SacredMonolith => {
+            s.fill_rect(5, 12, 6, 3, [122, 128, 138, 255]);
+            s.fill_rect(6, 3, 4, 10, [148, 156, 170, 255]);
+            s.hline(6, 9, 2, [188, 196, 210, 255]);
+            s.vline(7, 5, 10, [118, 224, 248, 255]);
+            s.set_rgb(8, 7, [224, 248, 255]);
+        }
+    }
+    s.add_outline(OUTLINE_DARK);
+    s
+}
+
+fn bake_historic_marker() -> Sprite {
+    let mut s = Sprite::new(16, 16);
+    // Weathered stone cairn & crossed bronze blades for HistoricSite battlefields
+    s.fill_rect(5, 11, 6, 3, [134, 130, 126, 255]);
+    s.fill_rect(6, 9, 4, 2, [168, 164, 158, 255]);
+    s.line(5, 4, 10, 9, [228, 194, 88, 255]);
+    s.line(10, 4, 5, 9, [228, 194, 88, 255]);
+    s.set_rgb(7, 6, [252, 232, 146]);
     s.add_outline(OUTLINE_DARK);
     s
 }

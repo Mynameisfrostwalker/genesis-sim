@@ -122,6 +122,7 @@ pub fn generate_world_with_rules(
 
     let mut world = SimWorld {
         save_version: crate::save::SAVE_VERSION,
+        seen_ages: BTreeSet::new(),
         first_alive_person: 0,
         first_active_ship: 0,
         first_active_army: 0,
@@ -208,18 +209,41 @@ pub fn generate_world_with_rules(
         auto_slow_filter: AutoSlowFilter::AllMajorWorld,
         auto_slow_alert: None,
         counters: RuntimeCounters::default(),
+        landmarks: Vec::new(),
+        seed_quirks: Vec::new(),
+        tile_ecology: Vec::new(),
+        town_edges: Vec::new(),
+        director: HistoricalDirector::default(),
+        story_arcs: Vec::new(),
+        struggles: Vec::new(),
+        historic_sites: Vec::new(),
+        stu_tracker: StUSurpriseTracker::default(),
+        diplomatic_plays: Vec::new(),
+        trade_posts: Vec::new(),
+        spy_networks: Vec::new(),
+        domiciles: Vec::new(),
+        milestone_records: Vec::new(),
+        pinned_entities: BTreeSet::new(),
+        timelapse_frames: Vec::new(),
+        initial_year0_population: 0,
+        total_births: 0,
+        total_deaths: 0,
+        external_spawns_after_y0: 0,
     };
+
+    // 0. Roll 1-2 deterministic WorldSeedQuirks before terrain/resource polishing.
+    roll_world_seed_quirks(&mut world);
 
     // 1. Sculpt terrain according to resolved preset scaled cleanly to (width, height).
     generate_terrain(&mut world, preset);
 
-    // 2. Clean stray tiny puddles, paint beaches & coastal shallows, compute tile attributes.
+    // 2. Clean stray tiny puddles, paint beaches & coastal shallows, compute tile attributes & ecology.
     polish_coast_and_attributes(&mut world);
 
     // 3. Precompute topology before placing regions, sites, and starting towns.
     crate::topology::rebuild_topology(&mut world);
 
-    // 4. Generate named BiomeRegions covering the map.
+    // 4. Generate named geography-bound BiomeRegions covering the map.
     generate_biome_regions(&mut world);
 
     // 5. Place starting towns (>= 23 spacing, >= 2 ancestral cultures, Y1 D1 synced pop).
@@ -231,93 +255,229 @@ pub fn generate_world_with_rules(
         place_mythic_sites(&mut world);
     }
 
+    // 6b. Place 6-10 WorldLandmarks (strictly never overlapping MythicSites, buildings, or walls).
+    place_world_landmarks(&mut world);
+
     // 7. Spawn roaming Deer herds scaled to map area.
     spawn_deer_herds(&mut world);
 
-    // 8. Final Tick-0 sync (topology, beachheads, titles, economy breakdown, milestones).
+    // 8. Initialize HistoricalDirector pacing & shuffled Black Swan shock deck.
+    crate::director::init_director(&mut world);
+
+    // 8b. Lock closed-population Year-0 conservation baseline (zero post-Y0 external spawns).
+    world.initial_year0_population = world.people.iter().filter(|p| p.alive).count() as u32;
+    world.total_births = 0;
+    world.total_deaths = 0;
+    world.external_spawns_after_y0 = 0;
+
+    // 9. Final Tick-0 sync (topology, Gabriel town_edges, beachheads, titles, economy, milestones).
     world.sync_derived_state();
+
+    // 9b. Guarantee exact Year-0 gold conservation baseline (circulating == net_minted, 0g drift).
+    let (y0_circ, _) = crate::diagnostics::compute_world_gold_totals(&world);
+    world.economy_ledger.total_minted_gold = y0_circ;
+    world.economy_ledger.total_destroyed_gold = 0;
     world
 }
 
 // ============================================================================
-// Deterministic 2D Value Noise (Zero External Dependencies)
+// Deterministic 2D Gradient Noise + Quintic Fade + Ridged Multifractal
 // ============================================================================
 
-#[inline]
+const GRADS_2D: [(f32, f32); 16] = [
+    (1.0, 0.0),
+    (0.9238795, 0.38268343),
+    (0.70710677, 0.70710677),
+    (0.38268343, 0.9238795),
+    (0.0, 1.0),
+    (-0.38268343, 0.9238795),
+    (-0.70710677, 0.70710677),
+    (-0.9238795, 0.38268343),
+    (-1.0, 0.0),
+    (-0.9238795, -0.38268343),
+    (-0.70710677, -0.70710677),
+    (-0.38268343, -0.9238795),
+    (0.0, -1.0),
+    (0.38268343, -0.9238795),
+    (0.70710677, -0.70710677),
+    (0.9238795, -0.38268343),
+];
+
+#[inline(always)]
 fn hash_u64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
 }
 
-#[inline]
-fn lattice_noise(ix: i32, iy: i32, seed: u64) -> f32 {
-    let key = (ix as u64).wrapping_mul(0x9E37_79B9)
-        ^ (iy as u64).wrapping_mul(0x85EB_CA6B)
-        ^ seed;
-    ((hash_u64(key) >> 40) as f32) / ((1u64 << 24) as f32)
+#[inline(always)]
+fn quintic_fade(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
-fn smooth_noise(x: f32, y: f32, seed: u64) -> f32 {
+#[inline(always)]
+fn grad_dot(ix: i32, iy: i32, fx: f32, fy: f32, seed: u64) -> f32 {
+    let key = (ix as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (iy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ seed;
+    let idx = (hash_u64(key) >> 60) as usize;
+    let (gx, gy) = GRADS_2D[idx & 15];
+    gx * fx + gy * fy
+}
+
+/// 2D Perlin-style gradient noise with C2-continuous quintic fade (`6t^5 - 15t^4 + 10t^3`),
+/// returning values cleanly in `[-1.0, 1.0]`.
+#[inline]
+fn grad_noise(x: f32, y: f32, seed: u64) -> f32 {
     let ix = x.floor() as i32;
     let iy = y.floor() as i32;
     let fx = x - (ix as f32);
     let fy = y - (iy as f32);
-    let u = fx * fx * (3.0 - 2.0 * fx);
-    let v = fy * fy * (3.0 - 2.0 * fy);
+    let u = quintic_fade(fx);
+    let v = quintic_fade(fy);
 
-    let a = lattice_noise(ix, iy, seed);
-    let b = lattice_noise(ix + 1, iy, seed);
-    let c = lattice_noise(ix, iy + 1, seed);
-    let d = lattice_noise(ix + 1, iy + 1, seed);
+    let n00 = grad_dot(ix, iy, fx, fy, seed);
+    let n10 = grad_dot(ix + 1, iy, fx - 1.0, fy, seed);
+    let n01 = grad_dot(ix, iy + 1, fx, fy - 1.0, seed);
+    let n11 = grad_dot(ix + 1, iy + 1, fx - 1.0, fy - 1.0, seed);
 
-    let top = a + (b - a) * u;
-    let bot = c + (d - c) * u;
-    top + (bot - top) * v
+    let top = n00 + (n10 - n00) * u;
+    let bot = n01 + (n11 - n01) * u;
+    ((top + (bot - top) * v) * std::f32::consts::SQRT_2).clamp(-1.0, 1.0)
 }
 
+#[inline]
+fn grad_noise_01(x: f32, y: f32, seed: u64) -> f32 {
+    (grad_noise(x, y, seed) * 0.5 + 0.5).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn size_octaves(size: WorldSize) -> u8 {
+    match size {
+        WorldSize::Small | WorldSize::Standard | WorldSize::Grand => 4,
+        WorldSize::Vast => 5,
+        WorldSize::Colossal | WorldSize::Titanic => 6,
+    }
+}
+
+/// Multi-octave 2D gradient fBm over normalized `(0..1)` coordinates, automatically adding
+/// 1-2 extra fine octaves on `Vast`/`Colossal`/`Titanic` maps.
+fn fbm_octaves(nx: f32, ny: f32, seed: u64, octaves: u8) -> f32 {
+    let mut fx = nx * 7.2;
+    let mut fy = ny * 5.04;
+    let mut amp = 0.52f32;
+    let mut sum = 0.0f32;
+    let mut norm = 0.0f32;
+    let mut s = seed;
+    for _ in 0..octaves {
+        sum += grad_noise_01(fx, fy, s) * amp;
+        norm += amp;
+        fx *= 2.04;
+        fy *= 2.04;
+        amp *= 0.50;
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    }
+    (sum / norm.max(0.0001)).clamp(0.0, 1.0)
+}
+
+/// Ridged multifractal gradient noise (`1 - |grad_noise|`, squared/sharpened and weighted
+/// across octaves) for continuous tectonic mountain chains instead of polka-dot blobs.
+fn ridged_fbm(nx: f32, ny: f32, seed: u64, octaves: u8) -> f32 {
+    let mut fx = nx * 8.4;
+    let mut fy = ny * 5.88;
+    let mut amp = 0.55f32;
+    let mut weight = 1.0f32;
+    let mut sum = 0.0f32;
+    let mut norm = 0.0f32;
+    let mut s = seed;
+    for _ in 0..octaves {
+        let mut sig = 1.0 - grad_noise(fx, fy, s).abs();
+        sig = sig * sig * weight;
+        weight = (sig * 1.65).clamp(0.18, 1.0);
+        sum += sig * amp;
+        norm += amp;
+        fx *= 2.07;
+        fy *= 2.07;
+        amp *= 0.48;
+        s = s.wrapping_add(0xBF58_476D_1CE4_E5B9);
+    }
+    (sum / norm.max(0.0001)).clamp(0.0, 1.0)
+}
+
+#[inline]
 fn fbm(nx: f32, ny: f32, seed: u64) -> f32 {
-    // Normalized coordinates (0..1) scaled cleanly so coastlines stay crisp on Small/Standard/Grand
-    let sx = nx * 160.0;
-    let sy = ny * 112.0;
-    let n1 = smooth_noise(sx * 0.045, sy * 0.045, seed);
-    let n2 = smooth_noise(sx * 0.095, sy * 0.095, seed.wrapping_add(1337));
-    let n3 = smooth_noise(sx * 0.19, sy * 0.19, seed.wrapping_add(7919));
-    n1 * 0.56 + n2 * 0.30 + n3 * 0.14
+    fbm_octaves(nx, ny, seed, 4)
 }
 
 // ============================================================================
-// Terrain Sculptors for All Concrete Geography Presets (Size-Independent!)
+// 5-Stage Realistic Worldgen: Tectonic Plates, Wind Climate, Whittaker Biomes,
+// Priority-Flood Watershed Rivers, and Natural Mountain Passes
 // ============================================================================
 
 fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
+    let w_u = world.width as usize;
+    let h_u = world.height as usize;
+    let total = w_u * h_u;
+    if total == 0 {
+        return;
+    }
     let w = world.width as f32;
     let h = world.height as f32;
+    let octaves = size_octaves(world.rules.map_size);
     let seed_h = world.seed ^ 0x51A7_9001;
     let seed_m = world.seed ^ 0xA3C1_7743;
     let seed_t = world.seed ^ 0xF00D_CAFE;
+    let seed_c = world.seed ^ 0x71CE_B103;
+    let seed_p = world.seed ^ 0xC01A_55E5;
+
+    // Seed-rotated macro-plate tectonic angles (varied per seed so mountain chains run along
+    // sweeping natural arcs rather than fixed horizontal/vertical bands).
+    let angle_a = ((hash_u64(world.seed ^ 0x1A2B_3C4D) & 0xFFFF) as f32 / 65535.0)
+        * std::f32::consts::PI;
+    let angle_b = angle_a + 1.05 + (((hash_u64(world.seed ^ 0x5E6F_7A8B) & 0xFF) as f32) / 255.0) * 0.85;
+    let (cos_a, sin_a) = (angle_a.cos(), angle_a.sin());
+    let (cos_b, sin_b) = (angle_b.cos(), angle_b.sin());
+    let belt_off_a = (((hash_u64(world.seed ^ 0x3333_9999) & 0xFF) as f32) / 255.0 - 0.5) * 0.34;
+    let belt_off_b = (((hash_u64(world.seed ^ 0x7777_1111) & 0xFF) as f32) / 255.0 - 0.5) * 0.42;
 
     #[inline]
-    fn sample_mtn(nx: f32, ny: f32, seed_t: u64) -> f32 {
-        let warp_x = (fbm(nx + 0.17, ny + 0.63, seed_t) - 0.5) * 0.22;
-        let warp_y = (fbm(nx + 0.71, ny + 0.19, seed_t.wrapping_add(4099)) - 0.5) * 0.22;
-        fbm(
-            (nx + warp_x) * 1.35,
-            (ny + warp_y) * 1.35,
-            seed_t.wrapping_add(9973),
-        )
-    }
-
-    #[inline]
-    fn sample_continent_warp(nx: f32, ny: f32, vx: f32, vy: f32, n: f32, seed_h: u64) -> (f32, f32, f32, f32, f32) {
-        let c_warp_x = (fbm(nx * 1.15 + 0.13, ny * 1.15 + 0.41, seed_h ^ 0x1111) - 0.5) * 26.0
-            + (fbm(nx * 2.4 + 0.52, ny * 2.4 + 0.17, seed_h ^ 0x4444) - 0.5) * 10.0;
-        let c_warp_y = (fbm(nx * 1.15 + 0.67, ny * 1.15 + 0.23, seed_h ^ 0x2222) - 0.5) * 20.0
-            + (fbm(nx * 2.4 + 0.29, ny * 2.4 + 0.73, seed_h ^ 0x5555) - 0.5) * 8.0;
+    fn sample_continent_warp(
+        nx: f32,
+        ny: f32,
+        vx: f32,
+        vy: f32,
+        n: f32,
+        seed_h: u64,
+        octaves: u8,
+    ) -> (f32, f32, f32, f32, f32) {
+        let fine_oct = octaves.min(4);
+        let c_warp_x = (fbm_octaves(nx * 1.15 + 0.13, ny * 1.15 + 0.41, seed_h ^ 0x1111, fine_oct) - 0.5) * 26.0
+            + (grad_noise_01(nx * 16.5 + 3.2, ny * 12.0 + 1.7, seed_h ^ 0x4444) - 0.5) * 9.0;
+        let c_warp_y = (fbm_octaves(nx * 1.15 + 0.67, ny * 1.15 + 0.23, seed_h ^ 0x2222, fine_oct) - 0.5) * 20.0
+            + (grad_noise_01(nx * 16.5 + 7.9, ny * 12.0 + 5.3, seed_h ^ 0x5555) - 0.5) * 7.5;
         let coast_rough = (n - 0.5) * 0.66
-            + (fbm(nx * 2.1 + 0.09, ny * 2.1 + 0.61, seed_h ^ 0x3333) - 0.5) * 0.34;
+            + (fbm_octaves(nx * 2.1 + 0.09, ny * 2.1 + 0.61, seed_h ^ 0x3333, octaves) - 0.5) * 0.34;
         (vx + c_warp_x, vy + c_warp_y, c_warp_x, c_warp_y, coast_rough)
     }
+
+    // Tectonic stress belt + ridged multifractal uplift (continuous Hills -> Mountain -> SnowPeak chains).
+    let sample_tectonic_uplift = |nx: f32, ny: f32, inland_mask: f32| -> f32 {
+        let w_x = grad_noise(nx * 3.4 + 1.3, ny * 2.6 + 2.7, seed_t ^ 0x1357) * 0.14;
+        let w_y = grad_noise(nx * 3.4 + 6.1, ny * 2.6 + 0.9, seed_t ^ 0x2468) * 0.14;
+        let px = (nx + w_x) - 0.5;
+        let py = (ny + w_y) - 0.5;
+        let u1 = px * cos_a - py * sin_a - belt_off_a;
+        let u2 = px * cos_b - py * sin_b - belt_off_b;
+        let belt1 = (-((u1 / 0.145) * (u1 / 0.145))).exp();
+        let belt2 = (-((u2 / 0.125) * (u2 / 0.125))).exp() * 0.82;
+        let stress = belt1.max(belt2);
+        let ridge = ridged_fbm(nx + w_x * 0.65, ny + w_y * 0.65, seed_t ^ 0x9973, octaves);
+        let secondary = ridged_fbm(nx * 1.65 + 0.41, ny * 1.65 + 0.29, seed_t ^ 0x5521, octaves.min(5));
+        let chain = ridge * 0.72 + secondary * 0.28;
+        let coastal_taper = ((inland_mask - 0.14) / 0.28).clamp(0.15, 1.0);
+        // Strong continuous chains along stress belts, gentle rolling hills elsewhere
+        (stress * chain * 0.64 + chain * chain * 0.14) * coastal_taper
+    };
 
     // Pre-roll island centers for ShatteredArchipelago scaled cleanly from Small through Titanic
     // so every preset & map size retains substantial playable landmasses and viable inland cores!
@@ -402,18 +562,19 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // Stage 1 & 2: Continuous Elevation Heightmap + Tectonic Mountain Chains
+    // ------------------------------------------------------------------------
+    // `elev[idx] <= 0.25` => Ocean; `> 0.25` => Land (`0.60..0.72` Hills, `0.72..0.86` Mountain, `>= 0.86` SnowPeak).
+    let mut elev = vec![0.08f32; total];
     let mut row_islands: Vec<(f32, f32, f32, f32, bool)> = Vec::new();
+
     for y in 0..world.height {
         let fy = y as f32;
-        let ny = fy / h; // 0..1
+        let ny = fy / h;
         let vy = ny * 112.0;
         let y_edge = y.min(world.height - 1 - y);
         if y_edge < 3 {
-            for x in 0..world.width {
-                let tile = world.tile_mut(x, y);
-                tile.terrain = TerrainKind::DeepOcean;
-                tile.elevation = 10;
-            }
             continue;
         }
 
@@ -427,23 +588,19 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
             }
         }
 
+        let row_off = (y as usize) * w_u;
         for x in 0..world.width {
-            // Mandatory navigable ocean frame (3 tiles on border) — checked before any noise evaluations!
             let x_edge = x.min(world.width - 1 - x);
             if x_edge < 3 {
-                let tile = world.tile_mut(x, y);
-                tile.terrain = TerrainKind::DeepOcean;
-                tile.elevation = 10;
                 continue;
             }
-
             let fx = x as f32;
-            let nx = fx / w; // 0..1
+            let nx = fx / w;
             let vx = nx * 160.0;
+            let idx = row_off + (x as usize);
 
-            let (terrain, n_elev) = match preset {
+            let e_val: f32 = match preset {
                 WorldPreset::ShatteredArchipelago => {
-                    // Fast spatial pre-reject: skip all fbm calls on open-ocean tiles outside island reaches!
                     let mut in_any_reach = false;
                     for &(ix, dy_sq, _, reach_sq, _) in &row_islands {
                         let dx = fx - ix;
@@ -453,86 +610,54 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                         }
                     }
                     if !in_any_reach {
-                        let tile = world.tile_mut(x, y);
-                        tile.terrain = TerrainKind::DeepOcean;
-                        tile.elevation = 14;
-                        continue;
-                    }
-                    let n = fbm(nx, ny, seed_h);
-                    let mut best_val = -1.0f32;
-                    let mut is_rocky = false;
-                    for &(ix, dy_sq, inv_rad_sq, reach_sq, rocky) in &row_islands {
-                        let dx = fx - ix;
-                        let d2 = dx * dx + dy_sq;
-                        if d2 <= reach_sq {
-                            let v = 1.0 - d2 * inv_rad_sq + (n - 0.5) * 0.34;
-                            if v > best_val {
-                                best_val = v;
-                                is_rocky = rocky;
+                        0.08
+                    } else {
+                        let n = fbm_octaves(nx, ny, seed_h, octaves.min(5));
+                        let mut best_val = -1.0f32;
+                        let mut is_rocky = false;
+                        for &(ix, dy_sq, inv_rad_sq, reach_sq, rocky) in &row_islands {
+                            let dx = fx - ix;
+                            let d2 = dx * dx + dy_sq;
+                            if d2 <= reach_sq {
+                                let v = 1.0 - d2 * inv_rad_sq + (n - 0.5) * 0.34;
+                                if v > best_val {
+                                    best_val = v;
+                                    is_rocky = rocky;
+                                }
                             }
                         }
+                        if best_val <= 0.14 {
+                            0.08
+                        } else if is_rocky {
+                            let r = ridged_fbm(nx * 1.4, ny * 1.4, seed_t, octaves.min(4));
+                            (0.32 + best_val * 0.42 + r * 0.24).clamp(0.28, 0.96)
+                        } else {
+                            let detail = grad_noise_01(vx * 0.12, vy * 0.12, seed_t);
+                            let base = 0.28 + best_val * 0.28 + detail * 0.10;
+                            base.clamp(0.27, 0.70)
+                        }
                     }
-                    let t = if best_val <= 0.14 {
-                        TerrainKind::DeepOcean
-                    } else if is_rocky {
-                        if best_val > 0.72 {
-                            TerrainKind::Mountain
-                        } else if best_val > 0.36 {
-                            TerrainKind::Hills
-                        } else {
-                            TerrainKind::Plains
-                        }
-                    } else {
-                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
-                        let detail = smooth_noise(vx * 0.14, vy * 0.14, seed_t);
-                        if best_val > 0.76 && detail > 0.65 {
-                            TerrainKind::Hills
-                        } else if moist > 0.76 {
-                            TerrainKind::DenseDeepwoods
-                        } else if moist > 0.58 {
-                            TerrainKind::Forest
-                        } else {
-                            TerrainKind::Plains
-                        }
-                    };
-                    (t, n)
                 }
 
                 WorldPreset::FracturedFjordsNorth => {
-                    // Only 1-2 fbm calls per tile (zero redundant continent-warp or mountain-warp calls!)
-                    let n = fbm(nx, ny, seed_h);
+                    let n = fbm_octaves(nx, ny, seed_h, octaves.min(5));
                     let cont_d = ((vx - 80.0) / 68.0).powi(2) + ((vy - 56.0) / 46.0).powi(2);
                     let fjord_wave = ((vx * 0.17 + n * 2.2).sin() * (vy * 0.06).cos()).abs();
                     let land_val = 1.0 - cont_d + (n - 0.5) * 0.55 - fjord_wave * 0.48;
-                    let t = if land_val <= 0.16 {
-                        TerrainKind::DeepOcean
+                    if land_val <= 0.16 {
+                        0.08
                     } else {
-                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
-                        if ny < 0.38 || (ny < 0.55 && moist < 0.45) {
-                            if land_val > 0.72 {
-                                TerrainKind::Mountain
-                            } else if land_val > 0.52 {
-                                TerrainKind::Hills
-                            } else if moist > 0.58 {
-                                TerrainKind::DenseDeepwoods
-                            } else {
-                                TerrainKind::Tundra
-                            }
-                        } else if land_val > 0.70 {
-                            TerrainKind::Hills
-                        } else if moist > 0.54 {
-                            TerrainKind::Forest
-                        } else {
-                            TerrainKind::Plains
-                        }
-                    };
-                    (t, n)
+                        let uplift = sample_tectonic_uplift(nx, ny, land_val);
+                        let north_boost = (0.55 - ny).max(0.0) * 0.22;
+                        (0.29 + land_val.clamp(0.0, 1.0) * 0.26 + uplift * 0.78 + north_boost)
+                            .clamp(0.27, 0.98)
+                    }
                 }
 
                 WorldPreset::OldWorldAndNewWorld => {
-                    let n = fbm(nx, ny, seed_h);
+                    let n = fbm_octaves(nx, ny, seed_h, octaves);
                     let (wx, wy, _, _, coast_rough) =
-                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h, octaves);
                     let old_a = ((wx - 34.0) / 29.0).powi(2) + ((wy - 48.0) / 36.0).powi(2);
                     let old_b = ((wx - 44.0) / 22.0).powi(2) + ((wy - 74.0) / 26.0).powi(2);
                     let new_a = ((wx - 126.0) / 26.0).powi(2) + ((wy - 44.0) / 34.0).powi(2);
@@ -548,30 +673,28 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                     } else {
                         1.0 - new_dist + coast_rough
                     };
-                    let t = if land_val <= 0.14 {
-                        TerrainKind::DeepOcean
+                    if land_val <= 0.14 {
+                        0.08
                     } else {
-                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
-                        let mtn = sample_mtn(nx, ny, seed_t);
-                        classify_temperate_land(land_val, moist, mtn, ny, false)
-                    };
-                    (t, n)
+                        let uplift = sample_tectonic_uplift(nx, ny, land_val);
+                        (0.28 + land_val.clamp(0.0, 1.1) * 0.22 + uplift).clamp(0.27, 0.99)
+                    }
                 }
 
                 WorldPreset::TwinContinentsStrait => {
-                    let n = fbm(nx, ny, seed_h);
+                    let n = fbm_octaves(nx, ny, seed_h, octaves);
                     let (wx, wy, _, _, coast_rough) =
-                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
-                    let west_a = ((wx - 34.0) / 27.5).powi(2) + ((wy - 44.0) / 35.0).powi(2);
-                    let west_b = ((wx - 41.0) / 23.0).powi(2) + ((wy - 74.0) / 26.5).powi(2);
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h, octaves);
+                    let west_a = ((wx - 33.0) / 29.5).powi(2) + ((wy - 44.0) / 36.5).powi(2);
+                    let west_b = ((wx - 40.0) / 25.0).powi(2) + ((wy - 74.0) / 28.0).powi(2);
                     let pen_w = ((wx - 64.5) / 12.5).powi(2) + ((wy - 56.0) / 11.0).powi(2);
 
-                    let east_a = ((wx - 126.0) / 27.5).powi(2) + ((wy - 44.0) / 35.0).powi(2);
-                    let east_b = ((wx - 119.0) / 23.0).powi(2) + ((wy - 74.0) / 26.5).powi(2);
+                    let east_a = ((wx - 127.0) / 29.5).powi(2) + ((wy - 44.0) / 36.5).powi(2);
+                    let east_b = ((wx - 120.0) / 25.0).powi(2) + ((wy - 74.0) / 28.0).powi(2);
                     let pen_e = ((wx - 95.5) / 12.5).powi(2) + ((wy - 56.0) / 11.0).powi(2);
 
                     // Continuous N-to-S domain-warped navigable strait preventing N/S lobe fusion!
-                    let detail = smooth_noise(vx * 0.14, vy * 0.14, seed_t);
+                    let detail = grad_noise_01(vx * 0.12, vy * 0.12, seed_t);
                     let strait_meander =
                         (fbm(0.52, ny * 1.55 + 0.19, seed_h ^ 0x8811) - 0.5) * 9.0
                             + ((ny * std::f32::consts::TAU).sin() * 2.2);
@@ -591,97 +714,69 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                         let best_d = east_a.min(east_b).min(pen_e);
                         (1.0 - best_d + coast_rough * 0.90) * taper - (1.0 - taper) * 0.20
                     };
-                    let t = if land_val <= 0.14 {
-                        TerrainKind::DeepOcean
+                    if land_val <= 0.14 {
+                        0.08
                     } else {
-                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
-                        let mtn = sample_mtn(nx, ny, seed_t);
-                        classify_temperate_land(land_val, moist, mtn, ny, false)
-                    };
-                    (t, n)
+                        let uplift = sample_tectonic_uplift(nx, ny, land_val);
+                        (0.28 + land_val.clamp(0.0, 1.1) * 0.22 + uplift).clamp(0.27, 0.99)
+                    }
                 }
 
                 WorldPreset::MountainSpinePangaea => {
-                    let n = fbm(nx, ny, seed_h);
+                    let n = fbm_octaves(nx, ny, seed_h, octaves);
                     let (wx, wy, _, _, coast_rough) =
-                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h, octaves);
                     let lobe_w = ((wx - 54.0) / 46.0).powi(2) + ((wy - 52.0) / 39.0).powi(2);
                     let lobe_e = ((wx - 108.0) / 44.0).powi(2) + ((wy - 60.0) / 38.0).powi(2);
                     let cont_d = lobe_w.min(lobe_e);
                     let land_val = 1.0 - cont_d + coast_rough * 0.85;
-                    let t = if land_val <= 0.14 {
-                        TerrainKind::DeepOcean
+                    if land_val <= 0.14 {
+                        0.08
                     } else {
-                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
-                        let detail = smooth_noise(vx * 0.14, vy * 0.14, seed_t);
-                        let spine_x = 80.0 + ((vy * 0.08).sin() * 4.5);
+                        // Organic warped tectonic mountain spine (zero horizontal ruler bars!).
+                        let spine_warp = (fbm(0.47, ny * 1.45 + 0.31, seed_t ^ 0x51A1) - 0.5) * 18.0
+                            + ((vy * 0.085 + belt_off_a * 4.0).sin() * 5.0);
+                        let spine_x = 80.0 + spine_warp;
                         let dx_spine = (vx - spine_x).abs();
-                        let in_pass = (vy - 28.0).abs() <= 2.0
-                            || (vy - 56.0).abs() <= 2.0
-                            || (vy - 84.0).abs() <= 2.0;
-                        if dx_spine <= 3.0 {
-                            if in_pass {
-                                TerrainKind::MountainPass
-                            } else {
-                                TerrainKind::Mountain
-                            }
-                        } else if dx_spine <= 6.0 {
-                            TerrainKind::Hills
-                        } else if vx > spine_x + 6.0 && moist < 0.56 {
-                            if moist < 0.36 && detail > 0.62 {
-                                TerrainKind::Hills
-                            } else {
-                                TerrainKind::Steppe
-                            }
-                        } else {
-                            let mtn = sample_mtn(nx, ny, seed_t);
-                            classify_temperate_land(land_val, moist, mtn, ny, false)
-                        }
-                    };
-                    (t, n)
+                        let spine_profile = (-((dx_spine / 7.8) * (dx_spine / 7.8))).exp();
+                        let ridge = ridged_fbm(nx * 1.15, ny * 1.15, seed_t ^ 0x7777, octaves);
+                        let saddle_mod = grad_noise_01(nx * 3.0 + 1.1, ny * 6.5 + 2.3, seed_p);
+                        let spine_uplift = spine_profile * (0.42 + ridge * 0.44 - (1.0 - saddle_mod) * 0.10);
+                        let side_uplift = sample_tectonic_uplift(nx, ny, land_val) * 0.48;
+                        (0.28 + land_val.clamp(0.0, 1.0) * 0.20 + spine_uplift.max(side_uplift))
+                            .clamp(0.27, 0.99)
+                    }
                 }
 
                 WorldPreset::GreatRiverlandsDelta => {
-                    let n = fbm(nx, ny, seed_h);
+                    let n = fbm_octaves(nx, ny, seed_h, octaves);
                     let (wx, wy, _, _, coast_rough) =
-                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h, octaves);
                     let south_bay = ((wx - 82.0) / 38.0).powi(2) + ((wy - 108.0) / 22.0).powi(2);
                     let lobe_w = ((wx - 54.0) / 48.0).powi(2) + ((wy - 46.0) / 38.0).powi(2);
                     let lobe_e = ((wx - 108.0) / 46.0).powi(2) + ((wy - 52.0) / 38.0).powi(2);
                     let cont_d = lobe_w.min(lobe_e);
                     let land_val = 1.0 - cont_d + coast_rough * 0.78;
-                    let t = if land_val <= 0.12 || south_bay < 0.72 {
-                        TerrainKind::DeepOcean
-                    } else if vy < 22.0 || vx < 24.0 {
-                        if n > 0.66 {
-                            TerrainKind::Mountain
-                        } else {
-                            TerrainKind::Hills
-                        }
+                    if land_val <= 0.12 || south_bay < 0.72 {
+                        0.08
                     } else {
-                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
-                        if vy > 72.0 && (vx - 80.0).abs() < 36.0 {
-                            if moist > 0.52 {
-                                TerrainKind::Marsh
-                            } else {
-                                TerrainKind::FertileFloodplain
-                            }
-                        } else if moist > 0.58 {
-                            TerrainKind::FertileFloodplain
-                        } else if moist > 0.44 {
-                            TerrainKind::Forest
-                        } else {
-                            TerrainKind::Plains
-                        }
-                    };
-                    (t, n)
+                        // Rim highlands in north/west/east funneling watershed rivers into central valley & south delta!
+                        let rim_n = ((0.28 - ny).max(0.0) / 0.28).powi(2);
+                        let rim_w = ((0.22 - nx).max(0.0) / 0.22).powi(2);
+                        let rim_e = ((nx - 0.80).max(0.0) / 0.20).powi(2);
+                        let rim = rim_n.max(rim_w * 0.85).max(rim_e * 0.75);
+                        let ridge = ridged_fbm(nx, ny, seed_t, octaves);
+                        let valley_dip = (1.0 - ((nx - 0.50).abs() / 0.34).min(1.0)) * ny * 0.12;
+                        let rim_uplift = rim * (0.34 + ridge * 0.44);
+                        (0.30 + land_val.clamp(0.0, 1.0) * 0.16 + rim_uplift - valley_dip)
+                            .clamp(0.27, 0.96)
+                    }
                 }
 
                 WorldPreset::InlandSeaRing => {
-                    let n = fbm(nx, ny, seed_h);
+                    let n = fbm_octaves(nx, ny, seed_h, octaves);
                     let (_, _, c_warp_x, c_warp_y, coast_rough) =
-                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
-                    // Organic domain-warped ring & inner sea + domain-warped straits in the same (rx, ry) frame!
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h, octaves);
                     let rx = vx + c_warp_x * 0.72;
                     let ry = vy + c_warp_y * 0.72;
                     let lobe_warp =
@@ -723,77 +818,58 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                     let ring_val = (1.0 - outer_d).min(inner_d - 0.90) + coast_rough * 0.62
                         - west_bank_dip
                         - east_bank_dip;
-                    let t = if in_west_strait || in_east_strait || ring_val <= 0.08 {
-                        TerrainKind::DeepOcean
+                    if in_west_strait || in_east_strait || ring_val <= 0.08 {
+                        0.08
                     } else {
-                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
-                        let mtn = sample_mtn(nx, ny, seed_t);
-                        classify_temperate_land(ring_val + 0.30, moist, mtn, ny, false)
-                    };
-                    (t, n)
+                        let uplift = sample_tectonic_uplift(nx, ny, ring_val + 0.30);
+                        (0.28 + (ring_val + 0.25).clamp(0.0, 1.0) * 0.20 + uplift * 0.92)
+                            .clamp(0.27, 0.98)
+                    }
                 }
 
                 WorldPreset::ThreeCrowns => {
-                    let n = fbm(nx, ny, seed_h);
+                    let n = fbm_octaves(nx, ny, seed_h, octaves);
                     let (wx, wy, _, _, coast_rough) =
-                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
-                    let nw = ((wx - 36.0) / 28.0).powi(2) + ((wy - 30.0) / 23.0).powi(2);
-                    let ne = ((wx - 124.0) / 28.0).powi(2) + ((wy - 30.0) / 23.0).powi(2);
-                    let south = ((wx - 80.0) / 34.0).powi(2) + ((wy - 86.0) / 21.0).powi(2);
-                    let center_isl = ((wx - 80.0) / 11.5).powi(2) + ((wy - 53.0) / 9.5).powi(2);
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h, octaves);
+                    let nw = ((wx - 35.0) / 30.5).powi(2) + ((wy - 30.0) / 25.5).powi(2);
+                    let ne = ((wx - 125.0) / 30.5).powi(2) + ((wy - 30.0) / 25.5).powi(2);
+                    let south = ((wx - 80.0) / 36.5).powi(2) + ((wy - 86.0) / 23.5).powi(2);
+                    let center_isl = ((wx - 80.0) / 12.0).powi(2) + ((wy - 53.0) / 10.0).powi(2);
                     let best_d = nw.min(ne).min(south).min(center_isl);
                     let land_val = 1.0 - best_d + coast_rough * 0.85;
-                    let t = if land_val <= 0.14 {
-                        TerrainKind::DeepOcean
+                    if land_val <= 0.14 {
+                        0.08
                     } else {
-                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
-                        let mtn = sample_mtn(nx, ny, seed_t);
-                        classify_temperate_land(land_val, moist, mtn, ny, false)
-                    };
-                    (t, n)
+                        let uplift = sample_tectonic_uplift(nx, ny, land_val);
+                        (0.28 + land_val.clamp(0.0, 1.1) * 0.22 + uplift).clamp(0.27, 0.99)
+                    }
                 }
 
                 WorldPreset::GreatSteppeOasis => {
-                    let n = fbm(nx, ny, seed_h);
+                    let n = fbm_octaves(nx, ny, seed_h, octaves);
                     let (wx, wy, _, _, coast_rough) =
-                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h, octaves);
                     let lobe_w = ((wx - 56.0) / 48.0).powi(2) + ((wy - 54.0) / 40.0).powi(2);
                     let lobe_e = ((wx - 108.0) / 46.0).powi(2) + ((wy - 58.0) / 39.0).powi(2);
                     let cont_d = lobe_w.min(lobe_e);
                     let land_val = 1.0 - cont_d + coast_rough * 0.80;
-                    let t = if land_val <= 0.14 {
-                        TerrainKind::DeepOcean
+                    if land_val <= 0.14 {
+                        0.08
                     } else {
-                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
-                        let detail = smooth_noise(vx * 0.14, vy * 0.14, seed_t);
-                        let oasis_centers = [(48.0, 56.0), (80.0, 44.0), (80.0, 72.0), (114.0, 56.0)];
-                        let near_oasis = oasis_centers
-                            .iter()
-                            .any(|&(ox, oy)| ((vx - ox).powi(2) + (vy - oy).powi(2)) < 26.0);
-                        if near_oasis {
-                            TerrainKind::Oasis
-                        } else if ny < 0.24 && detail > 0.52 {
-                            TerrainKind::Hills
-                        } else if (nx - 0.5).abs() < 0.26 && (ny - 0.55).abs() < 0.24 && moist < 0.50
-                        {
-                            if detail > 0.70 {
-                                TerrainKind::SaltFlat
-                            } else {
-                                TerrainKind::Desert
-                            }
-                        } else if moist > 0.66 {
-                            TerrainKind::Plains
-                        } else {
-                            TerrainKind::Steppe
-                        }
-                    };
-                    (t, n)
+                        // Broad endorheic interior basin ringed by outer highlands & northern ranges
+                        let basin_d = (((nx - 0.50) / 0.26).powi(2) + ((ny - 0.55) / 0.22).powi(2)).min(1.5);
+                        let basin_dip = (1.0 - (basin_d / 1.1).min(1.0)) * 0.16;
+                        let rim_n = ((0.26 - ny).max(0.0) / 0.26).powi(2) * 0.34;
+                        let uplift = sample_tectonic_uplift(nx, ny, land_val) * (0.45 + 0.55 * basin_d.min(1.0));
+                        (0.32 + land_val.clamp(0.0, 1.0) * 0.18 + uplift + rim_n - basin_dip)
+                            .clamp(0.26, 0.97)
+                    }
                 }
 
                 WorldPreset::Classic | WorldPreset::Random => {
-                    let n = fbm(nx, ny, seed_h);
+                    let n = fbm_octaves(nx, ny, seed_h, octaves);
                     let (wx, wy, _, _, coast_rough) =
-                        sample_continent_warp(nx, ny, vx, vy, n, seed_h);
+                        sample_continent_warp(nx, ny, vx, vy, n, seed_h, octaves);
                     let main_a = ((wx - 64.0) / 46.0).powi(2) + ((wy - 50.0) / 36.0).powi(2);
                     let main_b = ((wx - 94.0) / 36.0).powi(2) + ((wy - 66.0) / 32.0).powi(2);
                     let isl1 = ((wx - 138.0) / 12.0).powi(2) + ((wy - 32.0) / 10.5).powi(2);
@@ -801,60 +877,263 @@ fn generate_terrain(world: &mut SimWorld, preset: WorldPreset) {
                     let isl3 = ((wx - 22.0) / 11.0).powi(2) + ((wy - 86.0) / 9.5).powi(2);
                     let best_d = main_a.min(main_b).min(isl1).min(isl2).min(isl3);
                     let land_val = 1.0 - best_d + coast_rough;
-                    let t = if land_val <= 0.14 {
-                        TerrainKind::DeepOcean
+                    if land_val <= 0.14 {
+                        0.08
                     } else {
-                        let moist = fbm(nx + 0.31, ny + 0.27, seed_m);
-                        let mtn = sample_mtn(nx, ny, seed_t);
-                        classify_temperate_land(land_val, moist, mtn, ny, true)
-                    };
-                    (t, n)
+                        let uplift = sample_tectonic_uplift(nx, ny, land_val);
+                        (0.28 + land_val.clamp(0.0, 1.1) * 0.22 + uplift).clamp(0.27, 0.99)
+                    }
                 }
             };
-
-            let tile = world.tile_mut(x, y);
-            tile.terrain = terrain;
-            tile.elevation = elevation_for(terrain, n_elev);
+            elev[idx] = e_val;
         }
     }
 
-    carve_rivers_and_lakes(world, preset);
+    // ------------------------------------------------------------------------
+    // Stage 3: O(W*H) Prevailing-Wind Rain-Shadow Moisture Sweep & Whittaker Biomes
+    // ------------------------------------------------------------------------
+    let (preset_temp_bias, preset_moist_bias) = match preset {
+        WorldPreset::FracturedFjordsNorth => (-0.15f32, 0.04f32),
+        WorldPreset::GreatSteppeOasis => (0.09f32, -0.15f32),
+        WorldPreset::GreatRiverlandsDelta => (0.05f32, 0.13f32),
+        WorldPreset::ShatteredArchipelago => (0.04f32, 0.08f32),
+        WorldPreset::MountainSpinePangaea => (0.00f32, 0.00f32),
+        _ => (0.00f32, 0.00f32),
+    };
+
+    let mut moist_map = vec![0.5f32; total];
+    let step_decay = 0.0085 * (160.0 / w.max(64.0));
+
+    for y in 0..h_u {
+        let ny = (y as f32) / h;
+        let row_off = y * w_u;
+        let west_to_east = ny < 0.70;
+        let mut air = 0.85f32;
+        if west_to_east {
+            for x in 0..w_u {
+                let idx = row_off + x;
+                let e = elev[idx];
+                let wm = if e <= 0.25 {
+                    air = (air + 0.09).min(1.0);
+                    air
+                } else if e >= 0.72 {
+                    let rain = (air * 1.18).min(1.0);
+                    air = (air * 0.62).max(0.05);
+                    rain
+                } else if e >= 0.60 {
+                    let rain = (air * 1.06).min(1.0);
+                    air = (air * 0.84).max(0.06);
+                    rain
+                } else {
+                    let rain = air * 0.90;
+                    air = (air - step_decay).max(0.06);
+                    rain
+                };
+                moist_map[idx] = wm;
+            }
+        } else {
+            for x in (0..w_u).rev() {
+                let idx = row_off + x;
+                let e = elev[idx];
+                let wm = if e <= 0.25 {
+                    air = (air + 0.09).min(1.0);
+                    air
+                } else if e >= 0.72 {
+                    let rain = (air * 1.18).min(1.0);
+                    air = (air * 0.62).max(0.05);
+                    rain
+                } else if e >= 0.60 {
+                    let rain = (air * 1.06).min(1.0);
+                    air = (air * 0.84).max(0.06);
+                    rain
+                } else {
+                    let rain = air * 0.90;
+                    air = (air - step_decay).max(0.06);
+                    rain
+                };
+                moist_map[idx] = wm;
+            }
+        }
+    }
+
+    // Blend wind moisture with gradient noise and classify all 18 land biomes via Whittaker matrix.
+    let clim_oct = octaves.min(4);
+    for y in 0..world.height {
+        let ny = (y as f32) / h;
+        let row_off = (y as usize) * w_u;
+        for x in 0..world.width {
+            let idx = row_off + (x as usize);
+            let e = elev[idx];
+            if e <= 0.25 {
+                let tile = &mut world.tiles[idx];
+                tile.terrain = TerrainKind::DeepOcean;
+                tile.elevation = (10.0 + (e / 0.25) * 14.0) as u8;
+                continue;
+            }
+
+            let nx = (x as f32) / w;
+            let noise_m = fbm_octaves(nx + 0.31, ny + 0.27, seed_m, clim_oct);
+            let noise_t = fbm_octaves(nx + 0.73, ny + 0.19, seed_c, 3);
+            let detail = grad_noise_01(nx * 22.0 + 4.1, ny * 16.0 + 1.9, seed_p);
+
+            // Eastern New World in OldWorldAndNewWorld is warmer & wilder!
+            let (nw_temp, nw_moist) =
+                if preset == WorldPreset::OldWorldAndNewWorld && nx > 0.52 {
+                    (0.11f32, 0.08f32)
+                } else {
+                    (0.0f32, 0.0f32)
+                };
+
+            let moist = (moist_map[idx] * 0.56 + noise_m * 0.44 + preset_moist_bias + nw_moist)
+                .clamp(0.0, 1.0);
+            moist_map[idx] = moist;
+
+            let lapse = ((e - 0.25).max(0.0)) * 0.46;
+            let temp = (0.07 + 0.86 * ny + (noise_t - 0.5) * 0.16 - lapse
+                + preset_temp_bias
+                + nw_temp)
+                .clamp(0.0, 1.0);
+
+            let terrain = classify_whittaker_biome(e, temp, moist, detail, preset, nx, ny);
+            let tile = &mut world.tiles[idx];
+            tile.terrain = terrain;
+            tile.elevation = continuous_elevation_u8(terrain, e);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 4: Priority-Flood Watershed Rivers, Deltas & Endorheic Oasis Lakes
+    // ------------------------------------------------------------------------
+    generate_watershed_rivers(world, preset, &elev, &moist_map);
+
+    // ------------------------------------------------------------------------
+    // Stage 5: Natural Mountain Passes (Warped Spine Cols + Connectivity + Cleanup)
+    // ------------------------------------------------------------------------
+    if preset == WorldPreset::MountainSpinePangaea {
+        carve_mountain_spine_passes(world);
+    }
     ensure_landmass_connectivity(world);
+    demote_isolated_mountain_pass_freckles(world);
 }
 
-fn classify_temperate_land(
-    land_val: f32,
+#[inline]
+fn classify_whittaker_biome(
+    e: f32,
+    temp: f32,
     moist: f32,
-    mtn: f32,
+    detail: f32,
+    preset: WorldPreset,
+    nx: f32,
     ny: f32,
-    allow_tundra: bool,
 ) -> TerrainKind {
-    // Domain-warped multi-octave fbm mountain massifs (~7-12% Mountain peaks + rolling Hills
-    // foothills) leaving 72-80% of continental interiors open fertile Plains, Forests & Floodplains!
-    if land_val <= 0.14 {
-        TerrainKind::DeepOcean
-    } else if mtn > 0.71 && land_val > 0.42 {
-        TerrainKind::Mountain
-    } else if mtn > 0.63 && land_val > 0.32 {
-        TerrainKind::Hills
-    } else if allow_tundra && ny < 0.16 && moist < 0.52 {
-        TerrainKind::Tundra
-    } else if moist > 0.70 {
-        TerrainKind::DenseDeepwoods
-    } else if moist > 0.52 {
-        TerrainKind::Forest
-    } else if moist < 0.28 && ny > 0.62 {
-        TerrainKind::Steppe
-    } else if moist > 0.44 && land_val < 0.52 {
-        TerrainKind::FertileFloodplain
+    // High-altitude chains: continuous Hills -> Mountain -> SnowPeak
+    if e >= 0.86 || (e >= 0.80 && temp < 0.30) {
+        return TerrainKind::SnowPeak;
+    }
+    if e >= 0.72 {
+        return TerrainKind::Mountain;
+    }
+    if e >= 0.60 {
+        return TerrainKind::Hills;
+    }
+
+    // GreatRiverlandsDelta marsh delta bias in southern basin
+    if preset == WorldPreset::GreatRiverlandsDelta
+        && ny > 0.64
+        && (nx - 0.50).abs() < 0.25
+        && e < 0.38
+        && moist > 0.50
+    {
+        return TerrainKind::Marsh;
+    }
+
+    // Whittaker Climate Matrix unlocking all 18 land biomes across all continental presets
+    if temp < 0.27 {
+        if moist >= 0.45 {
+            TerrainKind::Taiga
+        } else {
+            TerrainKind::Tundra
+        }
+    } else if temp < 0.44 {
+        if e < 0.33 && moist >= 0.74 {
+            TerrainKind::Marsh
+        } else if moist >= 0.68 {
+            TerrainKind::DenseDeepwoods
+        } else if moist >= 0.52 {
+            if temp < 0.36 {
+                TerrainKind::Taiga
+            } else {
+                TerrainKind::Forest
+            }
+        } else if moist >= 0.33 {
+            TerrainKind::Plains
+        } else {
+            TerrainKind::Steppe
+        }
+    } else if temp < 0.66 {
+        if e < 0.34 && moist >= 0.70 {
+            TerrainKind::Marsh
+        } else if moist >= 0.72 {
+            TerrainKind::DenseDeepwoods
+        } else if moist >= 0.52 {
+            TerrainKind::Forest
+        } else if moist >= 0.36 {
+            TerrainKind::Plains
+        } else if moist >= 0.23 {
+            TerrainKind::Steppe
+        } else if e < 0.40 && detail > 0.68 {
+            TerrainKind::SaltFlat
+        } else {
+            TerrainKind::Desert
+        }
     } else {
-        TerrainKind::Plains
+        // Warm subtropical / tropical belt
+        if e < 0.35 && moist >= 0.72 {
+            TerrainKind::Marsh
+        } else if moist >= 0.60 {
+            TerrainKind::Jungle
+        } else if moist >= 0.40 {
+            TerrainKind::Savanna
+        } else if moist >= 0.26 {
+            TerrainKind::Steppe
+        } else if e < 0.42 && detail > 0.64 {
+            TerrainKind::SaltFlat
+        } else {
+            TerrainKind::Desert
+        }
+    }
+}
+
+#[inline]
+fn continuous_elevation_u8(t: TerrainKind, e: f32) -> u8 {
+    let clamped = e.clamp(0.0, 1.0);
+    match t {
+        TerrainKind::DeepOcean => (8.0 + (clamped / 0.25).min(1.0) * 16.0) as u8,
+        TerrainKind::ShallowWater => 36,
+        TerrainKind::River | TerrainKind::Lake => 48,
+        TerrainKind::SnowPeak => {
+            let frac = ((clamped - 0.80) / 0.20).clamp(0.0, 1.0);
+            (235.0 + frac * 20.0).round().clamp(235.0, 255.0) as u8
+        }
+        TerrainKind::Mountain => {
+            let frac = ((clamped - 0.72) / 0.14).clamp(0.0, 1.0);
+            (196.0 + frac * 38.0).round().clamp(196.0, 234.0) as u8
+        }
+        TerrainKind::Hills => {
+            let frac = ((clamped - 0.60) / 0.12).clamp(0.0, 1.0);
+            (148.0 + frac * 44.0).round().clamp(148.0, 192.0) as u8
+        }
+        TerrainKind::MountainPass => 154,
+        _ => {
+            let frac = ((clamped - 0.25) / 0.35).clamp(0.0, 1.0);
+            (62.0 + frac * 78.0).round().clamp(60.0, 144.0) as u8
+        }
     }
 }
 
 /// Guarantees that every walkable land pocket on the same physical non-water continent is
-/// connected by carving 2-tile-wide `TerrainKind::MountainPass` saddles wherever mountains
-/// sever a continent (`disconnected_same_landmass_towns == 0`).
+/// connected by carving elevation^2-weighted `TerrainKind::MountainPass` saddles with graded
+/// `Hills` valley approaches (`disconnected_same_landmass_towns == 0`).
 fn ensure_landmass_connectivity(world: &mut SimWorld) {
     let w = world.width as usize;
     let h = world.height as usize;
@@ -873,7 +1152,7 @@ fn ensure_landmass_connectivity(world: &mut SimWorld) {
         t.is_walkable_land()
     }
 
-    // 1. Flood-fill physical continents (including Mountain tiles)
+    // 1. Flood-fill physical continents (including Mountain & SnowPeak tiles)
     let mut phys_id = vec![0u16; total];
     let mut next_phys = 1u16;
     let mut queue: Vec<usize> = Vec::new();
@@ -985,8 +1264,10 @@ fn ensure_landmass_connectivity(world: &mut SimWorld) {
                         let y = ty as i32;
                         [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
                             world.in_bounds(x + dx, y + dy)
-                                && world.tile((x + dx) as u16, (y + dy) as u16).terrain
-                                    == TerrainKind::Mountain
+                                && world
+                                    .tile((x + dx) as u16, (y + dy) as u16)
+                                    .terrain
+                                    .is_mountain()
                         })
                     })
                     .collect();
@@ -999,7 +1280,7 @@ fn ensure_landmass_connectivity(world: &mut SimWorld) {
             let mut main_frontier = frontier_of(world, &comp_tiles[cids[0]]);
             for &other_cid in &cids[1..] {
                 // Tiny (< 16 tile) pockets trapped inside mountain peaks become solid Mountain
-                // instead of carving long artificial vertical pass stripes across mountain ridges!
+                // instead of carving artificial pass stripes across mountain ridges!
                 if comp_tiles[other_cid].len() < 16 {
                     for &(tx, ty) in &comp_tiles[other_cid] {
                         let t = world.tile_mut(tx, ty);
@@ -1012,7 +1293,6 @@ fn ensure_landmass_connectivity(world: &mut SimWorld) {
                 let other_frontier = frontier_of(world, &comp_tiles[other_cid]);
                 type PassPair = (u32, (u16, u16), (u16, u16));
                 let mut best_pair: Option<PassPair> = None;
-                // Subsample deterministically if huge so worst-case is O(1) fast
                 let step_a = (main_frontier.len() / 240).max(1);
                 let step_b = (other_frontier.len() / 240).max(1);
                 for &a in main_frontier.iter().step_by(step_a) {
@@ -1038,6 +1318,63 @@ fn ensure_landmass_connectivity(world: &mut SimWorld) {
     }
 }
 
+/// Replaces rigid horizontal ruler cuts on `MountainSpinePangaea` with 3 warped,
+/// elevation-seeking natural mountain passes across the continental spine.
+fn carve_mountain_spine_passes(world: &mut SimWorld) {
+    let w = world.width;
+    let h = world.height;
+    let bands = [0.25f32, 0.50f32, 0.75f32];
+    for (bi, &base_ny) in bands.iter().enumerate() {
+        let jitter = (((hash_u64(world.seed ^ ((bi as u64 + 1) * 0x51A7)) & 0xFF) as f32) / 255.0
+            - 0.5)
+            * 0.10;
+        let target_y = ((base_ny + jitter).clamp(0.16, 0.84) * (h as f32)) as u16;
+        let y_lo = target_y.saturating_sub(6).max(5);
+        let y_hi = (target_y + 6).min(h.saturating_sub(6));
+        let x_mid = w / 2;
+        let scan_span = (w / 5).max(16);
+        let x_left = x_mid.saturating_sub(scan_span).max(5);
+        let x_right = (x_mid + scan_span).min(w.saturating_sub(6));
+
+        // Find the lowest-elevation natural saddle row in this latitude band
+        type SpineRowCandidate = (u32, (u16, u16), (u16, u16));
+        let mut best_row: Option<SpineRowCandidate> = None;
+        for ry in y_lo..=y_hi {
+            let mut west_anchor: Option<(u16, u16)> = None;
+            let mut east_anchor: Option<(u16, u16)> = None;
+            let mut ridge_score = 0u32;
+            let mut mtn_count = 0u32;
+            for rx in x_left..=x_right {
+                let t = world.tile(rx, ry);
+                if t.terrain.is_mountain() {
+                    mtn_count += 1;
+                    let e = t.elevation as u32;
+                    ridge_score = ridge_score.saturating_add((e * e) / 32);
+                } else if t.terrain.is_walkable_land() {
+                    if mtn_count == 0 {
+                        west_anchor = Some((rx, ry));
+                    } else if east_anchor.is_none() {
+                        east_anchor = Some((rx, ry));
+                    }
+                }
+            }
+            if mtn_count > 0 {
+                if let (Some(wa), Some(ea)) = (west_anchor, east_anchor) {
+                    if best_row.is_none_or(|(bs, _, _)| ridge_score < bs) {
+                        best_row = Some((ridge_score, wa, ea));
+                    }
+                }
+            }
+        }
+        if let Some((_, a, b)) = best_row {
+            carve_mountain_pass_saddle(world, a, b);
+        }
+    }
+}
+
+/// Elevation^2-weighted diagonal-aware Dijkstra pass carver that follows natural ridge cols,
+/// bridges diagonal steps cleanly for 4-connected foot travel, and grades `Hills` valley approaches
+/// so passes never create abrupt `Plains -> MountainPass -> Mountain` cliffs.
 fn carve_mountain_pass_saddle(world: &mut SimWorld, a: (u16, u16), b: (u16, u16)) {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
@@ -1062,6 +1399,17 @@ fn carve_mountain_pass_saddle(world: &mut SimWorld, a: (u16, u16), b: (u16, u16)
     dist[to_local(a.0, a.1)] = 0;
     heap.push(Reverse((0, a.0, a.1)));
 
+    const DIRS_8: [(i32, i32, u32); 8] = [
+        (1, 0, 10),
+        (-1, 0, 10),
+        (0, 1, 10),
+        (0, -1, 10),
+        (1, 1, 14),
+        (1, -1, 14),
+        (-1, 1, 14),
+        (-1, -1, 14),
+    ];
+
     let mut found = false;
     while let Some(Reverse((d, x, y))) = heap.pop() {
         let idx = to_local(x, y);
@@ -1072,20 +1420,35 @@ fn carve_mountain_pass_saddle(world: &mut SimWorld, a: (u16, u16), b: (u16, u16)
             found = true;
             break;
         }
-        for (ox, oy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
+        for &(ox, oy, dir_mult) in &DIRS_8 {
             let nx = x as i32 + ox;
             let ny = y as i32 + oy;
             if nx < bx0 as i32 || ny < by0 as i32 || nx > bx1 as i32 || ny > by1 as i32 {
                 continue;
             }
             let (ux, uy) = (nx as u16, ny as u16);
-            let terrain = world.tile(ux, uy).terrain;
-            if terrain != TerrainKind::Mountain
-                && !crate::topology::is_passable_on_foot(world, ux, uy)
-            {
+            if ox != 0 && oy != 0 {
+                let c1_water = world.tile(ux, y).terrain.is_water();
+                let c2_water = world.tile(x, uy).terrain.is_water();
+                if c1_water && c2_water {
+                    continue;
+                }
+            }
+            let tile = world.tile(ux, uy);
+            let terrain = tile.terrain;
+            if !terrain.is_mountain() && !crate::topology::is_passable_on_foot(world, ux, uy) {
                 continue;
             }
-            let step = if terrain == TerrainKind::Mountain { 4 } else { 1 };
+            // Elevation^2 weighting seeks natural low cols & avoids SnowPeak summits!
+            let e = tile.elevation as u32;
+            let base_step = if terrain.is_mountain() {
+                (e * e) / 20 + 60
+            } else if matches!(terrain, TerrainKind::Hills | TerrainKind::MountainPass) {
+                (e * e) / 80 + 12
+            } else {
+                8
+            };
+            let step = (base_step * dir_mult) / 10;
             let nd = d.saturating_add(step);
             let nidx = to_local(ux, uy);
             if nd < dist[nidx] {
@@ -1097,263 +1460,493 @@ fn carve_mountain_pass_saddle(world: &mut SimWorld, a: (u16, u16), b: (u16, u16)
     }
 
     if found {
+        let mut carved_passes: Vec<(u16, u16)> = Vec::new();
         let mut cur = b;
         for _ in 0..bn {
-            if world.tile(cur.0, cur.1).terrain == TerrainKind::Mountain {
+            let p_opt = prev[to_local(cur.0, cur.1)];
+            if world.tile(cur.0, cur.1).terrain.is_mountain() {
                 let tile = world.tile_mut(cur.0, cur.1);
                 tile.terrain = TerrainKind::MountainPass;
-                tile.elevation = 148;
+                tile.elevation = 152;
+                carved_passes.push(cur);
             }
             if cur == a {
                 break;
             }
-            let Some(p) = prev[to_local(cur.0, cur.1)] else {
+            let Some(p) = p_opt else {
                 break;
             };
+            // Diagonal-aware 4-connected bridge: never pick a water corner!
+            if cur.0 != p.0 && cur.1 != p.1 {
+                let c1 = (cur.0, p.1);
+                let c2 = (p.0, cur.1);
+                let t1 = world.tile(c1.0, c1.1);
+                let t2 = world.tile(c2.0, c2.1);
+                let w1 = t1.terrain.is_walkable_land();
+                let w2 = t2.terrain.is_walkable_land();
+                if !w1 && !w2 {
+                    let bridge = if t1.terrain.is_mountain() && t2.terrain.is_mountain() {
+                        if t1.elevation <= t2.elevation { c1 } else { c2 }
+                    } else if t1.terrain.is_mountain() {
+                        c1
+                    } else {
+                        c2
+                    };
+                    if world.tile(bridge.0, bridge.1).terrain.is_mountain() {
+                        let tile = world.tile_mut(bridge.0, bridge.1);
+                        tile.terrain = TerrainKind::MountainPass;
+                        tile.elevation = 154;
+                        carved_passes.push(bridge);
+                    }
+                }
+            }
             cur = p;
         }
-    }
-}
 
-fn elevation_for(t: TerrainKind, n: f32) -> u8 {
-    let jitter = (n * 24.0) as u8;
-    match t {
-        TerrainKind::DeepOcean => 12u8.saturating_add(jitter / 3),
-        TerrainKind::ShallowWater => 34u8.saturating_add(jitter / 3),
-        TerrainKind::River | TerrainKind::Lake => 48u8.saturating_add(jitter / 3),
-        TerrainKind::BeachSand | TerrainKind::Marsh => 60u8.saturating_add(jitter / 2),
-        TerrainKind::FertileFloodplain | TerrainKind::Oasis => 74u8.saturating_add(jitter / 2),
-        TerrainKind::Plains | TerrainKind::Steppe | TerrainKind::SaltFlat | TerrainKind::Desert => {
-            92u8.saturating_add(jitter)
-        }
-        TerrainKind::Forest | TerrainKind::DenseDeepwoods | TerrainKind::Tundra => {
-            110u8.saturating_add(jitter)
-        }
-        TerrainKind::Hills | TerrainKind::MountainPass => 162u8.saturating_add(jitter),
-        TerrainKind::Mountain => 220u8.saturating_add(jitter),
-    }
-}
-
-fn pt(world: &SimWorld, nx: f32, ny: f32) -> (u16, u16) {
-    let x = ((nx * world.width as f32) as u16).clamp(4, world.width.saturating_sub(5));
-    let y = ((ny * world.height as f32) as u16).clamp(4, world.height.saturating_sub(5));
-    (x, y)
-}
-
-fn carve_rivers_and_lakes(world: &mut SimWorld, preset: WorldPreset) {
-    match preset {
-        WorldPreset::GreatRiverlandsDelta => {
-            let a0 = pt(world, 0.21, 0.18);
-            let a1 = pt(world, 0.44, 0.90);
-            let b0 = pt(world, 0.50, 0.16);
-            let b1 = pt(world, 0.51, 0.92);
-            let c0 = pt(world, 0.77, 0.22);
-            let c1 = pt(world, 0.57, 0.90);
-            let d0 = pt(world, 0.14, 0.52);
-            let d1 = pt(world, 0.34, 0.62);
-            let e0 = pt(world, 0.84, 0.54);
-            let e1 = pt(world, 0.66, 0.64);
-            let l0 = pt(world, 0.35, 0.42);
-            carve_river_line(world, a0, a1, 2);
-            carve_river_line(world, b0, b1, 2);
-            carve_river_line(world, c0, c1, 2);
-            carve_river_line(world, d0, d1, 1);
-            carve_river_line(world, e0, e1, 1);
-            carve_lake(world, l0, 3);
-        }
-        WorldPreset::OldWorldAndNewWorld => {
-            let a0 = pt(world, 0.16, 0.28);
-            let a1 = pt(world, 0.48, 0.48); // Wide navigable Old World river into central sea
-            let a2_0 = pt(world, 0.24, 0.74);
-            let a2_1 = pt(world, 0.04, 0.60);
-            let b0 = pt(world, 0.84, 0.26);
-            let b1 = pt(world, 0.54, 0.54); // Wide navigable New World river into central sea
-            let b2_0 = pt(world, 0.78, 0.76);
-            let b2_1 = pt(world, 0.96, 0.64);
-            let l0 = pt(world, 0.24, 0.60);
-            carve_river_line(world, a0, a1, 2);
-            carve_river_line(world, a2_0, a2_1, 1);
-            carve_river_line(world, b0, b1, 2);
-            carve_river_line(world, b2_0, b2_1, 1);
-            carve_lake(world, l0, 3);
-        }
-        WorldPreset::TwinContinentsStrait => {
-            let a0 = pt(world, 0.16, 0.29);
-            let a1 = pt(world, 0.50, 0.50); // Wide river into central strait
-            let a2_0 = pt(world, 0.24, 0.74);
-            let a2_1 = pt(world, 0.04, 0.66);
-            let b0 = pt(world, 0.84, 0.30);
-            let b1 = pt(world, 0.50, 0.55); // Wide river into central strait
-            let b2_0 = pt(world, 0.76, 0.76);
-            let b2_1 = pt(world, 0.96, 0.66);
-            let l0 = pt(world, 0.26, 0.56);
-            carve_river_line(world, a0, a1, 2);
-            carve_river_line(world, a2_0, a2_1, 1);
-            carve_river_line(world, b0, b1, 2);
-            carve_river_line(world, b2_0, b2_1, 1);
-            carve_lake(world, l0, 3);
-        }
-        WorldPreset::MountainSpinePangaea => {
-            let a0 = pt(world, 0.44, 0.26);
-            let a1 = pt(world, 0.04, 0.44); // Wide western navigable river to coast
-            let a2_0 = pt(world, 0.42, 0.70);
-            let a2_1 = pt(world, 0.08, 0.84);
-            let b0 = pt(world, 0.56, 0.34);
-            let b1 = pt(world, 0.96, 0.54); // Wide eastern navigable river to coast
-            let b2_0 = pt(world, 0.58, 0.72);
-            let b2_1 = pt(world, 0.92, 0.82);
-            let l0 = pt(world, 0.33, 0.63);
-            carve_river_line(world, a0, a1, 2);
-            carve_river_line(world, a2_0, a2_1, 1);
-            carve_river_line(world, b0, b1, 2);
-            carve_river_line(world, b2_0, b2_1, 1);
-            carve_lake(world, l0, 3);
-        }
-        WorldPreset::GreatSteppeOasis => {
-            let a0 = pt(world, 0.32, 0.24);
-            let a1 = pt(world, 0.04, 0.44); // Wide steppe river to west sea
-            let b0 = pt(world, 0.68, 0.24);
-            let b1 = pt(world, 0.96, 0.48); // Wide steppe river to east sea
-            let c0 = pt(world, 0.50, 0.68);
-            let c1 = pt(world, 0.50, 0.96);
-            carve_river_line(world, a0, a1, 2);
-            carve_river_line(world, b0, b1, 2);
-            carve_river_line(world, c0, c1, 1);
-        }
-        WorldPreset::InlandSeaRing => {
-            let a0 = pt(world, 0.25, 0.29);
-            let a1 = pt(world, 0.44, 0.46); // Wide navigable river into the Inland Sea
-            let b0 = pt(world, 0.75, 0.71);
-            let b1 = pt(world, 0.56, 0.54); // Wide navigable river into the Inland Sea
-            let c0 = pt(world, 0.75, 0.29);
-            let c1 = pt(world, 0.58, 0.44);
-            let d0 = pt(world, 0.25, 0.71);
-            let d1 = pt(world, 0.42, 0.56);
-            carve_river_line(world, a0, a1, 2);
-            carve_river_line(world, b0, b1, 2);
-            carve_river_line(world, c0, c1, 1);
-            carve_river_line(world, d0, d1, 1);
-        }
-        WorldPreset::ThreeCrowns => {
-            let a0 = pt(world, 0.18, 0.22);
-            let a1 = pt(world, 0.44, 0.44);
-            let b0 = pt(world, 0.82, 0.22);
-            let b1 = pt(world, 0.56, 0.44);
-            let c0 = pt(world, 0.50, 0.84);
-            let c1 = pt(world, 0.50, 0.60);
-            carve_river_line(world, a0, a1, 2);
-            carve_river_line(world, b0, b1, 2);
-            carve_river_line(world, c0, c1, 2);
-        }
-        WorldPreset::Classic => {
-            let a0 = pt(world, 0.36, 0.29);
-            let a1 = pt(world, 0.04, 0.46); // Wide navigable river to west coast
-            let b0 = pt(world, 0.54, 0.36);
-            let b1 = pt(world, 0.88, 0.52);
-            let c0 = pt(world, 0.48, 0.66);
-            let c1 = pt(world, 0.48, 0.94);
-            let l0 = pt(world, 0.40, 0.55);
-            carve_river_line(world, a0, a1, 2);
-            carve_river_line(world, b0, b1, 1);
-            carve_river_line(world, c0, c1, 1);
-            carve_lake(world, l0, 3);
-        }
-        WorldPreset::FracturedFjordsNorth => {
-            let a0 = pt(world, 0.32, 0.42);
-            let a1 = pt(world, 0.32, 0.88);
-            let b0 = pt(world, 0.66, 0.44);
-            let b1 = pt(world, 0.66, 0.90);
-            carve_river_line(world, a0, a1, 1);
-            carve_river_line(world, b0, b1, 1);
-        }
-        WorldPreset::ShatteredArchipelago | WorldPreset::Random => {}
-    }
-
-    // Extra rivers & lakes on Vast / Colossal / Titanic worlds so massive continents stay lush!
-    if world.width >= 512 && preset != WorldPreset::ShatteredArchipelago {
-        for _ in 0..4 {
-            let sx = world.rng.gen_range_u32(
-                (world.width as u32) / 5,
-                ((world.width as u32) * 4) / 5,
-            ) as u16;
-            let sy = world.rng.gen_range_u32(
-                (world.height as u32) / 5,
-                ((world.height as u32) * 4) / 5,
-            ) as u16;
-            if world.tile(sx, sy).terrain.is_walkable_land() {
-                let gx = if sx < world.width / 2 { 4 } else { world.width - 5 };
-                let gy = (sy as i32 + world.rng.gen_inclusive_i32(-36, 36))
-                    .clamp(4, world.height as i32 - 5) as u16;
-                carve_river_line(world, (sx, sy), (gx, gy), 1);
-            }
-        }
-    }
-}
-
-fn carve_river_line(world: &mut SimWorld, start: (u16, u16), goal: (u16, u16), width: i32) {
-    let mut x = start.0 as i32;
-    let mut y = start.1 as i32;
-    let gx = goal.0 as i32;
-    let gy = goal.1 as i32;
-
-    let max_steps = ((world.width as usize) + (world.height as usize)) * 2;
-    for step in 0..max_steps {
-        if !world.in_bounds(x, y) {
-            break;
-        }
-        let cur_t = world.tile(x as u16, y as u16).terrain;
-        if matches!(cur_t, TerrainKind::DeepOcean | TerrainKind::ShallowWater) {
-            break;
-        }
-        let span = (width - 1).max(0);
-        for oy in 0..=span {
-            for ox in 0..=span {
-                let rx = x + ox;
-                let ry = y + oy;
-                if world.in_bounds(rx, ry) {
-                    let t = world.tile(rx as u16, ry as u16).terrain;
-                    if !matches!(
-                        t,
-                        TerrainKind::DeepOcean | TerrainKind::ShallowWater | TerrainKind::Mountain
-                    ) {
-                        world.tile_mut(rx as u16, ry as u16).terrain = TerrainKind::River;
+        // Graded Hills valley approaches & SnowPeak step-down around carved pass cols
+        for &(px, py) in &carved_passes {
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = px as i32 + dx;
+                    let ny = py as i32 + dy;
+                    if !world.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    let (ux, uy) = (nx as u16, ny as u16);
+                    let t = world.tile_mut(ux, uy);
+                    if t.terrain == TerrainKind::SnowPeak {
+                        t.terrain = TerrainKind::Mountain;
+                        t.elevation = t.elevation.min(218);
+                    } else if t.terrain.is_walkable_land()
+                        && !matches!(t.terrain, TerrainKind::Hills | TerrainKind::MountainPass)
+                    {
+                        t.terrain = TerrainKind::Hills;
+                        t.elevation = t.elevation.clamp(148, 166);
                     }
                 }
             }
         }
-        for (dx, dy) in [(0, -2), (2, 0), (0, 2), (-2, 0)] {
-            let bx = x + dx;
-            let by = y + dy;
-            if world.in_bounds(bx, by) {
-                let bt = world.tile(bx as u16, by as u16).terrain;
-                if matches!(bt, TerrainKind::Plains | TerrainKind::Steppe) {
-                    world.tile_mut(bx as u16, by as u16).terrain = TerrainKind::FertileFloodplain;
+    }
+}
+
+/// Demotes isolated 1-tile `MountainPass` freckles surrounded by plains/lowlands to `Hills`.
+fn demote_isolated_mountain_pass_freckles(world: &mut SimWorld) {
+    let w = world.width as usize;
+    let h = world.height as usize;
+    let mut to_demote: Vec<(u16, u16)> = Vec::new();
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let idx = y * w + x;
+            if world.tiles[idx].terrain != TerrainKind::MountainPass {
+                continue;
+            }
+            let mut mtn_n = 0u8;
+            let mut pass_n = 0u8;
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nt = world.tiles[((y as i32 + dy) as usize) * w + ((x as i32 + dx) as usize)]
+                        .terrain;
+                    if nt.is_mountain() {
+                        mtn_n += 1;
+                    } else if nt == TerrainKind::MountainPass {
+                        pass_n += 1;
+                    }
+                }
+            }
+            if mtn_n == 0 || (mtn_n == 1 && pass_n == 0) {
+                to_demote.push((x as u16, y as u16));
+            }
+        }
+    }
+    for (x, y) in to_demote {
+        let t = world.tile_mut(x, y);
+        t.terrain = TerrainKind::Hills;
+        t.elevation = t.elevation.clamp(150, 172);
+    }
+}
+
+/// O(N) 1024-bucket Priority-Flood watershed river & delta generator:
+/// fills depressions, routes rainfall + snowmelt downhill from rainy highlands & `SnowPeak`
+/// headwaters into widening lowland rivers & deltas, paints continuous `dist = 1`
+/// `FertileFloodplain` banks, and forms genuine arid endorheic lakes on `GreatSteppeOasis`.
+fn generate_watershed_rivers(
+    world: &mut SimWorld,
+    preset: WorldPreset,
+    elev: &[f32],
+    moist: &[f32],
+) {
+    if preset == WorldPreset::ShatteredArchipelago && world.width < 512 {
+        return;
+    }
+    let w = world.width as usize;
+    let h = world.height as usize;
+    let n = w * h;
+    if n == 0 {
+        return;
+    }
+
+    const NUM_BUCKETS: usize = 1024;
+    let mut buckets: Vec<Vec<usize>> = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+    let mut visited = vec![false; n];
+    let mut flow_dir = vec![usize::MAX; n];
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+
+    // Quantize elevation to 0..1023
+    let mut elev_q = vec![0u16; n];
+    for i in 0..n {
+        elev_q[i] = (elev[i].clamp(0.0, 1.0) * 1023.0).round() as u16;
+    }
+
+    // Seed all ocean tiles into Priority-Flood buckets
+    for i in 0..n {
+        if elev[i] <= 0.25 {
+            visited[i] = true;
+            buckets[elev_q[i] as usize].push(i);
+        }
+    }
+
+    // On GreatSteppeOasis, seed 2 genuine interior arid depression sinks so rivers drain into
+    // real endorheic oasis lakes instead of only flowing to the outer oceans!
+    let mut endorheic_sinks: Vec<usize> = Vec::new();
+    if preset == WorldPreset::GreatSteppeOasis {
+        let sink_zones = [(0.34f32, 0.48f32, 0.36f32, 0.64f32), (0.54f32, 0.68f32, 0.38f32, 0.66f32)];
+        let step = (w / 160).max(1);
+        for &(x0, x1, y0, y1) in &sink_zones {
+            let ix0 = ((x0 * w as f32) as usize).max(4);
+            let ix1 = ((x1 * w as f32) as usize).min(w.saturating_sub(5));
+            let iy0 = ((y0 * h as f32) as usize).max(4);
+            let iy1 = ((y1 * h as f32) as usize).min(h.saturating_sub(5));
+            let mut best: Option<(u16, usize)> = None;
+            let mut y = iy0;
+            while y < iy1 {
+                let mut x = ix0;
+                while x < ix1 {
+                    let idx = y * w + x;
+                    if elev[idx] > 0.25 && elev[idx] < 0.56 {
+                        let eq = elev_q[idx];
+                        if best.is_none_or(|(be, _)| eq < be) {
+                            best = Some((eq, idx));
+                        }
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+            if let Some((_, sidx)) = best {
+                visited[sidx] = true;
+                buckets[0].push(sidx);
+                endorheic_sinks.push(sidx);
+            }
+        }
+    }
+
+    // O(N) Bucketed Priority-Flood: builds acyclic downhill drainage tree + topological order
+    let mut min_b = 0usize;
+    while min_b < NUM_BUCKETS {
+        while let Some(cur) = buckets[min_b].pop() {
+            order.push(cur);
+            let cx = cur % w;
+            let cy = cur / w;
+            let cur_b = min_b as u16;
+            let neighbors = [
+                (cx.wrapping_sub(1), cy),
+                (cx + 1, cy),
+                (cx, cy.wrapping_sub(1)),
+                (cx, cy + 1),
+            ];
+            for (nx, ny) in neighbors {
+                if nx < w && ny < h {
+                    let nidx = ny * w + nx;
+                    if !visited[nidx] {
+                        visited[nidx] = true;
+                        flow_dir[nidx] = cur;
+                        let nb = elev_q[nidx].max(cur_b) as usize;
+                        buckets[nb].push(nidx);
+                    }
                 }
             }
         }
-        if (x - gx).abs() <= 1 && (y - gy).abs() <= 1 {
-            break;
+        min_b += 1;
+    }
+
+    // Reverse topological flow accumulation weighted by rainfall & highland/SnowPeak snowmelt
+    let mut acc = vec![0u32; n];
+    for i in 0..n {
+        if elev[i] > 0.25 {
+            let m = moist[i];
+            let t = world.tiles[i].terrain;
+            acc[i] = match t {
+                TerrainKind::SnowPeak => ((m * 10.0) as u32) + 8,
+                TerrainKind::Mountain => ((m * 8.0) as u32) + 5,
+                TerrainKind::Hills => ((m * 6.0) as u32) + 3,
+                _ => ((m * 4.0) as u32) + 1,
+            };
         }
-        let dx = (gx - x).signum();
-        let dy = (gy - y).signum();
-        if step % 3 == 0 && dx != 0 && dy != 0 {
-            if world.rng.chance_pct(50) {
-                x += dx;
-            } else {
-                y += dy;
+    }
+    for &u in order.iter().rev() {
+        let p = flow_dir[u];
+        if p != usize::MAX && elev[u] > 0.25 {
+            acc[p] = acc[p].saturating_add(acc[u]);
+        }
+    }
+
+    // Thresholds scaled cleanly with map area & preset so major watershed rivers emerge from
+    // highland valleys without severing continental foothill aprons into fragmented landmasses.
+    let area = n as u32;
+    let base_thresh = match preset {
+        WorldPreset::GreatRiverlandsDelta => (area / 110).max(180),
+        WorldPreset::ShatteredArchipelago => (area / 50).max(420),
+        WorldPreset::GreatSteppeOasis => (area / 75).max(240),
+        WorldPreset::FracturedFjordsNorth => (area / 75).max(240),
+        _ => (area / 58).max(340),
+    };
+    let wide_thresh = (base_thresh * 24) / 10;
+    let delta_thresh = (base_thresh * 50) / 10;
+
+    let mut river_tiles: Vec<(u16, u16)> = Vec::new();
+    for y in 3..h.saturating_sub(3) {
+        let row = y * w;
+        for x in 3..w.saturating_sub(3) {
+            let idx = row + x;
+            if elev[idx] <= 0.25 || acc[idx] < base_thresh {
+                continue;
             }
-        } else if (gx - x).abs() >= (gy - y).abs() {
-            x += dx;
-        } else {
-            y += dy;
+            if world.tiles[idx].terrain.is_mountain() {
+                continue;
+            }
+            // Leave a 1-tile walkable foothill apron around mountain ridges so headwater streams
+            // never fuse with impassable peaks to sever continents in half!
+            let adj_mtn = [
+                (-1i32, -1i32), (0, -1), (1, -1),
+                (-1, 0),                 (1, 0),
+                (-1, 1),        (0, 1),  (1, 1),
+            ]
+            .iter()
+            .any(|&(dx, dy)| {
+                let nx = x as i32 + dx;
+                let ny = y as i32 + dy;
+                nx >= 0
+                    && ny >= 0
+                    && (nx as usize) < w
+                    && (ny as usize) < h
+                    && world.tiles[(ny as usize) * w + (nx as usize)]
+                        .terrain
+                        .is_mountain()
+            });
+            if adj_mtn {
+                continue;
+            }
+            world.tiles[idx].terrain = TerrainKind::River;
+            world.tiles[idx].elevation = 48;
+            river_tiles.push((x as u16, y as u16));
+
+            if acc[idx] >= wide_thresh {
+                // Widen lower course to 2x2 navigable channel!
+                for (ox, oy) in [(1usize, 0usize), (0, 1), (1, 1)] {
+                    let nx = x + ox;
+                    let ny = y + oy;
+                    if nx < w - 3 && ny < h - 3 {
+                        let nidx = ny * w + nx;
+                        let nt = world.tiles[nidx].terrain;
+                        if !nt.is_water() && !nt.is_mountain() {
+                            world.tiles[nidx].terrain = TerrainKind::River;
+                            world.tiles[nidx].elevation = 48;
+                            river_tiles.push((nx as u16, ny as u16));
+                        }
+                    }
+                }
+            }
+            if acc[idx] >= delta_thresh && elev[idx] < 0.36 {
+                // Lush lowland delta marshes & braids near estuary
+                for dy in -2i32..=2 {
+                    for dx in -2i32..=2 {
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        if world.in_bounds(nx, ny) {
+                            let nidx = (ny as usize) * w + (nx as usize);
+                            if matches!(
+                                world.tiles[nidx].terrain,
+                                TerrainKind::Plains | TerrainKind::Steppe | TerrainKind::Savanna
+                            ) && elev[nidx] < 0.34
+                            {
+                                world.tiles[nidx].terrain = TerrainKind::Marsh;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Genuine arid endorheic lakes on GreatSteppeOasis ringed by SaltFlat + compact 1-3 tile Oasis springs
+    if !endorheic_sinks.is_empty() {
+        let lake_r: i32 = if world.width >= 512 { 4 } else { 3 };
+        for &sidx in &endorheic_sinks {
+            let sx = (sidx % w) as u16;
+            let sy = (sidx / w) as u16;
+            carve_lake(world, (sx, sy), lake_r);
+            for dy in -(lake_r + 2)..=(lake_r + 2) {
+                for dx in -(lake_r + 2)..=(lake_r + 2) {
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > lake_r * lake_r + 1 && d2 <= (lake_r + 2) * (lake_r + 2) {
+                        let nx = sx as i32 + dx;
+                        let ny = sy as i32 + dy;
+                        if world.in_bounds(nx, ny) {
+                            let t = world.tile_mut(nx as u16, ny as u16);
+                            if !t.terrain.is_water()
+                                && !t.terrain.is_mountain()
+                                && matches!(t.terrain, TerrainKind::Desert | TerrainKind::Steppe)
+                            {
+                                t.terrain = TerrainKind::SaltFlat;
+                            }
+                        }
+                    }
+                }
+            }
+            // Place one compact 1-3 tile Oasis spring on the shore of each endorheic lake
+            let shore_x = (sx as i32 + lake_r + 1).clamp(4, world.width as i32 - 5) as u16;
+            let shore_y = sy;
+            paint_compact_oasis_cluster(world, (shore_x, shore_y), 2);
+        }
+    } else if !river_tiles.is_empty() {
+        // Carve 1 natural freshwater lake near a mid-course river confluence for fishing & MirrorLake sites
+        let mid_pos = river_tiles[river_tiles.len() / 2];
+        carve_lake(world, mid_pos, 2);
+    }
+
+    // Place compact 1-3 tile Oasis springs scattered in arid Desert/SaltFlat basins (never giant rings!)
+    place_compact_oases(world);
+
+    // Continuous `dist = 1` `FertileFloodplain` banks (ZERO `±2` polka dots!)
+    for &(rx, ry) in &river_tiles {
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let bx = rx as i32 + dx;
+                let by = ry as i32 + dy;
+                if world.in_bounds(bx, by) {
+                    let bt = world.tile(bx as u16, by as u16).terrain;
+                    if matches!(
+                        bt,
+                        TerrainKind::Plains
+                            | TerrainKind::Steppe
+                            | TerrainKind::Savanna
+                            | TerrainKind::Forest
+                            | TerrainKind::Tundra
+                            | TerrainKind::Desert
+                            | TerrainKind::SaltFlat
+                    ) {
+                        world.tile_mut(bx as u16, by as u16).terrain =
+                            TerrainKind::FertileFloodplain;
+                    }
+                }
+            }
         }
     }
 }
 
+/// Paints a compact 1-3 tile `TerrainKind::Oasis` spring without creating giant circular blobs.
+fn paint_compact_oasis_cluster(world: &mut SimWorld, center: (u16, u16), max_tiles: usize) {
+    let target = max_tiles.clamp(1, 3);
+    let mut painted = 0usize;
+    let offsets = [(0i32, 0i32), (1, 0), (0, 1), (-1, 0), (0, -1)];
+    for &(dx, dy) in &offsets {
+        if painted >= target {
+            break;
+        }
+        let nx = center.0 as i32 + dx;
+        let ny = center.1 as i32 + dy;
+        if !world.in_bounds(nx, ny) {
+            continue;
+        }
+        let (ux, uy) = (nx as u16, ny as u16);
+        let t = world.tile(ux, uy).terrain;
+        if !t.is_water() && !t.is_mountain() && t != TerrainKind::Oasis {
+            world.tile_mut(ux, uy).terrain = TerrainKind::Oasis;
+            painted += 1;
+        }
+    }
+}
+
+/// Places well-spaced, compact 1-3 tile Oasis springs across arid Desert/SaltFlat basins.
+fn place_compact_oases(world: &mut SimWorld) {
+    let w = world.width as usize;
+    let h = world.height as usize;
+    let step = (w / 120).max(2);
+    let mut candidates: Vec<(u16, u16)> = Vec::new();
+    let mut y = 6usize;
+    while y < h.saturating_sub(6) {
+        let mut x = 6usize;
+        while x < w.saturating_sub(6) {
+            if matches!(
+                world.tiles[y * w + x].terrain,
+                TerrainKind::Desert | TerrainKind::SaltFlat
+            ) {
+                candidates.push((x as u16, y as u16));
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    world.rng.shuffle(&mut candidates);
+    let max_oases: usize = if world.preset == WorldPreset::GreatSteppeOasis {
+        6
+    } else {
+        4
+    };
+    let mut placed: Vec<(u16, u16)> = Vec::new();
+    for pos in candidates {
+        if placed.len() >= max_oases {
+            break;
+        }
+        let far_enough = placed.iter().all(|&(ox, oy)| {
+            let dx = pos.0.abs_diff(ox) as u32;
+            let dy = pos.1.abs_diff(oy) as u32;
+            dx * dx + dy * dy >= 16 * 16
+        });
+        if !far_enough {
+            continue;
+        }
+        // Keep away from any already-placed Oasis so clusters never merge above 3 tiles
+        let mut near_oasis = false;
+        'chk: for dy in -3i32..=3 {
+            for dx in -3i32..=3 {
+                let nx = pos.0 as i32 + dx;
+                let ny = pos.1 as i32 + dy;
+                if world.in_bounds(nx, ny)
+                    && world.tile(nx as u16, ny as u16).terrain == TerrainKind::Oasis
+                {
+                    near_oasis = true;
+                    break 'chk;
+                }
+            }
+        }
+        if near_oasis {
+            continue;
+        }
+        let sz = world.rng.gen_range_u32(1, 4) as usize; // strictly 1..=3 tiles
+        paint_compact_oasis_cluster(world, pos, sz);
+        placed.push(pos);
+    }
+}
+
 fn carve_lake(world: &mut SimWorld, center: (u16, u16), radius: i32) {
-    if !world.in_bounds(center.0 as i32, center.1 as i32)
-        || world.tile(center.0, center.1).terrain.is_water()
-    {
+    if !world.in_bounds(center.0 as i32, center.1 as i32) {
+        return;
+    }
+    let c_t = world.tile(center.0, center.1).terrain;
+    if matches!(c_t, TerrainKind::DeepOcean | TerrainKind::ShallowWater) {
         return;
     }
     for dy in -radius..=radius {
@@ -1363,8 +1956,11 @@ fn carve_lake(world: &mut SimWorld, center: (u16, u16), radius: i32) {
                 let ly = center.1 as i32 + dy;
                 if world.in_bounds(lx, ly) {
                     let t = world.tile(lx as u16, ly as u16).terrain;
-                    if !matches!(t, TerrainKind::DeepOcean | TerrainKind::ShallowWater) {
+                    if !matches!(t, TerrainKind::DeepOcean | TerrainKind::ShallowWater)
+                        && !t.is_mountain()
+                    {
                         world.tile_mut(lx as u16, ly as u16).terrain = TerrainKind::Lake;
+                        world.tile_mut(lx as u16, ly as u16).elevation = 48;
                     }
                 }
             }
@@ -1400,7 +1996,13 @@ fn polish_coast_and_attributes(world: &mut SimWorld) {
                     world.tiles[idx].terrain = TerrainKind::ShallowWater;
                     world.tiles[idx].elevation = 36;
                 }
-            } else if matches!(cur, TerrainKind::Plains | TerrainKind::Steppe) {
+            } else if matches!(
+                cur,
+                TerrainKind::Plains
+                    | TerrainKind::Steppe
+                    | TerrainKind::Savanna
+                    | TerrainKind::Desert
+            ) {
                 let adj_sea = [(0, -1), (1, 0), (0, 1), (-1, 0)].iter().any(|&(dx, dy)| {
                     let nx = x as i32 + dx;
                     let ny = y as i32 + dy;
@@ -1413,8 +2015,15 @@ fn polish_coast_and_attributes(world: &mut SimWorld) {
                             TerrainKind::DeepOcean | TerrainKind::ShallowWater
                         )
                 });
-                if adj_sea && (x.wrapping_mul(17) ^ y.wrapping_mul(31)) % 3 == 0 {
-                    world.tiles[idx].terrain = TerrainKind::BeachSand;
+                if adj_sea {
+                    let beach_n = grad_noise_01(
+                        (x as f32 / w as f32) * 14.0 + 3.1,
+                        (y as f32 / h as f32) * 10.0 + 7.7,
+                        world.seed ^ 0xBEAC_45A9,
+                    );
+                    if beach_n > 0.44 {
+                        world.tiles[idx].terrain = TerrainKind::BeachSand;
+                    }
                 }
             }
         }
@@ -1469,17 +2078,39 @@ fn polish_coast_and_attributes(world: &mut SimWorld) {
         }
     }
 
-    // Populate realistic tile fertility, forest_density, ore_richness
+    // Re-verify physical landmass connectivity in case filling tiny puddles merged two pockets across a ridge.
+    ensure_landmass_connectivity(world);
+    demote_isolated_mountain_pass_freckles(world);
+
+    // Populate realistic tile fertility, forest_density, ore_richness + hard resource belts & finite TileEcology
+    let total = (w as usize) * (h as usize);
+    world.tile_ecology = vec![TileEcology::default(); total];
+    let has_iron_famine = world.seed_quirks.contains(&WorldSeedQuirk::IronFamine);
+    let has_horse_bounty = world.seed_quirks.contains(&WorldSeedQuirk::HorsePlainsBounty);
+    let ore_seed = world.seed ^ 0x0AE0_BE17;
+    let wf = w as f32;
+    let hf = h as f32;
+
     for y in 0..h {
+        let ny = (y as f32) / hf;
+        let row = (y as usize) * (w as usize);
         for x in 0..w {
-            let idx = (y as usize) * (w as usize) + (x as usize);
+            let idx = row + (x as usize);
             let hval = (hash_u64(((x as u64) << 16) ^ (y as u64) ^ world.seed) % 20) as u8;
             let t = world.tiles[idx].terrain;
-            let (fert, forest, ore) = match t {
-                TerrainKind::DeepOcean
-                | TerrainKind::ShallowWater
-                | TerrainKind::River
-                | TerrainKind::Lake => (0, 0, 0),
+            if t.is_water() {
+                world.tiles[idx].fertility = 0;
+                world.tiles[idx].forest_density = 0;
+                world.tiles[idx].ore_richness = 0;
+                world.tile_ecology[idx] = TileEcology::default();
+                continue;
+            }
+            let nx = (x as f32) / wf;
+            // Seed-warped mineral belt concentrating rich iron veins into specific highland corridors
+            let belt = grad_noise_01(nx * 5.5 + 1.7, ny * 4.2 + 3.1, ore_seed);
+            let in_ore_belt = belt > 0.56;
+
+            let (mut fert, forest, mut ore) = match t {
                 TerrainKind::FertileFloodplain => {
                     (84 + (hval % 16), 12 + (hval % 12), 10 + (hval % 10))
                 }
@@ -1489,8 +2120,12 @@ fn polish_coast_and_attributes(world: &mut SimWorld) {
                 TerrainKind::DenseDeepwoods => {
                     (38 + (hval % 15), 84 + (hval % 16), 12 + (hval % 14))
                 }
-                TerrainKind::Hills => (32 + (hval % 14), 22 + (hval % 18), 66 + (hval % 30)),
-                TerrainKind::Mountain => (0, 0, 82 + (hval % 18)),
+                TerrainKind::Hills => (
+                    32 + (hval % 14),
+                    22 + (hval % 18),
+                    if in_ore_belt { 72 + (hval % 24) } else { 48 + (hval % 22) },
+                ),
+                TerrainKind::Mountain => (0, 0, if in_ore_belt { 86 + (hval % 14) } else { 72 + (hval % 18) }),
                 TerrainKind::MountainPass => (20 + (hval % 10), 12 + (hval % 12), 54 + (hval % 24)),
                 TerrainKind::Marsh => (44 + (hval % 16), 26 + (hval % 20), 10 + (hval % 10)),
                 TerrainKind::Steppe => (46 + (hval % 18), 6 + (hval % 10), 18 + (hval % 18)),
@@ -1498,93 +2133,264 @@ fn polish_coast_and_attributes(world: &mut SimWorld) {
                 TerrainKind::Desert => (8 + (hval % 8), 0, 24 + (hval % 20)),
                 TerrainKind::SaltFlat => (6 + (hval % 6), 0, 36 + (hval % 20)),
                 TerrainKind::Tundra => (22 + (hval % 14), 30 + (hval % 20), 34 + (hval % 24)),
+                TerrainKind::Jungle => (72 + (hval % 16), 90 + (hval % 10), 10 + (hval % 10)),
+                TerrainKind::Savanna => (58 + (hval % 18), 16 + (hval % 12), 18 + (hval % 14)),
+                TerrainKind::Taiga => (32 + (hval % 14), 76 + (hval % 18), 32 + (hval % 20)),
+                TerrainKind::SnowPeak => (0, 0, 90 + (hval % 11)),
+                _ => (0, 0, 0),
             };
+            if has_horse_bounty && matches!(t, TerrainKind::Steppe | TerrainKind::Plains | TerrainKind::Savanna) {
+                fert = fert.saturating_add(10).min(100);
+            }
+            if has_iron_famine && !matches!(t, TerrainKind::SnowPeak) {
+                ore = (ore / 2).max(4);
+            }
+
+            let base_reserve: u16 = match t {
+                TerrainKind::SnowPeak => 240 + (hval as u16) * 4,
+                TerrainKind::Mountain => if in_ore_belt { 210 + (hval as u16) * 3 } else { 145 + (hval as u16) * 2 },
+                TerrainKind::Hills | TerrainKind::MountainPass => {
+                    if in_ore_belt { 140 + (hval as u16) * 3 } else { 75 + (hval as u16) * 2 }
+                }
+                TerrainKind::Tundra | TerrainKind::Taiga | TerrainKind::SaltFlat | TerrainKind::Desert => {
+                    if in_ore_belt { 48 + (hval as u16) * 2 } else { 18 + (hval as u16) }
+                }
+                _ => if in_ore_belt { 16 + (hval as u16) / 2 } else { 0 },
+            };
+            let ore_reserve = if has_iron_famine {
+                base_reserve / 2
+            } else {
+                base_reserve
+            };
+
             world.tiles[idx].fertility = fert;
             world.tiles[idx].forest_density = forest;
             world.tiles[idx].ore_richness = ore;
+            world.tile_ecology[idx] = TileEcology {
+                ore_reserve,
+                forest_scar: 0,
+                soil_scar: 0,
+                ash_cover: 0,
+            };
         }
     }
 }
 
 // ============================================================================
-// Named Biome Regions
+// Geography-Bound Flood-Filled Biome Regions (Water & Mountain Constrained)
 // ============================================================================
 
 fn generate_biome_regions(world: &mut SimWorld) {
+    use std::collections::VecDeque;
+
     let prefixes = [
         "Emerald", "Golden", "Whispering", "Ironpeak", "Frostbound", "Misty", "Silver",
         "Sunlit", "Stormbreak", "Amber", "Shadow", "High", "Wild", "Quiet", "Ashen", "Azure",
+        "Crimson", "Verdant", "Sunken", "Windward",
     ];
-    let grid_cols = 4u16;
-    let grid_rows = 3u16;
-    let cw = world.width / grid_cols;
-    let ch = world.height / grid_rows;
+    let w = world.width as usize;
+    let h = world.height as usize;
+    let total = w * h;
+    if total == 0 {
+        return;
+    }
 
-    let mut used_names: BTreeSet<String> = BTreeSet::new();
-    for ry in 0..grid_rows {
-        for rx in 0..grid_cols {
-            let cx = rx * cw + cw / 2;
-            let cy = ry * ch + ch / 2;
+    // 1. Collect well-spaced walkable land candidates via strided scan & farthest-point sampling
+    let target_regions: usize = match world.rules.map_size {
+        WorldSize::Small => 10,
+        WorldSize::Standard | WorldSize::Grand => 12,
+        WorldSize::Vast => 14,
+        WorldSize::Colossal | WorldSize::Titanic => 16,
+    };
+    let step = (w / 64).max(2);
+    let mut land_pts: Vec<(u16, u16)> = Vec::new();
+    let mut y = 4usize;
+    while y < h.saturating_sub(4) {
+        let mut x = 4usize;
+        while x < w.saturating_sub(4) {
+            let t = world.tiles[y * w + x].terrain;
+            if t.is_walkable_land() {
+                land_pts.push((x as u16, y as u16));
+            }
+            x += step;
+        }
+        y += step;
+    }
 
-            let mut counts: BTreeMap<BiomeRegionKind, u32> = BTreeMap::new();
-            for y in (ry * ch)..((ry + 1) * ch).min(world.height) {
-                for x in (rx * cw)..((rx + 1) * cw).min(world.width) {
-                    let kind = biome_kind_for(world.tile(x, y).terrain);
-                    *counts.entry(kind).or_insert(0) += 1;
+    let mut seeds: Vec<(u16, u16)> = Vec::with_capacity(target_regions);
+    if !land_pts.is_empty() {
+        let first_idx = (hash_u64(world.seed ^ 0x4E61_0123) as usize) % land_pts.len();
+        seeds.push(land_pts[first_idx]);
+        let mut min_d2 = vec![u32::MAX; land_pts.len()];
+        while seeds.len() < target_regions {
+            let last = *seeds.last().unwrap();
+            let mut best_i = None;
+            let mut best_d = 0u32;
+            for (i, &(px, py)) in land_pts.iter().enumerate() {
+                let dx = px.abs_diff(last.0) as u32;
+                let dy = py.abs_diff(last.1) as u32;
+                let d2 = dx * dx + dy * dy;
+                if d2 < min_d2[i] {
+                    min_d2[i] = d2;
+                }
+                if min_d2[i] > best_d {
+                    best_d = min_d2[i];
+                    best_i = Some(i);
                 }
             }
-            let dom_kind = counts
-                .into_iter()
-                .max_by_key(|&(k, c)| (c, k))
-                .map(|(k, _)| k)
-                .unwrap_or(BiomeRegionKind::Coast);
-
-            let noun = match dom_kind {
-                BiomeRegionKind::Floodplain => "Floodplain",
-                BiomeRegionKind::Steppe => "Steppe",
-                BiomeRegionKind::Deepwoods => "Deepwoods",
-                BiomeRegionKind::Highlands => "Highlands",
-                BiomeRegionKind::Tundra => "Tundra",
-                BiomeRegionKind::Marsh => "Marshlands",
-                BiomeRegionKind::Coast => "Coast",
-                BiomeRegionKind::DesertOasis => "Oasis",
-                BiomeRegionKind::Strait => "Strait",
-            };
-            let idx = (ry * grid_cols + rx) as usize;
-            let mut pref = prefixes[(idx + (world.seed as usize)) % prefixes.len()];
-            let mut name = format!("{} {}", pref, noun);
-            if used_names.contains(&name) {
-                pref = prefixes[(idx * 3 + 5) % prefixes.len()];
-                name = format!("{} {}", pref, noun);
+            match best_i {
+                Some(i) if best_d >= 64 => seeds.push(land_pts[i]),
+                _ => break,
             }
-            used_names.insert(name.clone());
+        }
+    }
+    if seeds.is_empty() {
+        seeds.push((world.width / 2, world.height / 2));
+    }
 
-            let rid = RegionId(world.regions.len() as u32);
-            world.regions.push(BiomeRegion {
-                id: rid,
-                name,
-                kind: dom_kind,
-                center: (cx, cy),
-                discovered_year: None,
-                discovered_by: None,
-            });
+    // 2. Pass 1: Water & Mountain-constrained multi-source BFS across walkable land
+    let num_regions = seeds.len();
+    let mut tile_reg = vec![u16::MAX; total];
+    let mut queue: VecDeque<usize> = VecDeque::with_capacity(num_regions * 32);
+    for (ri, &(sx, sy)) in seeds.iter().enumerate() {
+        let idx = (sy as usize) * w + (sx as usize);
+        if tile_reg[idx] == u16::MAX {
+            tile_reg[idx] = ri as u16;
+            queue.push_back(idx);
         }
     }
 
-    for y in 0..world.height {
-        for x in 0..world.width {
-            let best_r = world
-                .regions
-                .iter()
-                .min_by_key(|r| {
-                    let dx = x.abs_diff(r.center.0) as u32;
-                    let dy = y.abs_diff(r.center.1) as u32;
-                    dx * dx + dy * dy
-                })
-                .map(|r| r.id)
-                .unwrap_or(RegionId(0));
-            world.tile_mut(x, y).region_id = best_r;
+    while let Some(cur) = queue.pop_front() {
+        let rid = tile_reg[cur];
+        let cx = cur % w;
+        let cy = cur / w;
+        let neighbors = [
+            (cx.wrapping_sub(1), cy),
+            (cx + 1, cy),
+            (cx, cy.wrapping_sub(1)),
+            (cx, cy + 1),
+        ];
+        for (nx, ny) in neighbors {
+            if nx < w && ny < h {
+                let nidx = ny * w + nx;
+                if tile_reg[nidx] == u16::MAX && world.tiles[nidx].terrain.is_walkable_land() {
+                    tile_reg[nidx] = rid;
+                    queue.push_back(nidx);
+                }
+            }
         }
+    }
+
+    // 3. Pass 2: Expand from Pass-1 boundaries across remaining mountains, small islands & water
+    for idx in 0..total {
+        if tile_reg[idx] != u16::MAX {
+            let cx = idx % w;
+            let cy = idx / w;
+            let touches_unassigned = [(cx.wrapping_sub(1), cy), (cx + 1, cy), (cx, cy.wrapping_sub(1)), (cx, cy + 1)]
+                .iter()
+                .any(|&(nx, ny)| nx < w && ny < h && tile_reg[ny * w + nx] == u16::MAX);
+            if touches_unassigned {
+                queue.push_back(idx);
+            }
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        let rid = tile_reg[cur];
+        let cx = cur % w;
+        let cy = cur / w;
+        let neighbors = [
+            (cx.wrapping_sub(1), cy),
+            (cx + 1, cy),
+            (cx, cy.wrapping_sub(1)),
+            (cx, cy + 1),
+        ];
+        for (nx, ny) in neighbors {
+            if nx < w && ny < h {
+                let nidx = ny * w + nx;
+                if tile_reg[nidx] == u16::MAX {
+                    tile_reg[nidx] = rid;
+                    queue.push_back(nidx);
+                }
+            }
+        }
+    }
+
+    // 4. Compute dominant biome kind & true land centroid per geography-bound region
+    let mut reg_counts: Vec<BTreeMap<BiomeRegionKind, u32>> =
+        (0..num_regions).map(|_| BTreeMap::new()).collect();
+    let mut sum_x = vec![0u64; num_regions];
+    let mut sum_y = vec![0u64; num_regions];
+    let mut land_cnt = vec![0u64; num_regions];
+
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            let rid = if tile_reg[idx] == u16::MAX {
+                0usize
+            } else {
+                tile_reg[idx] as usize
+            };
+            world.tiles[idx].region_id = RegionId(rid as u32);
+            let t = world.tiles[idx].terrain;
+            if !t.is_water() {
+                let kind = biome_kind_for(t);
+                *reg_counts[rid].entry(kind).or_insert(0) += 1;
+                sum_x[rid] += x as u64;
+                sum_y[rid] += y as u64;
+                land_cnt[rid] += 1;
+            }
+        }
+    }
+
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    for ri in 0..num_regions {
+        let dom_kind = reg_counts[ri]
+            .iter()
+            .max_by_key(|&(&k, &c)| (c, k))
+            .map(|(&k, _)| k)
+            .unwrap_or(BiomeRegionKind::Coast);
+        let noun = match dom_kind {
+            BiomeRegionKind::Floodplain => "Floodplain",
+            BiomeRegionKind::Steppe => "Steppe",
+            BiomeRegionKind::Deepwoods => "Deepwoods",
+            BiomeRegionKind::Highlands => "Highlands",
+            BiomeRegionKind::Tundra => "Tundra",
+            BiomeRegionKind::Marsh => "Marshlands",
+            BiomeRegionKind::Coast => "Coast",
+            BiomeRegionKind::DesertOasis => "Oasis",
+            BiomeRegionKind::Strait => "Strait",
+            BiomeRegionKind::Jungle => "Jungle",
+            BiomeRegionKind::Savanna => "Savanna",
+            BiomeRegionKind::Taiga => "Taiga",
+        };
+        let mut pref = prefixes[(ri + (world.seed as usize)) % prefixes.len()];
+        let mut name = format!("{} {}", pref, noun);
+        let mut salt = 1usize;
+        while used_names.contains(&name) && salt < prefixes.len() {
+            pref = prefixes[(ri * 3 + salt * 5 + (world.seed as usize)) % prefixes.len()];
+            name = format!("{} {}", pref, noun);
+            salt += 1;
+        }
+        used_names.insert(name.clone());
+
+        let center = match (
+            sum_x[ri].checked_div(land_cnt[ri]),
+            sum_y[ri].checked_div(land_cnt[ri]),
+        ) {
+            (Some(cx), Some(cy)) => (cx as u16, cy as u16),
+            _ => seeds[ri],
+        };
+
+        let rid = RegionId(world.regions.len() as u32);
+        world.regions.push(BiomeRegion {
+            id: rid,
+            name,
+            kind: dom_kind,
+            center,
+            discovered_year: None,
+            discovered_by: None,
+        });
     }
 }
 
@@ -1593,11 +2399,15 @@ fn biome_kind_for(t: TerrainKind) -> BiomeRegionKind {
         TerrainKind::FertileFloodplain | TerrainKind::River | TerrainKind::Plains => {
             BiomeRegionKind::Floodplain
         }
-        TerrainKind::Steppe => BiomeRegionKind::Steppe,
         TerrainKind::Forest | TerrainKind::DenseDeepwoods => BiomeRegionKind::Deepwoods,
-        TerrainKind::Hills | TerrainKind::Mountain | TerrainKind::MountainPass => {
-            BiomeRegionKind::Highlands
-        }
+        TerrainKind::Jungle => BiomeRegionKind::Jungle,
+        TerrainKind::Savanna => BiomeRegionKind::Savanna,
+        TerrainKind::Taiga => BiomeRegionKind::Taiga,
+        TerrainKind::Hills
+        | TerrainKind::Mountain
+        | TerrainKind::SnowPeak
+        | TerrainKind::MountainPass => BiomeRegionKind::Highlands,
+        TerrainKind::Steppe => BiomeRegionKind::Steppe,
         TerrainKind::Tundra => BiomeRegionKind::Tundra,
         TerrainKind::Marsh => BiomeRegionKind::Marsh,
         TerrainKind::Desert | TerrainKind::Oasis | TerrainKind::SaltFlat => {
@@ -1620,13 +2430,38 @@ fn spawn_starting_civilizations(world: &mut SimWorld) {
 
     // Ensure >= 2 distinct named ancestral cultures at Year 1 (ZERO "Nameless"!).
     let num_cultures = sites.len().clamp(2, 5);
-    let mut culture_pool: Vec<&'static str> = CULTURE_NAMES.to_vec();
-    world.rng.shuffle(&mut culture_pool);
+    let mut used_culture_names: BTreeSet<String> = BTreeSet::new();
 
     for ci in 0..num_cultures {
-        let cname = culture_pool[ci % culture_pool.len()].to_string();
-        let home_town = TownId((ci % sites.len().max(1)) as u32);
-        let traditions = pick_two_distinct_traditions(&mut world.rng);
+        let home_idx = ci % sites.len().max(1);
+        let home_town = TownId(home_idx as u32);
+        let home_pos = sites
+            .get(home_idx)
+            .copied()
+            .unwrap_or((world.width / 2, world.height / 2));
+        let (traditions, ethos, dialect_seed, phonetics, aesthetics) =
+            seed_biome_matched_culture_identity(world, home_pos, ci);
+        let mut cname = String::new();
+        for _ in 0..32 {
+            let cand = crate::culture_faith::generate_phonetic_name(
+                phonetics,
+                dialect_seed,
+                &mut world.rng,
+                "culture",
+            );
+            if !cand.is_empty() && !used_culture_names.contains(&cand) {
+                cname = cand;
+                break;
+            }
+        }
+        if cname.is_empty() {
+            cname = format!(
+                "{} {}",
+                CULTURE_NAMES[ci % CULTURE_NAMES.len()],
+                ci + 1
+            );
+        }
+        used_culture_names.insert(cname.clone());
         let cid = CultureId(world.cultures.len() as u32);
         world.cultures.push(Culture {
             id: cid,
@@ -1638,6 +2473,15 @@ fn spawn_starting_civilizations(world: &mut SimWorld) {
             way_of_life: WayOfLife::FrontierFolk,
             acceptance: BTreeMap::new(),
             created_year: 1,
+            ethos,
+            dialect_seed,
+            heritage_id: HeritageId(ci as u16),
+            formed_year: 1,
+            prestige_gravity: 10,
+            extinct_year: None,
+            obsession: None,
+            aesthetics,
+            phonetics,
         });
     }
     let ccount = world.cultures.len();
@@ -1654,10 +2498,11 @@ fn spawn_starting_civilizations(world: &mut SimWorld) {
 
     for (idx, &(tx, ty)) in sites.iter().enumerate() {
         let culture_id = CultureId((idx % num_cultures) as u32);
+        let target_pop = starting_camp_target_pop(world, idx, &sites);
         if world.rules.wanderer_start {
-            create_wanderer_band(world, (tx, ty), culture_id, idx);
+            create_wanderer_band(world, (tx, ty), culture_id, idx, target_pop);
         } else {
-            let town_id = create_starting_town(world, (tx, ty), culture_id, idx);
+            let town_id = create_starting_town(world, (tx, ty), culture_id, idx, target_pop);
 
             // Borrow-split cleanly before mutating `world.regions`
             let rid = world.tile(tx, ty).region_id;
@@ -2000,6 +2845,22 @@ fn select_starting_town_sites(world: &mut SimWorld, desired: usize) -> Vec<(u16,
         }
     }
 
+    // Graceful spacing fallback if a compact preset (e.g. Standard ThreeCrowns with 5+ camps)
+    // cannot fit every requested camp at full spacing — preserves strict spacing whenever possible.
+    if chosen.len() < desired {
+        for frac in [(3u32, 4u32), (1, 2)] {
+            let relaxed_sq = ((spacing * frac.0) / frac.1).max(10).pow(2);
+            for &(_, pos) in &all_candidates {
+                if chosen.len() >= desired {
+                    break;
+                }
+                if site_respects_spacing(pos, &chosen, relaxed_sq) {
+                    chosen.push(pos);
+                }
+            }
+        }
+    }
+
     if chosen.is_empty() {
         if let Some(&(_, pos)) = all_candidates.first() {
             chosen.push(pos);
@@ -2016,15 +2877,103 @@ fn site_respects_spacing(pos: (u16, u16), existing: &[(u16, u16)], min_sq: u32) 
     })
 }
 
+fn pick_phonetic_town_name(world: &mut SimWorld, culture_id: CultureId) -> String {
+    let (profile, dialect_seed) = world
+        .culture(culture_id)
+        .map(|c| (c.phonetics, c.dialect_seed))
+        .unwrap_or((PhoneticProfile::RiverineSoft, 1));
+    for _ in 0..40 {
+        let cand = crate::culture_faith::generate_phonetic_name(
+            profile,
+            dialect_seed,
+            &mut world.rng,
+            "town",
+        );
+        if !cand.is_empty()
+            && !world.towns.iter().any(|t| t.name == cand)
+            && !world.wanderer_bands.iter().any(|b| b.town_name == cand)
+        {
+            return cand;
+        }
+    }
+    pick_town_name(&world.towns, &mut world.rng)
+}
+
+fn pick_phonetic_house_name(world: &mut SimWorld, culture_id: CultureId) -> String {
+    let (profile, dialect_seed) = world
+        .culture(culture_id)
+        .map(|c| (c.phonetics, c.dialect_seed))
+        .unwrap_or((PhoneticProfile::RiverineSoft, 1));
+    for _ in 0..40 {
+        let cand = crate::culture_faith::generate_phonetic_name(
+            profile,
+            dialect_seed,
+            &mut world.rng,
+            "dynasty",
+        );
+        if !cand.is_empty() && !world.houses.iter().any(|h| h.name == cand) {
+            return cand;
+        }
+    }
+    pick_house_name(&mut world.rng)
+}
+
+fn roll_staggered_adult_age(rng: &mut SimRng) -> u16 {
+    for _ in 0..16 {
+        let a = crate::demography::roll_staggered_founder_age(rng);
+        if a >= 16 {
+            return a as u16;
+        }
+    }
+    rng.gen_range_u32(18, 46) as u16
+}
+
+/// Determines viable closed-system Year-0 founding population for `sites[idx]`:
+/// - Connected basin camps (within Era-I overland reach of 2+ sister towns): 16 people (4 lineages)
+/// - 1-neighbor basin camps: 18 people (4 lineages)
+/// - Isolated islands / solo continents / remote passes (0 Era-I neighbors): 24 people (6 lineages)
+fn starting_camp_target_pop(world: &SimWorld, idx: usize, sites: &[(u16, u16)]) -> usize {
+    let pos = sites[idx];
+    let lid = crate::topology::landmass_at(world, pos.0, pos.1);
+    if lid == 0 {
+        return 24;
+    }
+    let max_dist = (world.width as u32 / 2).max(75);
+    let max_d2 = max_dist.saturating_mul(max_dist);
+    let mut sisters = 0usize;
+    for (j, &(ox, oy)) in sites.iter().enumerate() {
+        if j == idx {
+            continue;
+        }
+        if crate::topology::landmass_at(world, ox, oy) == lid {
+            let dx = pos.0.abs_diff(ox) as u32;
+            let dy = pos.1.abs_diff(oy) as u32;
+            if dx * dx + dy * dy <= max_d2 {
+                sisters += 1;
+            }
+        }
+    }
+    if sisters >= 2 {
+        16
+    } else if sisters == 1 {
+        18
+    } else {
+        24
+    }
+}
+
 fn create_starting_town(
     world: &mut SimWorld,
     center: (u16, u16),
     culture_id: CultureId,
     idx: usize,
+    target_pop: usize,
 ) -> TownId {
     let town_id = TownId(world.towns.len() as u32);
-    let town_name = pick_town_name(&world.towns, &mut world.rng);
+    let town_name = pick_phonetic_town_name(world, culture_id);
     let land_id = crate::topology::landmass_at(world, center.0, center.1);
+    let wild_food_base = crate::demography::compute_town_wild_food_base(world, center);
+    let sustainable_food_ema = (wild_food_base.saturating_mul(2)).max((target_pop as u16) * 2 + 8);
 
     let port_tile = find_initial_port_tile(world, center, land_id);
     let has_ocean = port_tile.is_some();
@@ -2131,8 +3080,8 @@ fn create_starting_town(
         regional_goods,
         stockpiles,
         market_prices,
-        granary_food: 110,
-        carrying_capacity: 22,
+        granary_food: 150,
+        carrying_capacity: (target_pop as u16 + 12).max(28),
         development: 10,
         unrest: 6,
         in_riot: false,
@@ -2188,6 +3137,30 @@ fn create_starting_town(
         food_price_bp: 100,
         dynamic_wage_bp: 100,
         buildings_rev: 0,
+        shipyard_queue: Vec::new(),
+        biome_archetype: compute_biome_archetype(world, center, has_ocean),
+        control: 100,
+        is_exclave: false,
+        active_festival: None,
+        domestic_pride: 20,
+        former_names: Vec::new(),
+        cultural_control_years: BTreeMap::new(),
+        years_under_foreign_culture: 0,
+        years_isolated_from_core: 0,
+        dormant_techs: BTreeSet::new(),
+        tech_exposure: BTreeMap::new(),
+        literacy_pct: 5,
+        openness_score: 50,
+        guild_import_bounty: None,
+        secret_followers: BTreeMap::new(),
+        wild_food_base,
+        sustainable_food_ema,
+        consecutive_starve_seasons: 0,
+        crowding_bp: 5000,
+        last_unrest_breakdown: Vec::new(),
+        pacification_dread: 0,
+        rebel_organization: 0,
+        rebel_war_chest: 0,
         senate_last_vote: None,
     };
     world.towns.push(town);
@@ -2226,17 +3199,33 @@ fn create_starting_town(
         peak_towns: 1,
         peak_tier: TitleTier::Barony,
         fall_cause: None,
+        rally_cooldown_days: 0,
+        last_law_change_year: 0,
+        threat: 0,
+        herd_strength: 0,
+        vassal_obedience: 75,
     };
     world.titles.push(barony_title);
 
     // TRUE YEAR-1 WILDERNESS START: ONLY 1 Campfire tile (0 huts, 0 farms, 0 halls)!
     place_starting_building(world, town_id, BuildingKind::Campfire, 1, center, None, false);
 
-    // Spawn exactly 8 nomadic wanderers (3 founding couples + 2 children) -> Camp of 8!
+    // Spawn viable closed-system founder population (16-18 connected / 24 isolated):
+    // 4-6 unrelated founding lineages with staggered couples, children, teens, and elders.
+    let num_houses = if target_pop >= 22 { 6usize } else { 4usize };
     let mut chief_id: Option<PersonId> = None;
-    for h_i in 0..3 {
+    let mut spawned_count = 0usize;
+    let mut couple_parents: Vec<(HouseId, CultureId, PersonId, PersonId, u16)> =
+        Vec::with_capacity(num_houses);
+
+    for h_i in 0..num_houses {
         let house_id = HouseId(world.houses.len() as u32);
-        let house_name = pick_house_name(&mut world.rng);
+        let hh_culture = if world.starting_camps == 1 && h_i >= num_houses - 1 && world.cultures.len() > 1 {
+            CultureId(1)
+        } else {
+            culture_id
+        };
+        let house_name = pick_phonetic_house_name(world, hh_culture);
         world.houses.push(House {
             id: house_id,
             name: house_name,
@@ -2253,12 +3242,6 @@ fn create_starting_town(
             blood_feuds: BTreeSet::new(),
         });
 
-        let hh_culture = if world.starting_camps == 1 && h_i == 2 && world.cultures.len() > 1 {
-            CultureId(1)
-        } else {
-            culture_id
-        };
-
         let head_role = if h_i == 0 {
             SocialRole::Ruler {
                 primary_title: barony_id,
@@ -2268,9 +3251,13 @@ fn create_starting_town(
                 craft: CraftKind::MasonBuilder,
                 rank: BurgherRank::Journeyman,
             }
-        } else if has_fishing {
+        } else if h_i == 2 && has_fishing {
             SocialRole::Commoner {
                 work: CommonerWork::Fisher,
+            }
+        } else if h_i % 2 == 1 {
+            SocialRole::Commoner {
+                work: CommonerWork::Woodcutter,
             }
         } else {
             SocialRole::Commoner {
@@ -2280,18 +3267,21 @@ fn create_starting_town(
 
         let spouse_role = if h_i == 0 {
             SocialRole::LandedNoble { house: house_id }
-        } else if h_i == 1 {
-            SocialRole::Commoner {
-                work: CommonerWork::FreeholderFarmer,
-            }
-        } else {
+        } else if h_i % 2 == 0 {
             SocialRole::Commoner {
                 work: CommonerWork::Woodcutter,
             }
+        } else {
+            SocialRole::Commoner {
+                work: CommonerWork::FreeholderFarmer,
+            }
         };
 
-        let head_age = world.rng.gen_range_u32(23, 35) as u16;
-        let spouse_age = world.rng.gen_range_u32(21, 33) as u16;
+        let mut head_age = roll_staggered_adult_age(&mut world.rng);
+        let spouse_age = roll_staggered_adult_age(&mut world.rng);
+        if h_i == num_houses - 1 && head_age < 47 && spouse_age < 47 {
+            head_age = world.rng.gen_range_u32(47, 59) as u16;
+        }
         let head_id = spawn_founding_person(
             world,
             town_id,
@@ -2312,6 +3302,7 @@ fn create_starting_town(
             spouse_role,
             if h_i == 0 { 22 } else { 12 },
         );
+        spawned_count += 2;
 
         if let Some(h) = world.houses.get_mut(house_id.index()) {
             h.founder_id = head_id;
@@ -2332,15 +3323,22 @@ fn create_starting_town(
                 t.founder_name = chief_full;
             }
         }
+        couple_parents.push((house_id, hh_culture, head_id, spouse_id, head_age.min(spouse_age)));
+    }
 
-        // First 2 couples each bring 1 child -> 6 adults + 2 children = exact Camp of 8!
-        if h_i < 2 {
-            let gender = if h_i == 0 {
-                Gender::Male
-            } else {
-                Gender::Female
-            };
-            let kid_age = world.rng.gen_range_u32(4, 13) as u16;
+    // Fill remaining slots up to `target_pop` with staggered children/teens & unmarried young adults/elders
+    let mut extra_i = 0usize;
+    while spawned_count < target_pop {
+        let (house_id, hh_culture, head_id, spouse_id, min_parent_age) =
+            couple_parents[extra_i % couple_parents.len()];
+        let gender = if extra_i.is_multiple_of(2) {
+            Gender::Male
+        } else {
+            Gender::Female
+        };
+        if extra_i % 3 != 2 {
+            let max_kid = min_parent_age.saturating_sub(15).clamp(2, 15) as u32;
+            let kid_age = world.rng.gen_range_u32(2, max_kid + 1) as u16;
             let kid_id = spawn_founding_person(
                 world,
                 town_id,
@@ -2361,7 +3359,30 @@ fn create_starting_town(
             if let Some(m) = world.person_mut(spouse_id) {
                 m.children.push(kid_id);
             }
+        } else {
+            let adult_age = roll_staggered_adult_age(&mut world.rng);
+            let role = if extra_i.is_multiple_of(2) {
+                SocialRole::Commoner {
+                    work: CommonerWork::FreeholderFarmer,
+                }
+            } else {
+                SocialRole::Commoner {
+                    work: CommonerWork::Woodcutter,
+                }
+            };
+            let _ = spawn_founding_person(
+                world,
+                town_id,
+                house_id,
+                hh_culture,
+                gender,
+                adult_age,
+                role,
+                14,
+            );
         }
+        spawned_count += 1;
+        extra_i += 1;
     }
 
     // Record starting camp terrain as discovered
@@ -2384,7 +3405,7 @@ fn create_starting_town(
         world,
         ChronicleCategory::Founding,
         true,
-        format!("8 wanderers led by {} arrived in an untouched land", leader_name),
+        format!("{} wanderers led by {} arrived in an untouched land", pop, leader_name),
         format!(
             "A small frontier band kindled a lone campfire around {}.",
             town_name
@@ -2419,14 +3440,9 @@ fn create_wanderer_band(
     target_site: (u16, u16),
     culture_id: CultureId,
     idx: usize,
+    target_pop: usize,
 ) {
-    let town_name = pick_town_name(&world.towns, &mut world.rng);
-    // Avoid duplicate names among queued wanderer bands
-    let unique_name = if world.wanderer_bands.iter().any(|b| b.town_name == town_name) {
-        format!("{}vale", town_name)
-    } else {
-        town_name
-    };
+    let unique_name = pick_phonetic_town_name(world, culture_id);
 
     // Pick a walkable start tile 4-6 tiles from `target_site` on the same landmass
     let target_land_id = crate::topology::landmass_at(world, target_site.0, target_site.1);
@@ -2449,12 +3465,15 @@ fn create_wanderer_band(
     }
 
     let placeholder_town = TownId(idx as u32);
-    let mut members: Vec<PersonId> = Vec::with_capacity(8);
+    let num_houses = if target_pop >= 22 { 6usize } else { 4usize };
+    let mut members: Vec<PersonId> = Vec::with_capacity(target_pop);
     let mut leader_id = PersonId(0);
+    let mut couple_parents: Vec<(HouseId, PersonId, PersonId, u16)> =
+        Vec::with_capacity(num_houses);
 
-    for h_i in 0..3 {
+    for h_i in 0..num_houses {
         let house_id = HouseId(world.houses.len() as u32);
-        let house_name = pick_house_name(&mut world.rng);
+        let house_name = pick_phonetic_house_name(world, culture_id);
         let first_pid = PersonId(world.people.len() as u32);
         world.houses.push(House {
             id: house_id,
@@ -2472,14 +3491,14 @@ fn create_wanderer_band(
             blood_feuds: BTreeSet::new(),
         });
 
-        let head_role = if h_i == 0 {
-            SocialRole::Commoner {
-                work: CommonerWork::FreeholderFarmer,
-            }
-        } else if h_i == 1 {
+        let head_role = if h_i == 1 {
             SocialRole::Burgher {
                 craft: CraftKind::MasonBuilder,
                 rank: BurgherRank::Journeyman,
+            }
+        } else if h_i % 2 == 1 {
+            SocialRole::Commoner {
+                work: CommonerWork::Woodcutter,
             }
         } else {
             SocialRole::Commoner {
@@ -2488,17 +3507,20 @@ fn create_wanderer_band(
         };
         let spouse_role = if h_i == 0 {
             SocialRole::LandedNoble { house: house_id }
-        } else if h_i == 1 {
-            SocialRole::Commoner {
-                work: CommonerWork::FreeholderFarmer,
-            }
-        } else {
+        } else if h_i % 2 == 0 {
             SocialRole::Commoner {
                 work: CommonerWork::Woodcutter,
             }
+        } else {
+            SocialRole::Commoner {
+                work: CommonerWork::FreeholderFarmer,
+            }
         };
-        let head_age = world.rng.gen_range_u32(23, 35) as u16;
-        let spouse_age = world.rng.gen_range_u32(21, 33) as u16;
+        let mut head_age = roll_staggered_adult_age(&mut world.rng);
+        let spouse_age = roll_staggered_adult_age(&mut world.rng);
+        if h_i == num_houses - 1 && head_age < 47 && spouse_age < 47 {
+            head_age = world.rng.gen_range_u32(47, 59) as u16;
+        }
         let head_id = spawn_founding_person(
             world,
             placeholder_town,
@@ -2540,9 +3562,21 @@ fn create_wanderer_band(
         if h_i == 0 {
             leader_id = head_id;
         }
-        if h_i < 2 {
-            let gender = if h_i == 0 { Gender::Male } else { Gender::Female };
-            let kid_age = world.rng.gen_range_u32(4, 13) as u16;
+        couple_parents.push((house_id, head_id, spouse_id, head_age.min(spouse_age)));
+    }
+
+    let mut extra_i = 0usize;
+    while members.len() < target_pop {
+        let (house_id, head_id, spouse_id, min_parent_age) =
+            couple_parents[extra_i % couple_parents.len()];
+        let gender = if extra_i.is_multiple_of(2) {
+            Gender::Male
+        } else {
+            Gender::Female
+        };
+        if extra_i % 3 != 2 {
+            let max_kid = min_parent_age.saturating_sub(15).clamp(2, 15) as u32;
+            let kid_age = world.rng.gen_range_u32(2, max_kid + 1) as u16;
             let kid_id = spawn_founding_person(
                 world,
                 placeholder_town,
@@ -2567,32 +3601,67 @@ fn create_wanderer_band(
                 m.children.push(kid_id);
             }
             members.push(kid_id);
+        } else {
+            let adult_age = roll_staggered_adult_age(&mut world.rng);
+            let role = if extra_i.is_multiple_of(2) {
+                SocialRole::Commoner {
+                    work: CommonerWork::FreeholderFarmer,
+                }
+            } else {
+                SocialRole::Commoner {
+                    work: CommonerWork::Woodcutter,
+                }
+            };
+            let pid = spawn_founding_person(
+                world,
+                placeholder_town,
+                house_id,
+                culture_id,
+                gender,
+                adult_age,
+                role,
+                14,
+            );
+            if let Some(p) = world.person_mut(pid) {
+                p.tile = start_tile;
+                p.prev_tile = start_tile;
+                p.walk_target = Some(target_site);
+            }
+            members.push(pid);
         }
+        extra_i += 1;
     }
 
-    // Spread the 8 founding band members across 8 distinct walkable tiles within r=1..=3 of start_tile
-    const BAND_OFFSETS: [(i32, i32); 12] = [
-        (0, 0), (1, 0), (-1, 0), (0, 1), (0, -1),
-        (2, -1), (-2, 1), (1, 2), (-1, -2), (2, 1), (-2, -1), (3, 0),
-    ];
-    let mut used_tiles: Vec<(u16, u16)> = Vec::new();
-    for (idx, &pid) in members.iter().enumerate() {
+    // Spread all founding band members across distinct walkable tiles within r=0..=6 of start_tile
+    let mut used_tiles: BTreeSet<(u16, u16)> = world
+        .people
+        .iter()
+        .filter(|p| p.alive && !members.contains(&p.id))
+        .map(|p| p.tile)
+        .collect();
+    for &pid in &members {
         let mut chosen_tile = start_tile;
-        for attempt in 0..BAND_OFFSETS.len() {
-            let (dx, dy) = BAND_OFFSETS[(idx + attempt) % BAND_OFFSETS.len()];
-            let nx = start_tile.0 as i32 + dx;
-            let ny = start_tile.1 as i32 + dy;
-            if world.in_bounds(nx, ny) {
-                let cand = (nx as u16, ny as u16);
-                if crate::topology::is_passable_on_foot(world, cand.0, cand.1)
-                    && !used_tiles.contains(&cand)
-                {
-                    chosen_tile = cand;
-                    break;
+        'ring: for r in 0i32..=6 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dy.abs()) != r {
+                        continue;
+                    }
+                    let nx = start_tile.0 as i32 + dx;
+                    let ny = start_tile.1 as i32 + dy;
+                    if world.in_bounds(nx, ny) {
+                        let cand = (nx as u16, ny as u16);
+                        if crate::topology::is_passable_on_foot(world, cand.0, cand.1)
+                            && !used_tiles.contains(&cand)
+                        {
+                            chosen_tile = cand;
+                            break 'ring;
+                        }
+                    }
                 }
             }
         }
-        used_tiles.push(chosen_tile);
+        used_tiles.insert(chosen_tile);
         if let Some(p) = world.person_mut(pid) {
             p.tile = chosen_tile;
             p.prev_tile = chosen_tile;
@@ -2629,7 +3698,7 @@ fn create_wanderer_band(
         )
     } else {
         (
-            format!("8 wanderers led by {} arrived in an untouched land", leader_name),
+            format!("{} wanderers led by {} arrived in an untouched land", target_pop, leader_name),
             "A small band treks across open country searching for timber, water, and shelter.".to_string(),
         )
     };
@@ -2664,7 +3733,10 @@ pub fn found_town_from_band(world: &mut SimWorld, band_idx: usize) -> TownId {
     };
     let town_id = TownId(world.towns.len() as u32);
     let idx = town_id.index();
+    let target_pop = members.len().max(14);
     let land_id = crate::topology::landmass_at(world, center.0, center.1);
+    let wild_food_base = crate::demography::compute_town_wild_food_base(world, center);
+    let sustainable_food_ema = (wild_food_base.saturating_mul(2)).max((target_pop as u16) * 2 + 8);
     let port_tile = find_initial_port_tile(world, center, land_id);
     let has_ocean = port_tile.is_some();
     let has_fishing = has_ocean || has_nearby_fishing_water(world, center);
@@ -2764,8 +3836,8 @@ pub fn found_town_from_band(world: &mut SimWorld, band_idx: usize) -> TownId {
         regional_goods,
         stockpiles,
         market_prices,
-        granary_food: 110,
-        carrying_capacity: 22,
+        granary_food: 150,
+        carrying_capacity: (target_pop as u16 + 12).max(28),
         development: 10,
         unrest: 6,
         in_riot: false,
@@ -2821,6 +3893,30 @@ pub fn found_town_from_band(world: &mut SimWorld, band_idx: usize) -> TownId {
         food_price_bp: 100,
         dynamic_wage_bp: 100,
         buildings_rev: 0,
+        shipyard_queue: Vec::new(),
+        biome_archetype: compute_biome_archetype(world, center, has_ocean),
+        control: 100,
+        is_exclave: false,
+        active_festival: None,
+        domestic_pride: 20,
+        former_names: Vec::new(),
+        cultural_control_years: BTreeMap::new(),
+        years_under_foreign_culture: 0,
+        years_isolated_from_core: 0,
+        dormant_techs: BTreeSet::new(),
+        tech_exposure: BTreeMap::new(),
+        literacy_pct: 5,
+        openness_score: 50,
+        guild_import_bounty: None,
+        secret_followers: BTreeMap::new(),
+        wild_food_base,
+        sustainable_food_ema,
+        consecutive_starve_seasons: 0,
+        crowding_bp: 5000,
+        last_unrest_breakdown: Vec::new(),
+        pacification_dread: 0,
+        rebel_organization: 0,
+        rebel_war_chest: 0,
         senate_last_vote: None,
     };
     world.towns.push(town);
@@ -2860,6 +3956,11 @@ pub fn found_town_from_band(world: &mut SimWorld, band_idx: usize) -> TownId {
         peak_towns: 1,
         peak_tier: TitleTier::Barony,
         fall_cause: None,
+        rally_cooldown_days: 0,
+        last_law_change_year: 0,
+        threat: 0,
+        herd_strength: 0,
+        vassal_obedience: 75,
     });
 
     for &pid in &members {
@@ -3022,29 +4123,39 @@ fn spawn_founding_person(
     starting_wealth: u32,
 ) -> PersonId {
     let pid = PersonId(world.people.len() as u32);
-    let first_name = pick_person_name(gender, &mut world.rng);
+    let (profile, dialect_seed) = world
+        .culture(culture_id)
+        .map(|c| (c.phonetics, c.dialect_seed))
+        .unwrap_or((PhoneticProfile::RiverineSoft, 1));
+    let first_name = crate::culture_faith::generate_phonetic_name(
+        profile,
+        dialect_seed,
+        &mut world.rng,
+        "person",
+    );
     let (mind, traits) = generate_mind_and_traits(&mut world.rng);
     let appearance = random_appearance(&mut world.rng);
     let center = world.town(town_id).map(|t| t.center).unwrap_or((10, 10));
     let slot_idx = world.town(town_id).map(|t| t.residents.len()).unwrap_or(0);
-    // Spread starting wanderers organically across walkable ring tiles (r=1..3) so nobody stacks on 1 block!
-    const RING_OFFSETS: [(i32, i32); 12] = [
-        (1, 0), (-1, 0), (0, 1), (0, -1),
-        (2, -1), (-2, 1), (1, 2), (-1, -2),
-        (2, 2), (-2, -2), (3, 0), (-3, 0),
-    ];
+    // Spread starting founders organically across distinct walkable tiles (r=1..=6) so nobody stacks!
     let mut start_tile = center;
-    for attempt in 0..RING_OFFSETS.len() {
-        let (dx, dy) = RING_OFFSETS[(slot_idx + attempt) % RING_OFFSETS.len()];
-        let nx = center.0 as i32 + dx;
-        let ny = center.1 as i32 + dy;
-        if world.in_bounds(nx, ny) {
-            let (ux, uy) = (nx as u16, ny as u16);
-            if crate::topology::is_passable_on_foot(world, ux, uy)
-                && !world.people.iter().any(|p| p.alive && p.home_town == town_id && p.tile == (ux, uy))
-            {
-                start_tile = (ux, uy);
-                break;
+    'ring: for r in 1i32..=6 {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs().max(dy.abs()) != r {
+                    continue;
+                }
+                let nx = center.0 as i32 + dx;
+                let ny = center.1 as i32 + dy;
+                if world.in_bounds(nx, ny) {
+                    let (ux, uy) = (nx as u16, ny as u16);
+                    if crate::topology::is_passable_on_foot(world, ux, uy)
+                        && !world.people.iter().any(|p| p.alive && p.tile == (ux, uy))
+                    {
+                        start_tile = (ux, uy);
+                        break 'ring;
+                    }
+                }
             }
         }
     }
@@ -3120,6 +4231,7 @@ fn spawn_founding_person(
         faith_id: None,
         role: effective_role,
         occupation_locked: false,
+        workplace: None,
         daily_order: DailyOrder::WorkFocus,
         activity: ActivityMode::InTown { task: initial_task },
         health: world.rng.gen_range_u32(82, 100) as u8,
@@ -3167,6 +4279,9 @@ fn spawn_founding_person(
         memories: Vec::new(),
         epitaph: None,
         cooldowns: BTreeMap::new(),
+            memory_bank: None,
+            conqueror_until_year: None,
+        immune_strains_mask: 0,
         visited_towns: BTreeSet::from([town_id]),
     };
     world.people.push(person);
@@ -3174,6 +4289,237 @@ fn spawn_founding_person(
         t.residents.push(pid);
     }
     pid
+}
+
+/// Rolls 1-2 deterministic `WorldSeedQuirk`s giving each generated world unique macro flavor.
+fn roll_world_seed_quirks(world: &mut SimWorld) {
+    world.seed_quirks.clear();
+    let mut pool = WorldSeedQuirk::ALL.to_vec();
+    world.rng.shuffle(&mut pool);
+    let count = if world.rng.chance_pct(55) { 2 } else { 1 };
+    for q in pool.into_iter().take(count) {
+        world.seed_quirks.push(q);
+    }
+}
+
+/// Computes the dominant `BiomeArchetype` for a settlement centered at `center`.
+pub fn compute_biome_archetype(
+    world: &SimWorld,
+    center: (u16, u16),
+    has_ocean: bool,
+) -> BiomeArchetype {
+    if world.preset == WorldPreset::ShatteredArchipelago {
+        return BiomeArchetype::Archipelago;
+    }
+    let mut floodplain = 0u32;
+    let mut steppe = 0u32;
+    let mut highland = 0u32;
+    let mut deepwoods = 0u32;
+    let mut tundra = 0u32;
+    let mut ocean = 0u32;
+    for dy in -6i32..=6 {
+        for dx in -6i32..=6 {
+            let nx = center.0 as i32 + dx;
+            let ny = center.1 as i32 + dy;
+            if !world.in_bounds(nx, ny) {
+                continue;
+            }
+            let (ux, uy) = (nx as u16, ny as u16);
+            match world.tile(ux, uy).terrain {
+                TerrainKind::DeepOcean | TerrainKind::ShallowWater => ocean += 1,
+                TerrainKind::FertileFloodplain
+                | TerrainKind::Plains
+                | TerrainKind::River
+                | TerrainKind::Marsh => floodplain += 1,
+                TerrainKind::Steppe
+                | TerrainKind::Savanna
+                | TerrainKind::Desert
+                | TerrainKind::Oasis
+                | TerrainKind::SaltFlat => steppe += 1,
+                TerrainKind::Hills
+                | TerrainKind::Mountain
+                | TerrainKind::SnowPeak
+                | TerrainKind::MountainPass => highland += 1,
+                TerrainKind::Forest | TerrainKind::DenseDeepwoods | TerrainKind::Jungle => {
+                    deepwoods += 1
+                }
+                TerrainKind::Tundra | TerrainKind::Taiga => tundra += 1,
+                _ => {}
+            }
+        }
+    }
+    if has_ocean && ocean >= 48 {
+        return BiomeArchetype::Archipelago;
+    }
+    let scores = [
+        (floodplain, BiomeArchetype::Floodplain),
+        (steppe, BiomeArchetype::Steppe),
+        (highland, BiomeArchetype::Highland),
+        (deepwoods, BiomeArchetype::Deepwoods),
+        (tundra, BiomeArchetype::Tundra),
+    ];
+    scores
+        .into_iter()
+        .max_by_key(|&(c, a)| (c, a))
+        .map(|(_, a)| a)
+        .unwrap_or(BiomeArchetype::Floodplain)
+}
+
+/// Places 6-10 unique, geography-matched `WorldLandmark`s across the map,
+/// strictly avoiding overlaps with `MythicSite`s, buildings, walls, and town centers.
+fn place_world_landmarks(world: &mut SimWorld) {
+    world.landmarks.clear();
+    let target = world.rng.gen_range_u32(6, 11) as usize;
+    let mut kinds = LandmarkKind::ALL.to_vec();
+    world.rng.shuffle(&mut kinds);
+    // If target > 8, append 2 extra shuffled kinds so we can reach 9-10 landmarks cleanly
+    let mut extra = LandmarkKind::ALL.to_vec();
+    world.rng.shuffle(&mut extra);
+    kinds.extend(extra.into_iter().take(4));
+
+    let prefixes = [
+        "Ashen", "Iron", "Sunken", "Elder", "Storm", "Gilded", "Frost", "Crimson", "Whispering",
+        "Silent", "Shattered", "High", "Sunless", "Azure",
+    ];
+    let mut placed: Vec<(u16, u16)> = Vec::new();
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    let scan_step = (world.width / 120).max(2) as usize;
+
+    for kind in kinds {
+        if world.landmarks.len() >= target {
+            break;
+        }
+        let mut pool: Vec<(u16, u16)> = Vec::new();
+        for y in (6..world.height.saturating_sub(6)).step_by(scan_step) {
+            for x in (6..world.width.saturating_sub(6)).step_by(scan_step) {
+                let t = world.tile(x, y);
+                if t.site.is_some() || t.building.is_some() || t.wall != WallKind::None {
+                    continue;
+                }
+                if world.towns.iter().any(|tw| {
+                    let dx = tw.center.0.abs_diff(x) as u32;
+                    let dy = tw.center.1.abs_diff(y) as u32;
+                    dx * dx + dy * dy < 36
+                }) {
+                    continue;
+                }
+                if placed.iter().any(|&(px, py)| {
+                    let dx = px.abs_diff(x) as u32;
+                    let dy = py.abs_diff(y) as u32;
+                    dx * dx + dy * dy < 14 * 14
+                }) {
+                    continue;
+                }
+                let ok = match kind {
+                    LandmarkKind::VolcanicCaldera => {
+                        matches!(t.terrain, TerrainKind::Mountain | TerrainKind::SnowPeak | TerrainKind::Hills)
+                    }
+                    LandmarkKind::IronGatePass => {
+                        matches!(t.terrain, TerrainKind::MountainPass | TerrainKind::Hills)
+                    }
+                    LandmarkKind::GrandRiverDelta => {
+                        matches!(t.terrain, TerrainKind::Marsh | TerrainKind::FertileFloodplain)
+                            && adj_to_freshwater(world, x, y)
+                    }
+                    LandmarkKind::AncientMeteorCrater => {
+                        matches!(
+                            t.terrain,
+                            TerrainKind::Steppe | TerrainKind::Plains | TerrainKind::Savanna | TerrainKind::Desert
+                        )
+                    }
+                    LandmarkKind::TwinFjords => {
+                        matches!(t.terrain, TerrainKind::Tundra | TerrainKind::Taiga | TerrainKind::Hills)
+                            && adj_to_ocean(world, x, y)
+                    }
+                    LandmarkKind::SaltFlats => {
+                        matches!(t.terrain, TerrainKind::SaltFlat | TerrainKind::Desert | TerrainKind::Steppe)
+                    }
+                    LandmarkKind::SunkenCauseway => {
+                        t.terrain == TerrainKind::ShallowWater
+                            && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+                                let nx = x as i32 + dx;
+                                let ny = y as i32 + dy;
+                                world.in_bounds(nx, ny)
+                                    && world.tile(nx as u16, ny as u16).terrain.is_walkable_land()
+                            })
+                    }
+                    LandmarkKind::SacredMonolith => {
+                        matches!(
+                            t.terrain,
+                            TerrainKind::DenseDeepwoods | TerrainKind::Jungle | TerrainKind::Forest | TerrainKind::Hills
+                        )
+                    }
+                };
+                if ok {
+                    pool.push((x, y));
+                }
+            }
+        }
+        // Fallback to any unobstructed walkable land tile if this preset lacks the niche biome
+        if pool.is_empty() && kind != LandmarkKind::SunkenCauseway {
+            for y in (8..world.height.saturating_sub(8)).step_by(scan_step * 2) {
+                for x in (8..world.width.saturating_sub(8)).step_by(scan_step * 2) {
+                    let t = world.tile(x, y);
+                    if !t.terrain.is_walkable_land()
+                        || t.site.is_some()
+                        || t.building.is_some()
+                        || t.wall != WallKind::None
+                    {
+                        continue;
+                    }
+                    if placed.iter().any(|&(px, py)| {
+                        let dx = px.abs_diff(x) as u32;
+                        let dy = py.abs_diff(y) as u32;
+                        dx * dx + dy * dy < 14 * 14
+                    }) {
+                        continue;
+                    }
+                    pool.push((x, y));
+                }
+            }
+        }
+        if let Some(&(lx, ly)) = world.rng.choose(&pool) {
+            let id = world.landmarks.len() as u16;
+            let label = kind.label();
+            let mut name = String::new();
+            for salt in 0..prefixes.len() {
+                let cand_pref =
+                    prefixes[(id as usize + salt * 3 + (world.seed as usize)) % prefixes.len()];
+                let duplicates_label_word = label
+                    .split_whitespace()
+                    .any(|w| w.eq_ignore_ascii_case(cand_pref));
+                if duplicates_label_word {
+                    continue;
+                }
+                let cand = format!("{} {}", cand_pref, label);
+                let has_adj_dup = cand
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|w| w[0].eq_ignore_ascii_case(w[1]));
+                if !has_adj_dup && !used_names.contains(&cand) {
+                    name = cand;
+                    break;
+                }
+            }
+            if name.is_empty() {
+                name = label.to_string();
+            }
+            used_names.insert(name.clone());
+            let rid = world.tile(lx, ly).region_id;
+            world.landmarks.push(WorldLandmark {
+                id,
+                kind,
+                name,
+                tile: (lx, ly),
+                region_id: rid,
+                discovered_year: None,
+                owner_realm: None,
+                active_toggle: kind == LandmarkKind::SunkenCauseway,
+            });
+            placed.push((lx, ly));
+        }
+    }
 }
 
 // ============================================================================
@@ -3225,6 +4571,8 @@ fn place_mythic_sites(world: &mut SimWorld) {
                 delves_completed: 0,
                 last_delved_year: None,
                 effect_ticks: if controller.is_some() { 1 } else { 0 },
+                cooldown_until_year: 0,
+                vault_era: 0,
             });
             world.tile_mut(sx, sy).site = Some(sid);
             // Sculpt a volcanic ash & ore crater around Obsidian Forge
@@ -3275,6 +4623,8 @@ fn place_mythic_sites(world: &mut SimWorld) {
                     delves_completed: 0,
                     last_delved_year: None,
                     effect_ticks: 0,
+        cooldown_until_year: 0,
+        vault_era: 0,
                 });
                 world.tile_mut(sx, sy).site = Some(sid);
                 placed_positions.push((sx, sy));
@@ -3319,10 +4669,28 @@ fn find_biome_matched_site_tile(
             }
 
             let matches_biome = match kind {
-                SiteKind::FallenStar => matches!(t.terrain, TerrainKind::Steppe | TerrainKind::Plains),
-                SiteKind::HollowOak => matches!(t.terrain, TerrainKind::DenseDeepwoods | TerrainKind::Forest),
-                SiteKind::SunlessBarrow => matches!(t.terrain, TerrainKind::Hills | TerrainKind::Tundra | TerrainKind::Desert),
-                SiteKind::OraclesSpring => matches!(t.terrain, TerrainKind::Oasis | TerrainKind::Hills | TerrainKind::FertileFloodplain),
+                SiteKind::FallenStar => matches!(
+                    t.terrain,
+                    TerrainKind::Steppe | TerrainKind::Plains | TerrainKind::Savanna
+                ),
+                SiteKind::HollowOak => matches!(
+                    t.terrain,
+                    TerrainKind::DenseDeepwoods | TerrainKind::Forest | TerrainKind::Jungle
+                ),
+                SiteKind::SunlessBarrow => matches!(
+                    t.terrain,
+                    TerrainKind::Hills
+                        | TerrainKind::Tundra
+                        | TerrainKind::Desert
+                        | TerrainKind::Taiga
+                ),
+                SiteKind::OraclesSpring => matches!(
+                    t.terrain,
+                    TerrainKind::Oasis
+                        | TerrainKind::Hills
+                        | TerrainKind::FertileFloodplain
+                        | TerrainKind::Savanna
+                ),
                 SiteKind::SunkenVault | SiteKind::LeviathansGraveyard | SiteKind::EternalBeacon => {
                     adj_to_ocean(world, x, y)
                 }
@@ -3330,9 +4698,24 @@ fn find_biome_matched_site_tile(
                     matches!(t.terrain, TerrainKind::MountainPass | TerrainKind::Hills)
                 }
                 SiteKind::MirrorLake => adj_to_freshwater(world, x, y),
-                SiteKind::GlassSpire => matches!(t.terrain, TerrainKind::Desert | TerrainKind::Oasis | TerrainKind::Steppe),
-                SiteKind::WeepingMonolith => matches!(t.terrain, TerrainKind::Marsh | TerrainKind::DenseDeepwoods),
-                SiteKind::CrownOfStones => matches!(t.terrain, TerrainKind::Hills | TerrainKind::Tundra | TerrainKind::MountainPass),
+                SiteKind::GlassSpire => matches!(
+                    t.terrain,
+                    TerrainKind::Desert
+                        | TerrainKind::Oasis
+                        | TerrainKind::Steppe
+                        | TerrainKind::Savanna
+                ),
+                SiteKind::WeepingMonolith => matches!(
+                    t.terrain,
+                    TerrainKind::Marsh | TerrainKind::DenseDeepwoods | TerrainKind::Jungle
+                ),
+                SiteKind::CrownOfStones => matches!(
+                    t.terrain,
+                    TerrainKind::Hills
+                        | TerrainKind::Tundra
+                        | TerrainKind::MountainPass
+                        | TerrainKind::Taiga
+                ),
             };
             if matches_biome {
                 best.push((x, y));
@@ -3407,7 +4790,12 @@ fn spawn_deer_herds(world: &mut SimWorld) {
         let t = world.tile(x, y).terrain;
         if matches!(
             t,
-            TerrainKind::Forest | TerrainKind::Plains | TerrainKind::Steppe | TerrainKind::Tundra
+            TerrainKind::Forest
+                | TerrainKind::Plains
+                | TerrainKind::Steppe
+                | TerrainKind::Tundra
+                | TerrainKind::Taiga
+                | TerrainKind::Savanna
         ) && world.tile(x, y).building.is_none()
         {
             let count = world.rng.gen_range_u32(3, 9) as u8;
@@ -3462,12 +4850,258 @@ pub fn pick_two_distinct_traditions(rng: &mut SimRng) -> Vec<CulturalTradition> 
         CulturalTradition::SteppeHorsemanship,
         CulturalTradition::ScholarlyChronicles,
     ];
-    let i = rng.gen_range_usize(all.len());
-    let mut j = rng.gen_range_usize(all.len());
-    if j == i {
-        j = (i + 1) % all.len();
+    let first = all[rng.gen_range_usize(all.len())];
+    let compatible: Vec<CulturalTradition> = all
+        .iter()
+        .copied()
+        .filter(|&tr| tr != first && !first.are_antagonistic(tr))
+        .collect();
+    let second = compatible[rng.gen_range_usize(compatible.len())];
+    vec![first, second]
+}
+
+/// Seeds biome-matched `CulturalTradition`s, `[martial, mercantile, pious, traditional]` ethos,
+/// deterministic `dialect_seed`, `PhoneticProfile`, and `CultureAesthetics` for a Year-1 ancestral culture.
+fn seed_biome_matched_culture_identity(
+    world: &mut SimWorld,
+    home_pos: (u16, u16),
+    ci: usize,
+) -> (
+    Vec<CulturalTradition>,
+    [i8; 4],
+    u16,
+    PhoneticProfile,
+    CultureAesthetics,
+) {
+    let lid = crate::topology::landmass_at(world, home_pos.0, home_pos.1);
+    let is_coastal = find_initial_port_tile(world, home_pos, lid).is_some();
+
+    let mut steppe_cnt = 0u32;
+    let mut desert_cnt = 0u32;
+    let mut hills_cnt = 0u32;
+    let mut tundra_cnt = 0u32;
+    let mut woods_cnt = 0u32;
+    let mut plains_cnt = 0u32;
+    let mut high_ore = 0u32;
+
+    for dy in -6i32..=6 {
+        for dx in -6i32..=6 {
+            let nx = home_pos.0 as i32 + dx;
+            let ny = home_pos.1 as i32 + dy;
+            if !world.in_bounds(nx, ny) {
+                continue;
+            }
+            let t = world.tile(nx as u16, ny as u16);
+            if t.ore_richness >= 60 {
+                high_ore += 1;
+            }
+            match t.terrain {
+                TerrainKind::Steppe | TerrainKind::Savanna => steppe_cnt += 1,
+                TerrainKind::Desert | TerrainKind::Oasis | TerrainKind::SaltFlat => {
+                    steppe_cnt += 1;
+                    desert_cnt += 1;
+                }
+                TerrainKind::Hills
+                | TerrainKind::Mountain
+                | TerrainKind::SnowPeak
+                | TerrainKind::MountainPass => hills_cnt += 1,
+                TerrainKind::Tundra | TerrainKind::Taiga => {
+                    hills_cnt += 1;
+                    tundra_cnt += 1;
+                }
+                TerrainKind::Forest
+                | TerrainKind::DenseDeepwoods
+                | TerrainKind::Jungle
+                | TerrainKind::Marsh => woods_cnt += 1,
+                TerrainKind::Plains | TerrainKind::FertileFloodplain => plains_cnt += 1,
+                _ => {}
+            }
+        }
     }
-    vec![all[i], all[j]]
+
+    let primary = if is_coastal {
+        CulturalTradition::MaritimeBanking
+    } else if steppe_cnt >= hills_cnt && steppe_cnt >= woods_cnt && steppe_cnt >= plains_cnt {
+        CulturalTradition::SteppeHorsemanship
+    } else if hills_cnt >= woods_cnt && hills_cnt >= plains_cnt {
+        if high_ore >= 16 && world.rng.chance_pct(45) {
+            CulturalTradition::MasterSmithcraft
+        } else {
+            CulturalTradition::HighlandRaiding
+        }
+    } else if woods_cnt >= plains_cnt {
+        if world.rng.chance_pct(55) {
+            CulturalTradition::SacredLiturgies
+        } else {
+            CulturalTradition::ScholarlyChronicles
+        }
+    } else if world.rng.chance_pct(50) {
+        CulturalTradition::FeudalLevies
+    } else {
+        CulturalTradition::CharteredGuilds
+    };
+
+    let secondary_pool = [
+        CulturalTradition::FeudalLevies,
+        CulturalTradition::MaritimeBanking,
+        CulturalTradition::HighlandRaiding,
+        CulturalTradition::SacredLiturgies,
+        CulturalTradition::CharteredGuilds,
+        CulturalTradition::MasterSmithcraft,
+        CulturalTradition::SteppeHorsemanship,
+        CulturalTradition::ScholarlyChronicles,
+    ];
+    let compatible_secondary: Vec<CulturalTradition> = secondary_pool
+        .iter()
+        .copied()
+        .filter(|&tr| tr != primary && !primary.are_antagonistic(tr))
+        .collect();
+    let secondary = compatible_secondary[world.rng.gen_range_usize(compatible_secondary.len())];
+
+    let mut ethos = [
+        world.rng.gen_inclusive_i32(-30, 30),
+        world.rng.gen_inclusive_i32(-30, 30),
+        world.rng.gen_inclusive_i32(-30, 30),
+        world.rng.gen_inclusive_i32(-30, 30),
+    ];
+    if is_coastal {
+        ethos[1] += 28; // mercantile
+    }
+    if steppe_cnt >= 14 {
+        ethos[0] += 22; // martial
+        ethos[3] += 16; // traditional
+    }
+    if hills_cnt >= 14 {
+        ethos[0] += 20;
+        ethos[3] += 20;
+    }
+    if woods_cnt >= 18 {
+        ethos[2] += 18; // pious
+        ethos[3] += 16;
+    }
+    if plains_cnt >= 20 {
+        ethos[1] += 12;
+        ethos[2] += 10;
+    }
+    let mut ethos_i8 = [
+        ethos[0].clamp(-80, 80) as i8,
+        ethos[1].clamp(-80, 80) as i8,
+        ethos[2].clamp(-80, 80) as i8,
+        ethos[3].clamp(-80, 80) as i8,
+    ];
+    if ethos_i8 == [0, 0, 0, 0] {
+        ethos_i8[0] = 12;
+    }
+
+    let dialect_seed = (world.rng.next_u64() as u16).max(1);
+
+    // Biome-matched PhoneticProfile & CultureAesthetics
+    const PRIMARY_PALETTE: [[u8; 3]; 6] = [
+        [68, 114, 178],
+        [176, 62, 58],
+        [56, 134, 92],
+        [152, 92, 168],
+        [188, 126, 48],
+        [64, 148, 156],
+    ];
+    const ACCENT_PALETTE: [[u8; 3]; 6] = [
+        [224, 192, 96],
+        [232, 224, 204],
+        [216, 166, 78],
+        [204, 186, 224],
+        [118, 56, 44],
+        [228, 210, 144],
+    ];
+    let primary_rgb = PRIMARY_PALETTE[ci % PRIMARY_PALETTE.len()];
+    let accent_rgb = ACCENT_PALETTE[(ci + 1) % ACCENT_PALETTE.len()];
+
+    let (phonetics, aesthetics) = if desert_cnt >= 10 {
+        (
+            PhoneticProfile::DesertSibilant,
+            CultureAesthetics {
+                clothing: ClothingStyle::KaftanRobe,
+                headwear: HeadwearStyle::Turban,
+                banner: BannerShape::Gonfalon,
+                sail: SailStyle::Lateen,
+                plaza_prop: PlazaPropStyle::Obelisk,
+                primary_rgb,
+                accent_rgb,
+            },
+        )
+    } else if steppe_cnt >= hills_cnt && steppe_cnt >= woods_cnt && steppe_cnt >= plains_cnt {
+        (
+            PhoneticProfile::SteppeGuttural,
+            CultureAesthetics {
+                clothing: ClothingStyle::QuiltedCoat,
+                headwear: HeadwearStyle::FurCap,
+                banner: BannerShape::Horsetail,
+                sail: SailStyle::Junk,
+                plaza_prop: PlazaPropStyle::FireBrazier,
+                primary_rgb,
+                accent_rgb,
+            },
+        )
+    } else if tundra_cnt >= 10 || (hills_cnt >= woods_cnt && hills_cnt >= plains_cnt) {
+        (
+            PhoneticProfile::NordicHard,
+            CultureAesthetics {
+                clothing: ClothingStyle::FurParka,
+                headwear: HeadwearStyle::KettleHelm,
+                banner: BannerShape::Swallowtail,
+                sail: SailStyle::Square,
+                plaza_prop: PlazaPropStyle::Runestone,
+                primary_rgb,
+                accent_rgb,
+            },
+        )
+    } else if is_coastal {
+        (
+            PhoneticProfile::LatinateFlow,
+            CultureAesthetics {
+                clothing: ClothingStyle::TogaSash,
+                headwear: HeadwearStyle::Circlet,
+                banner: BannerShape::Gonfalon,
+                sail: SailStyle::Lateen,
+                plaza_prop: PlazaPropStyle::Fountain,
+                primary_rgb,
+                accent_rgb,
+            },
+        )
+    } else if woods_cnt >= plains_cnt {
+        (
+            PhoneticProfile::CelticMist,
+            CultureAesthetics {
+                clothing: ClothingStyle::TunicCloak,
+                headwear: HeadwearStyle::Hood,
+                banner: BannerShape::Pennant,
+                sail: SailStyle::Square,
+                plaza_prop: PlazaPropStyle::StoneWell,
+                primary_rgb,
+                accent_rgb,
+            },
+        )
+    } else {
+        (
+            PhoneticProfile::RiverineSoft,
+            CultureAesthetics {
+                clothing: ClothingStyle::BrigandineVest,
+                headwear: HeadwearStyle::Hood,
+                banner: BannerShape::SquareStandard,
+                sail: SailStyle::Square,
+                plaza_prop: PlazaPropStyle::MarketCanopy,
+                primary_rgb,
+                accent_rgb,
+            },
+        )
+    };
+
+    (
+        vec![primary, secondary],
+        ethos_i8,
+        dialect_seed,
+        phonetics,
+        aesthetics,
+    )
 }
 
 /// Chooses an accurate non-puddle camp label strictly reflecting real terrain & fishing water.
@@ -3484,9 +5118,18 @@ pub fn choose_camp_label(world: &SimWorld, center: (u16, u16), has_fishing: bool
             let ny = center.1 as i32 + dy;
             if world.in_bounds(nx, ny) {
                 match world.tile(nx as u16, ny as u16).terrain {
-                    TerrainKind::Forest | TerrainKind::DenseDeepwoods => forests += 1,
-                    TerrainKind::Hills | TerrainKind::Mountain | TerrainKind::Tundra => hills += 1,
-                    TerrainKind::Steppe | TerrainKind::Oasis | TerrainKind::Desert => steppe += 1,
+                    TerrainKind::Forest
+                    | TerrainKind::DenseDeepwoods
+                    | TerrainKind::Jungle
+                    | TerrainKind::Taiga => forests += 1,
+                    TerrainKind::Hills
+                    | TerrainKind::Mountain
+                    | TerrainKind::SnowPeak
+                    | TerrainKind::Tundra => hills += 1,
+                    TerrainKind::Steppe
+                    | TerrainKind::Savanna
+                    | TerrainKind::Oasis
+                    | TerrainKind::Desert => steppe += 1,
                     _ => {}
                 }
             }
@@ -3537,10 +5180,22 @@ pub fn compute_regional_goods(
                         herbs_src += 1;
                     }
                 }
-                TerrainKind::Hills | TerrainKind::Mountain | TerrainKind::MountainPass => {
+                TerrainKind::Jungle => {
+                    woods += 1;
+                    herbs_src += 1;
+                    oasis_src += 1;
+                }
+                TerrainKind::Taiga => {
+                    woods += 1;
                     ore_tiles += 1;
                 }
-                TerrainKind::Steppe => steppe += 1,
+                TerrainKind::Hills
+                | TerrainKind::Mountain
+                | TerrainKind::SnowPeak
+                | TerrainKind::MountainPass => {
+                    ore_tiles += 1;
+                }
+                TerrainKind::Steppe | TerrainKind::Savanna => steppe += 1,
                 TerrainKind::Oasis | TerrainKind::Desert => oasis_src += 1,
                 TerrainKind::Marsh => {
                     herbs_src += 1;
@@ -3804,6 +5459,8 @@ mod wave5_worldgen_preset_tests {
             mysticism: MysticismMode::Historical,
             starting_camps: Some(8),
             wanderer_start: false,
+            director_pacing: DirectorPacing::Normal,
+            god_tools_enabled: false,
         };
         let world = SimWorld::new_with_rules(424_242, WorldPreset::ShatteredArchipelago, rules);
         let mut lm_sizes: BTreeMap<u16, usize> = BTreeMap::new();
@@ -3842,5 +5499,250 @@ mod wave5_worldgen_preset_tests {
             coastal_ports,
             inland_towns
         );
+    }
+
+    #[test]
+    fn wave6_realistic_worldgen_biomes_snowpeak_passes_rivers_regions_cultures() {
+        let rules = WorldRules {
+            map_size: WorldSize::Grand,
+            wanderer_start: false,
+            ..WorldRules::default()
+        };
+        let presets = [
+            WorldPreset::Classic,
+            WorldPreset::MountainSpinePangaea,
+            WorldPreset::GreatSteppeOasis,
+            WorldPreset::OldWorldAndNewWorld,
+            WorldPreset::GreatRiverlandsDelta,
+        ];
+        let mut saw_jungle = false;
+        let mut saw_savanna = false;
+        let mut saw_taiga = false;
+        let mut saw_snowpeak = false;
+
+        for preset in presets {
+            let world = SimWorld::new_with_rules(77_777, preset, rules);
+            let mut river_count = 0usize;
+            let mut lake_count = 0usize;
+            let mut floodplain_adj_river = 0usize;
+            let w = world.width as usize;
+            let h = world.height as usize;
+
+            for y in 0..h {
+                for x in 0..w {
+                    let t = world.tile(x as u16, y as u16);
+                    match t.terrain {
+                        TerrainKind::Jungle => saw_jungle = true,
+                        TerrainKind::Savanna => saw_savanna = true,
+                        TerrainKind::Taiga => saw_taiga = true,
+                        TerrainKind::SnowPeak => {
+                            saw_snowpeak = true;
+                            assert!(
+                                t.elevation >= 235,
+                                "SnowPeak elevation must be >= 235, got {}",
+                                t.elevation
+                            );
+                            assert_eq!(t.fertility, 0, "SnowPeak fertility must be 0");
+                            assert!(
+                                (88..=100).contains(&t.ore_richness),
+                                "SnowPeak ore must be in 88..=100, got {}",
+                                t.ore_richness
+                            );
+                        }
+                        TerrainKind::River => {
+                            river_count += 1;
+                            for dy in -1i32..=1 {
+                                for dx in -1i32..=1 {
+                                    let nx = x as i32 + dx;
+                                    let ny = y as i32 + dy;
+                                    if world.in_bounds(nx, ny)
+                                        && matches!(
+                                            world.tile(nx as u16, ny as u16).terrain,
+                                            TerrainKind::FertileFloodplain | TerrainKind::Oasis
+                                        )
+                                    {
+                                        floodplain_adj_river += 1;
+                                    }
+                                }
+                            }
+                        }
+                        TerrainKind::Lake => lake_count += 1,
+                        TerrainKind::MountainPass => {
+                            // No isolated 1-tile MountainPass freckles surrounded by plains
+                            let mut adj_mtn = 0u8;
+                            for dy in -1i32..=1 {
+                                for dx in -1i32..=1 {
+                                    if dx == 0 && dy == 0 {
+                                        continue;
+                                    }
+                                    let nx = x as i32 + dx;
+                                    let ny = y as i32 + dy;
+                                    if world.in_bounds(nx, ny)
+                                        && world.tile(nx as u16, ny as u16).terrain.is_mountain()
+                                    {
+                                        adj_mtn += 1;
+                                    }
+                                }
+                            }
+                            assert!(
+                                adj_mtn >= 1,
+                                "Isolated MountainPass freckle found at ({}, {}) on {:?}",
+                                x,
+                                y,
+                                preset
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            assert!(
+                river_count >= 20,
+                "Expected watershed rivers on {:?}, got {} tiles",
+                preset,
+                river_count
+            );
+            assert!(
+                floodplain_adj_river > 0,
+                "Expected continuous dist=1 floodplain/oasis banks on {:?}",
+                preset
+            );
+            if preset == WorldPreset::GreatSteppeOasis {
+                assert!(
+                    lake_count >= LAKE_MIN_TILES as usize,
+                    "Expected genuine endorheic lakes on GreatSteppeOasis, got {}",
+                    lake_count
+                );
+            }
+
+            // Year-1 ancestral cultures must have non-zero ethos, dialect_seed, and 2 non-antagonistic traditions
+            assert!(world.cultures.len() >= 2);
+            for c in &world.cultures {
+                assert_ne!(c.ethos, [0, 0, 0, 0], "Culture ethos must be seeded");
+                assert_ne!(c.dialect_seed, 0, "Culture dialect_seed must be seeded");
+                assert_eq!(c.traditions.len(), 2);
+                assert_ne!(c.traditions[0], c.traditions[1]);
+                assert!(
+                    !c.traditions[0].are_antagonistic(c.traditions[1]),
+                    "Year-0 culture {} has antagonistic traditions {:?}",
+                    c.name,
+                    c.traditions
+                );
+            }
+            for tw in &world.towns {
+                assert!(
+                    (14..=26).contains(&tw.residents.len()),
+                    "Expected viable closed-system starting camp pop 14..=26, got {}",
+                    tw.residents.len()
+                );
+                assert_eq!(tw.stage, SettlementStage::Camp);
+            }
+            assert!(world.regions.len() >= 6);
+            assert!(
+                (1..=2).contains(&world.seed_quirks.len()),
+                "Expected 1-2 WorldSeedQuirks on {:?}, got {}",
+                preset,
+                world.seed_quirks.len()
+            );
+            assert!(
+                (6..=10).contains(&world.landmarks.len()),
+                "Expected 6-10 WorldLandmarks on {:?}, got {}",
+                preset,
+                world.landmarks.len()
+            );
+            for lm in &world.landmarks {
+                let lt = world.tile(lm.tile.0, lm.tile.1);
+                assert!(
+                    lt.site.is_none() && lt.wall == WallKind::None,
+                    "Landmark {:?} overlapped mythic site or wall",
+                    lm.kind
+                );
+                assert!(
+                    !lm.name.to_ascii_lowercase().contains("sunken sunken"),
+                    "Landmark name must never contain duplicate Sunken prefix: {}",
+                    lm.name
+                );
+                let words: Vec<&str> = lm.name.split_whitespace().collect();
+                assert!(
+                    !words.windows(2).any(|w| w[0].eq_ignore_ascii_case(w[1])),
+                    "Landmark name must never have adjacent duplicate words: {}",
+                    lm.name
+                );
+            }
+            let living_y0 = world.people.iter().filter(|p| p.alive).count() as u32;
+            assert_eq!(world.initial_year0_population, living_y0);
+            assert_eq!(world.total_births, 0);
+            assert_eq!(world.total_deaths, 0);
+            assert_eq!(world.external_spawns_after_y0, 0);
+            let (circ_g, net_minted_g) = crate::diagnostics::compute_world_gold_totals(&world);
+            assert_eq!(
+                circ_g as i64 - net_minted_g,
+                0,
+                "Fresh world on {:?} must have 0 gold drift (circ={}, net_minted={})",
+                preset,
+                circ_g,
+                net_minted_g
+            );
+            let diag = crate::diagnostics::run_diagnostics(&world);
+            assert_eq!(diag.gold_conservation_drift, 0);
+            for tw in &world.towns {
+                assert!(tw.wild_food_base > 0);
+                assert!(tw.sustainable_food_ema >= 24);
+            }
+            assert_eq!(world.tile_ecology.len(), world.tiles.len());
+            assert!(
+                world.tile_ecology.iter().any(|e| e.ore_reserve > 0),
+                "Expected positive finite ore_reserve in tile_ecology on {:?}",
+                preset
+            );
+            assert!(
+                !world.director.deck.is_empty(),
+                "Expected director::init_director to populate shock deck"
+            );
+
+            // Compact 1-3 tile Oasis invariant: no connected Oasis cluster > 3 tiles!
+            let mut seen_oasis = vec![false; w * h];
+            for oy in 0..h {
+                for ox in 0..w {
+                    let oidx = oy * w + ox;
+                    if seen_oasis[oidx] || world.tiles[oidx].terrain != TerrainKind::Oasis {
+                        continue;
+                    }
+                    seen_oasis[oidx] = true;
+                    let mut stack = vec![(ox, oy)];
+                    let mut cluster_sz = 0usize;
+                    while let Some((cx, cy)) = stack.pop() {
+                        cluster_sz += 1;
+                        for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                            let nx = cx as i32 + dx;
+                            let ny = cy as i32 + dy;
+                            if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                                let nidx = (ny as usize) * w + (nx as usize);
+                                if !seen_oasis[nidx]
+                                    && world.tiles[nidx].terrain == TerrainKind::Oasis
+                                {
+                                    seen_oasis[nidx] = true;
+                                    stack.push((nx as usize, ny as usize));
+                                }
+                            }
+                        }
+                    }
+                    assert!(
+                        cluster_sz <= 3,
+                        "Oasis cluster at ({}, {}) on {:?} had {} tiles (max 3)",
+                        ox,
+                        oy,
+                        preset,
+                        cluster_sz
+                    );
+                }
+            }
+        }
+
+        assert!(saw_jungle, "Expected Jungle biome across continental presets");
+        assert!(saw_savanna, "Expected Savanna biome across continental presets");
+        assert!(saw_taiga, "Expected Taiga biome across continental presets");
+        assert!(saw_snowpeak, "Expected SnowPeak biome across continental presets");
     }
 }

@@ -241,6 +241,15 @@ pub fn start_scheme(
     }
 
     let (chance, secrecy) = compute_scheme_odds(world, &owner, &target, kind, 0);
+    // Wire `Scheme.origin_chronicle_id` to the most recent causal Chronicle entry involving
+    // `owner_id` or `target_id` (so resolution/exposure links cleanly via `sparked_by`!).
+    let origin_chronicle_id = world
+        .chronicle
+        .iter()
+        .rev()
+        .take(96)
+        .find(|e| e.actors.contains(&target_id) || e.actors.contains(&owner_id))
+        .map(|e| e.id);
     let sid = SchemeId(world.schemes.len() as u32);
     world.schemes.push(Scheme {
         id: sid,
@@ -254,20 +263,42 @@ pub fn start_scheme(
         started_year: world.clock.year,
         mid_dilemma_fired: false,
         active: true,
+        origin_chronicle_id,
     });
     world.counters.total_schemes_started = world.counters.total_schemes_started.saturating_add(1);
+
+    // For AI plotters, immediately attempt to recruit an initial compatible co-conspirator
+    // (paying a conserved 15g bribe directly to the agent's wealth when needed!) so active
+    // schemes genuinely operate with real co-conspirators rather than sitting at 0 agents.
+    if world.inhabited_person != Some(owner_id) {
+        let _ = try_ai_recruit_best_agent(world, sid);
+    }
     Ok(sid)
 }
 
-/// Attempts to recruit an adult NPC co-conspirator into `scheme_id`.
+/// Attempts to recruit an adult NPC co-conspirator into `scheme_id`, optionally paying a
+/// strictly conserved 15g bribe directly from `owner.wealth` to `agent.wealth`.
 pub fn recruit_agent(world: &mut SimWorld, scheme_id: SchemeId, agent_id: PersonId) -> bool {
+    recruit_agent_inner(world, scheme_id, agent_id, true)
+}
+
+fn recruit_agent_inner(
+    world: &mut SimWorld,
+    scheme_id: SchemeId,
+    agent_id: PersonId,
+    allow_bribe: bool,
+) -> bool {
     let Some(s) = world.schemes.get(scheme_id.index()).cloned() else {
         return false;
     };
     if !s.active || agent_id == s.owner_id || agent_id == s.target_id || s.agents.contains(&agent_id) {
         return false;
     }
-    let Some(ap) = world.person(agent_id) else {
+    let (Some(ap), Some(op_owner_p), Some(tp)) = (
+        world.person(agent_id).cloned(),
+        world.person(s.owner_id).cloned(),
+        world.person(s.target_id).cloned(),
+    ) else {
         return false;
     };
     if !ap.alive || ap.age < 16 || crate::people::is_imprisoned(world, agent_id) {
@@ -279,13 +310,107 @@ pub fn recruit_agent(world: &mut SimWorld, scheme_id: SchemeId, agent_id: Person
         .hooks
         .iter()
         .any(|h| !h.spent && h.holder_id == s.owner_id && h.target_id == agent_id);
-    let greedy_bribe = ap.mind.generous_vs_greedy < -15 && op_target < 15;
-    if has_hook || op_target <= -15 || (op_owner >= 20 && op_target < 5) || greedy_bribe {
+    let same_town_as_target = ap.home_town == tp.home_town;
+    let proximity_bonus: i16 = if same_town_as_target { 12 } else { 0 };
+    let intrigue_pull: i16 = (op_owner_p.skills.intrigue as i16) / 4;
+    let willing_free = has_hook
+        || op_target <= -12
+        || (op_owner + intrigue_pull >= 24 && op_target < 12)
+        || (ap.mind.honest_vs_deceitful < -20 && op_target < 15);
+
+    if willing_free {
         if let Some(ms) = world.schemes.get_mut(scheme_id.index()) {
             ms.agents.insert(agent_id);
             ms.success_chance = ms.success_chance.saturating_add(10).min(95);
         }
         return true;
+    }
+
+    // Paid recruitment: conserved 15g bribe transferred directly from owner's `wealth` to agent's `wealth`!
+    const BRIBE_GOLD: u32 = 15;
+    let persuadable_by_gold = allow_bribe
+        && op_owner_p.wealth >= BRIBE_GOLD
+        && op_target < 30
+        && (ap.mind.generous_vs_greedy < 10
+            || ap.mind.honest_vs_deceitful < 10
+            || op_owner + intrigue_pull + proximity_bonus >= 10);
+    if persuadable_by_gold {
+        let paid = crate::economy::transfer_person_person_gold(
+            world,
+            s.owner_id,
+            agent_id,
+            BRIBE_GOLD,
+        );
+        if paid >= BRIBE_GOLD {
+            if let Some(ms) = world.schemes.get_mut(scheme_id.index()) {
+                ms.agents.insert(agent_id);
+                ms.success_chance = ms.success_chance.saturating_add(10).min(95);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Scans target's court (highest proximity) and owner's court to recruit the most compatible
+/// adult co-conspirator for an AI scheme.
+fn try_ai_recruit_best_agent(world: &mut SimWorld, scheme_id: SchemeId) -> bool {
+    let Some(s) = world.schemes.get(scheme_id.index()).cloned() else {
+        return false;
+    };
+    if !s.active || s.agents.len() >= 3 {
+        return false;
+    }
+    let (Some(owner_town), Some(target_town), Some(owner_intrigue)) = (
+        world.person(s.owner_id).map(|p| p.home_town),
+        world.person(s.target_id).map(|p| p.home_town),
+        world.person(s.owner_id).map(|p| p.skills.intrigue),
+    ) else {
+        return false;
+    };
+
+    let mut search_towns = vec![target_town];
+    if owner_town != target_town {
+        search_towns.push(owner_town);
+    }
+
+    let mut scored: Vec<(i32, PersonId)> = Vec::new();
+    let mut seen: BTreeSet<PersonId> = BTreeSet::new();
+    for tid in search_towns {
+        let is_target_court = tid == target_town;
+        let residents: Vec<PersonId> = world
+            .town(tid)
+            .map(|tw| tw.residents.clone())
+            .unwrap_or_default();
+        for pid in residents {
+            if pid == s.owner_id
+                || pid == s.target_id
+                || s.agents.contains(&pid)
+                || !seen.insert(pid)
+            {
+                continue;
+            }
+            let Some(ap) = world.person(pid) else {
+                continue;
+            };
+            if !ap.alive || ap.age < 16 || crate::people::is_imprisoned(world, pid) {
+                continue;
+            }
+            let op_target = crate::people::compute_opinion_breakdown(world, pid, s.target_id).total as i32;
+            let op_owner = crate::people::compute_opinion_breakdown(world, pid, s.owner_id).total as i32;
+            let prox = if is_target_court { 20 } else { 5 };
+            let greed = -(ap.mind.generous_vs_greedy as i32) / 3;
+            let deceit = -(ap.mind.honest_vs_deceitful as i32) / 3;
+            let score = prox + op_owner - op_target + greed + deceit + (owner_intrigue as i32) / 4;
+            scored.push((score, pid));
+        }
+    }
+    scored.sort_by_key(|&(sc, pid)| (std::cmp::Reverse(sc), pid));
+
+    for (_, cand) in scored.into_iter().take(6) {
+        if recruit_agent_inner(world, scheme_id, cand, true) {
+            return true;
+        }
     }
     false
 }
@@ -306,6 +431,26 @@ fn compute_scheme_odds(
     if !kind.is_hostile() {
         chance += (owner.skills.diplomacy as i16) / 3;
         secrecy = 90;
+    }
+
+    // Owner realm's Spymaster council bonus & active SpyNetwork in target's town!
+    if let Some(owner_top) = crate::titles::town_top_realm(world, owner.home_town) {
+        if let Some(spy_id) = world.title(owner_top).and_then(|t| t.council.spymaster) {
+            if let Some(sp) = world.person(spy_id).filter(|p| p.alive) {
+                chance += (sp.skills.intrigue as i16) / 6;
+                secrecy += (sp.skills.intrigue as i16) / 8;
+            }
+        }
+        let has_spy_net = world.spy_networks.iter().any(|sn| {
+            !sn.compromised
+                && sn.owner_realm == owner_top
+                && sn.target_town == target.home_town
+                && sn.strength >= 40
+        });
+        if has_spy_net {
+            chance += 10;
+            secrecy += 8;
+        }
     }
 
     // Owner artifacts & sites
@@ -379,6 +524,9 @@ fn compute_scheme_odds(
 /// 2. Organic secrets & active AI scheme launches (targeting rivals, `[MYTHIC]` artifacts & `Child of Prophecy`),
 /// 3. Agent recruitment, scheme progress, and multi-stage resolution!
 pub fn step_day_bucket(world: &mut SimWorld, bucket: usize) {
+    if bucket == 0 && world.clock.day_in_season == 1 {
+        step_spy_networks(world);
+    }
     let town_count = world.towns.len();
     for t_idx in (bucket..town_count).step_by(8) {
         if !world.towns[t_idx].alive {
@@ -389,6 +537,317 @@ pub fn step_day_bucket(world: &mut SimWorld, bucket: usize) {
         step_spymaster_and_secrets_in_town(world, town_id);
         step_ai_scheme_starts_in_town(world, town_id);
         step_active_schemes_in_town(world, town_id);
+    }
+}
+
+/// Seasonal lifecycle for `SpyNetwork`s: builds espionage strength using the realm's Spymaster,
+/// executes active covert operations once `strength >= 60` (Steal Tech Insight, Uncover Secret/Scheme,
+/// Sabotage Granary/Walls, or Siphon Court Intel), checks fair counter-espionage compromise,
+/// and establishes new networks against hostile neighbors.
+fn step_spy_networks(world: &mut SimWorld) {
+    let year = world.clock.year;
+    let mut i = 0;
+    while i < world.spy_networks.len() {
+        let (owner_realm, target_town, compromised) = {
+            let sn = &world.spy_networks[i];
+            (sn.owner_realm, sn.target_town, sn.compromised)
+        };
+        let valid = world.title(owner_realm).is_some_and(|t| t.dissolved_year.is_none())
+            && world.town(target_town).is_some_and(|t| t.alive);
+        if !valid {
+            world.spy_networks.swap_remove(i);
+            continue;
+        }
+        let spy_skill = world
+            .title(owner_realm)
+            .and_then(|t| t.council.spymaster)
+            .and_then(|sid| world.person(sid))
+            .filter(|p| p.alive)
+            .map(|p| p.skills.intrigue)
+            .unwrap_or(25);
+        let def_skill = crate::titles::town_top_realm(world, target_town)
+            .and_then(|r| world.title(r))
+            .and_then(|t| t.council.spymaster)
+            .and_then(|sid| world.person(sid))
+            .filter(|p| p.alive)
+            .map(|p| p.skills.intrigue)
+            .unwrap_or(0);
+        let gain = (4 + spy_skill / 15).min(12);
+        let tname = world
+            .town(target_town)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "target town".to_string());
+
+        if compromised {
+            world.spy_networks[i].strength = world.spy_networks[i].strength.saturating_sub(15);
+            if world.spy_networks[i].strength == 0 {
+                world.spy_networks.swap_remove(i);
+                continue;
+            }
+            // Once heat cools down (strength <= 20), surviving cell goes quiet and resumes rebuilding.
+            if world.spy_networks[i].strength <= 20 {
+                world.spy_networks[i].compromised = false;
+                push_spy_op_log(
+                    &mut world.spy_networks[i],
+                    format!("Y{}: Surviving agents in {} went dark and began rebuilding", year, tname),
+                );
+            }
+            i += 1;
+            continue;
+        }
+
+        world.spy_networks[i].strength =
+            world.spy_networks[i].strength.saturating_add(gain).min(100);
+
+        let mut executed_op = false;
+        if world.spy_networks[i].strength >= 60 {
+            let target_realm = crate::titles::town_top_realm(world, target_town);
+            let at_war = target_realm
+                .is_some_and(|tr| crate::war::are_realms_at_war(world, owner_realm, tr));
+            let owner_cap = crate::titles::realm_capital_town(world, owner_realm);
+            let owner_ruler = world.title(owner_realm).and_then(|t| t.holder);
+
+            // 1. Wartime Sabotage Granary / Siege Stores (30 strength)
+            if at_war {
+                let mut food_lost = 0u32;
+                let mut stores_cut = 0u16;
+                if let Some(tw) = world.town_mut(target_town) {
+                    let drop = (tw.granary_food / 7).clamp(6, 35).min(tw.granary_food);
+                    tw.granary_food = tw.granary_food.saturating_sub(drop);
+                    let cut = tw.siege_stores_days.min(3);
+                    tw.siege_stores_days = tw.siege_stores_days.saturating_sub(cut);
+                    tw.unrest = tw.unrest.saturating_add(6).min(100);
+                    food_lost = drop;
+                    stores_cut = cut;
+                }
+                let summary = format!("Sabotaged {} granaries & stores", tname);
+                let log_line = if stores_cut > 0 {
+                    format!(
+                        "Y{}: Sabotaged {} granaries (-{} food, -{}d siege stores, +6 unrest)",
+                        year, tname, food_lost, stores_cut
+                    )
+                } else {
+                    format!(
+                        "Y{}: Sabotaged {} granaries (-{} food, +6 unrest)",
+                        year, tname, food_lost
+                    )
+                };
+                world.spy_networks[i].strength = world.spy_networks[i].strength.saturating_sub(30);
+                world.spy_networks[i].ops_completed =
+                    world.spy_networks[i].ops_completed.saturating_add(1);
+                world.spy_networks[i].last_operation = Some(summary);
+                push_spy_op_log(&mut world.spy_networks[i], log_line);
+                executed_op = true;
+            }
+
+            // 2. Steal Tech Insight (25 strength) — target_town knows a tech owner_cap lacks
+            if !executed_op {
+                let stealable_tech = owner_cap.and_then(|ocap| {
+                    let o_known = world.town(ocap)?.known_techs.clone();
+                    let t_known = world.town(target_town)?.known_techs.clone();
+                    t_known.difference(&o_known).next().copied()
+                });
+                if let (Some(ocap), Some(tech)) = (owner_cap, stealable_tech) {
+                    crate::tech::grant_carrier_tech_exposure(world, target_town, ocap, 220);
+                    if let Some(otw) = world.town_mut(ocap) {
+                        let entry = otw.tech_progress.entry(tech).or_insert(0);
+                        *entry = (*entry).saturating_add(160).min(1000);
+                    }
+                    let summary = format!("Stole {} insight from {}", tech.label(), tname);
+                    let log_line =
+                        format!("Y{}: Stole {} schematics from {}", year, tech.label(), tname);
+                    world.spy_networks[i].strength =
+                        world.spy_networks[i].strength.saturating_sub(25);
+                    world.spy_networks[i].ops_completed =
+                        world.spy_networks[i].ops_completed.saturating_add(1);
+                    world.spy_networks[i].last_operation = Some(summary);
+                    push_spy_op_log(&mut world.spy_networks[i], log_line);
+                    executed_op = true;
+                }
+            }
+
+            // 3. Uncover Secret / Hostile Scheme (25 strength)
+            if !executed_op {
+                if let Some(oruler) = owner_ruler {
+                    let scheme_start = world.first_active_scheme.min(world.schemes.len());
+                    let hostile_plot = world.schemes[scheme_start..]
+                        .iter()
+                        .find(|s| {
+                            s.active
+                                && s.kind.is_hostile()
+                                && s.target_id == oruler
+                                && world
+                                    .person(s.owner_id)
+                                    .is_some_and(|p| p.alive && p.home_town == target_town)
+                        })
+                        .map(|s| (s.id, s.owner_id, s.kind));
+                    if let Some((sid, plotter, skind)) = hostile_plot {
+                        if let Some(ms) = world.schemes.get_mut(sid.index()) {
+                            ms.secrecy = ms.secrecy.saturating_sub(25);
+                        }
+                        let pname = world.full_name(plotter);
+                        let sec_id = ensure_secret(
+                            world,
+                            plotter,
+                            SecretKind::TreasonousConspirator,
+                            Some(oruler),
+                            format!("{} plotted {} against our court.", pname, skind.label()),
+                        );
+                        if let Some(ms) = world.secrets.get_mut(sec_id.index()) {
+                            ms.known_by.insert(oruler);
+                        }
+                        let summary = format!("Uncovered {} plot in {}", skind.label(), tname);
+                        let log_line = format!(
+                            "Y{}: Uncovered {}'s {} plot in {}",
+                            year, pname, skind.label(), tname
+                        );
+                        world.spy_networks[i].strength =
+                            world.spy_networks[i].strength.saturating_sub(25);
+                        world.spy_networks[i].ops_completed =
+                            world.spy_networks[i].ops_completed.saturating_add(1);
+                        world.spy_networks[i].last_operation = Some(summary);
+                        push_spy_op_log(&mut world.spy_networks[i], log_line);
+                        executed_op = true;
+                    } else {
+                        let court_secret = world
+                            .secrets
+                            .iter()
+                            .find(|s| {
+                                !s.exposed
+                                    && !s.known_by.contains(&oruler)
+                                    && world
+                                        .person(s.owner_id)
+                                        .is_some_and(|p| p.alive && p.home_town == target_town)
+                            })
+                            .map(|s| (s.id, s.owner_id));
+                        if let Some((sec_id, sec_owner)) = court_secret {
+                            if let Some(ms) = world.secrets.get_mut(sec_id.index()) {
+                                ms.known_by.insert(oruler);
+                            }
+                            let sname = world.full_name(sec_owner);
+                            let summary = format!("Uncovered court secret on {}", sname);
+                            let log_line = format!(
+                                "Y{}: Uncovered a court secret on {} in {}",
+                                year, sname, tname
+                            );
+                            world.spy_networks[i].strength =
+                                world.spy_networks[i].strength.saturating_sub(25);
+                            world.spy_networks[i].ops_completed =
+                                world.spy_networks[i].ops_completed.saturating_add(1);
+                            world.spy_networks[i].last_operation = Some(summary);
+                            push_spy_op_log(&mut world.spy_networks[i], log_line);
+                            executed_op = true;
+                        }
+                    }
+                }
+            }
+
+            // 4. Siphon Court Intel (20 strength) — always available fallback so 100% networks act!
+            if !executed_op {
+                if let Some(ocap) = owner_cap {
+                    crate::diplomacy::record_carrier_intel(world, ocap, target_town, false);
+                }
+                let (garr, unrest, food) = world
+                    .town(target_town)
+                    .map(|t| (t.garrison_strength, t.unrest, t.granary_food))
+                    .unwrap_or((0, 0, 0));
+                let summary = format!("Siphoned court intel from {}", tname);
+                let log_line = format!(
+                    "Y{}: Siphoned {} intel (garrison {}, unrest {}%, granary {} food)",
+                    year, tname, garr, unrest, food
+                );
+                world.spy_networks[i].strength = world.spy_networks[i].strength.saturating_sub(20);
+                world.spy_networks[i].ops_completed =
+                    world.spy_networks[i].ops_completed.saturating_add(1);
+                world.spy_networks[i].last_operation = Some(summary);
+                push_spy_op_log(&mut world.spy_networks[i], log_line);
+                executed_op = true;
+            }
+        }
+
+        // Fair counter-espionage risk (higher after active ops, passive check otherwise)
+        let compromise_pct: u32 = if executed_op {
+            (10i32 + (def_skill as i32 - spy_skill as i32) / 3).clamp(5, 45) as u32
+        } else if def_skill > spy_skill {
+            (((def_skill - spy_skill) / 4) as u32).min(15)
+        } else {
+            0
+        };
+        if compromise_pct > 0 && world.rng.chance_pct(compromise_pct) {
+            world.spy_networks[i].compromised = true;
+            world.spy_networks[i].strength = world.spy_networks[i].strength.saturating_sub(10);
+            world.spy_networks[i].last_operation =
+                Some(format!("Compromised by {} counter-espionage", tname));
+            push_spy_op_log(
+                &mut world.spy_networks[i],
+                format!("Y{}: Cell compromised by {} counter-espionage!", year, tname),
+            );
+            if let (Some(oh), Some(th)) = (
+                world.title(owner_realm).and_then(|t| t.holder),
+                crate::titles::town_top_realm(world, target_town)
+                    .and_then(|r| world.title(r))
+                    .and_then(|t| t.holder),
+            ) {
+                if oh != th {
+                    crate::people::add_opinion_modifier(
+                        world,
+                        th,
+                        oh,
+                        "Caught Espionage Cell".to_string(),
+                        -15,
+                        Some(8),
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Organically plant a new SpyNetwork against a hostile known neighbor (cap <= 6).
+    if world.spy_networks.len() < 6 && world.clock.year >= 12 && world.rng.chance_pct(15) {
+        let candidate = world.titles.iter().find_map(|t| {
+            if t.dissolved_year.is_some() || t.de_facto_liege.is_some() || t.council.spymaster.is_none() {
+                return None;
+            }
+            let holder = t.holder?;
+            let cap = crate::titles::realm_capital_town(world, t.id)?;
+            let target_town = world.town(cap)?.known_towns.iter().copied().find(|&kt| {
+                world.town(kt).is_some_and(|ot| ot.alive)
+                    && !world.spy_networks.iter().any(|sn| sn.owner_realm == t.id && sn.target_town == kt)
+                    && crate::titles::town_top_realm(world, kt).is_some_and(|or| {
+                        or != t.id
+                            && world.title(or).and_then(|ot| ot.holder).is_some_and(|oh| {
+                                crate::people::compute_opinion_breakdown(world, holder, oh).total <= -15
+                            })
+                    })
+            })?;
+            Some((t.id, target_town))
+        });
+        if let Some((owner_realm, target_town)) = candidate {
+            let id = world.spy_networks.len() as u32 + 1;
+            let tname = world
+                .town(target_town)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| "target town".to_string());
+            world.spy_networks.push(crate::types::SpyNetwork {
+                id,
+                owner_realm,
+                target_town,
+                strength: 15,
+                compromised: false,
+                last_operation: None,
+                ops_completed: 0,
+                operation_log: vec![format!("Y{}: Established covert cell in {}", year, tname)],
+            });
+        }
+    }
+}
+
+fn push_spy_op_log(sn: &mut crate::types::SpyNetwork, entry: String) {
+    sn.operation_log.push(entry);
+    if sn.operation_log.len() > 16 {
+        let excess = sn.operation_log.len() - 16;
+        sn.operation_log.drain(0..excess);
     }
 }
 
@@ -691,19 +1150,14 @@ fn step_active_schemes_in_town(world: &mut SimWorld, town_id: TownId) {
             continue;
         }
 
-        // Recruit up to 2 NPC co-conspirator agents from target's court
-        if s.kind.is_hostile() && s.agents.len() < 2 && world.rng.chance_pct(30) {
-            let candidate_agent = world.town(target.home_town).and_then(|tw| {
-                tw.residents.iter().copied().find(|&pid| {
-                    pid != s.owner_id
-                        && pid != s.target_id
-                        && !s.agents.contains(&pid)
-                        && world.person(pid).is_some_and(|p| p.alive && p.age >= 16)
-                })
-            });
-            if let Some(ag) = candidate_agent {
-                recruit_agent(world, sid, ag);
-            }
+        // Actively recruit compatible NPC co-conspirator agents (scaled by intrigue + proximity,
+        // with conserved 15g bribes) so AI schemes genuinely run with `agents.len() >= 1`!
+        let recruit_pct = (45u32 + (owner.skills.intrigue as u32) / 2).min(90);
+        if world.inhabited_person != Some(owner.id)
+            && s.agents.len() < 3
+            && (s.agents.is_empty() || world.rng.chance_pct(recruit_pct))
+        {
+            let _ = try_ai_recruit_best_agent(world, sid);
         }
 
         // Advance progress & update odds
@@ -810,7 +1264,7 @@ fn resolve_scheme(world: &mut SimWorld, sid: SchemeId) {
                 }
                 let _ = expose_secret(world, s.owner_id, sec_id);
             } else {
-                crate::chronicle::log_chronicle(
+                let cid = crate::chronicle::log_chronicle(
                     world,
                     ChronicleCategory::Intrigue,
                     crate::titles::is_sitting_ruler(world, s.target_id),
@@ -819,8 +1273,13 @@ fn resolve_scheme(world: &mut SimWorld, sid: SchemeId) {
                     target_town,
                     tile,
                     vec![s.target_id],
-                    None,
+                    s.origin_chronicle_id,
                 );
+                if s.origin_chronicle_id.is_none() {
+                    if let Some(ms) = world.schemes.get_mut(sid.index()) {
+                        ms.origin_chronicle_id = Some(cid);
+                    }
+                }
             }
         }
         SchemeKind::Abduct => {
@@ -866,7 +1325,7 @@ fn resolve_scheme(world: &mut SimWorld, sid: SchemeId) {
                         -80,
                         Some(35),
                     );
-                    crate::chronicle::log_chronicle(
+                    let cid = crate::chronicle::log_chronicle(
                         world,
                         ChronicleCategory::Intrigue,
                         true,
@@ -875,8 +1334,13 @@ fn resolve_scheme(world: &mut SimWorld, sid: SchemeId) {
                         target_town,
                         tile,
                         vec![s.owner_id, s.target_id],
-                        None,
+                        s.origin_chronicle_id,
                     );
+                    if s.origin_chronicle_id.is_none() {
+                        if let Some(ms) = world.schemes.get_mut(sid.index()) {
+                            ms.origin_chronicle_id = Some(cid);
+                        }
+                    }
                 }
             }
         }
@@ -889,22 +1353,18 @@ fn resolve_scheme(world: &mut SimWorld, sid: SchemeId) {
                     .or_else(|| tp.artifacts.first().copied())
             });
             if let Some(aid) = stolen_id {
-                if let Some(tp) = world.person_mut(s.target_id) {
-                    tp.artifacts.retain(|&x| x != aid);
-                }
-                if let Some(op) = world.person_mut(s.owner_id) {
-                    if !op.artifacts.contains(&aid) {
-                        op.artifacts.push(aid);
-                    }
-                }
-                let art_name = if let Some(art) = world.artifacts.get_mut(aid.index()) {
-                    art.owner_id = Some(s.owner_id);
-                    art.times_changed_hands = art.times_changed_hands.saturating_add(1);
-                    art.name.clone()
-                } else {
-                    "an heirloom".to_string()
-                };
-                crate::chronicle::log_chronicle(
+                crate::mystic::transfer_artifact(
+                    world,
+                    aid,
+                    s.owner_id,
+                    "a clandestine theft scheme",
+                );
+                let art_name = world
+                    .artifacts
+                    .get(aid.index())
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| "an heirloom".to_string());
+                let cid = crate::chronicle::log_chronicle(
                     world,
                     ChronicleCategory::Intrigue,
                     true,
@@ -913,8 +1373,13 @@ fn resolve_scheme(world: &mut SimWorld, sid: SchemeId) {
                     target_town,
                     tile,
                     vec![s.owner_id, s.target_id],
-                    None,
+                    s.origin_chronicle_id,
                 );
+                if s.origin_chronicle_id.is_none() {
+                    if let Some(ms) = world.schemes.get_mut(sid.index()) {
+                        ms.origin_chronicle_id = Some(cid);
+                    }
+                }
             }
         }
         SchemeKind::LongSway => {

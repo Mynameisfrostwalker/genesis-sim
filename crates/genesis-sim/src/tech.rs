@@ -1,18 +1,219 @@
 //! All 41 Technologies across 6 Historical Eras (`Era I` ~Y1-50 through `Era VI` ~Y520-1000+),
-//! experiential discovery bonuses, physical trade-route & `+50%` intra-realm diffusion,
-//! Refugee Renaissances (`spark_refugee_renaissance`), Dark Age regression on sacked towns losing
-//! their Library/scholars, single-source-of-truth `EraRequirementCheck` (strictly `met < total`
-//! whenever missing clauses exist + strict civic/building gates preventing Era IV mud-hut hamlets!),
-//! and 4 Internal Town Power Blocs (`Nobility`, `Burghers`, `Clergy`, `Folk`) organically driving
-//! the 5 Ways of Life with strict Year-20 / Era-II gating & mid-game constitutional transformations.
-//! Owned in Wave 2B by `sim-world`.
+//! divergent contextual tech priorities, scholar-gated Era II+ research, event-driven breakthroughs,
+//! physical carrier diffusion (caravans, cogs, traveling scholars, refugees),
+//! single-sack Dark Age library loss with monastic preservation, single-source-of-truth
+//! `EraRequirementCheck`, and tangible late-era tech hooks.
+//! Note: `politics.rs` is the sole source of truth for Power Blocs, Ways of Life, and Government shifts.
 
 use crate::id::{PersonId, TownId};
 use crate::types::*;
 use crate::world::SimWorld;
+use std::collections::BTreeSet;
 
-/// Seasonal technology research, experiential bonuses, trade-route & intra-realm diffusion,
-/// Era advancement checks, Power Blocs, and Ways of Life.
+// ============================================================================
+// Tangible Late-Era Tech Hooks (Readable by war / economy / politics / tech)
+// ============================================================================
+
+/// `LegalCodes`: reduces town unrest and steadies royal legitimacy.
+pub fn tech_legal_codes_unrest_reduction(world: &SimWorld, town_id: TownId) -> u8 {
+    if world
+        .town(town_id)
+        .is_some_and(|t| t.known_techs.contains(&TechId::LegalCodes))
+    {
+        3
+    } else {
+        0
+    }
+}
+
+/// `StandingRegiments`: military power multiplier (%) for professional standing regiments.
+pub fn tech_standing_regiments_power_pct(world: &SimWorld, town_id: TownId) -> u32 {
+    if world
+        .town(town_id)
+        .is_some_and(|t| t.known_techs.contains(&TechId::StandingRegiments))
+    {
+        120
+    } else {
+        100
+    }
+}
+
+/// `CharteredCompanies`: long-distance commerce and maritime trade yield multiplier (%).
+pub fn tech_chartered_companies_trade_pct(world: &SimWorld, town_id: TownId) -> u32 {
+    if world
+        .town(town_id)
+        .is_some_and(|t| t.known_techs.contains(&TechId::CharteredCompanies))
+    {
+        125
+    } else {
+        100
+    }
+}
+
+/// `Broadsheets`: carrier tech/idea diffusion multiplier (%).
+pub fn tech_broadsheets_diffusion_pct(world: &SimWorld, town_id: TownId) -> u32 {
+    if world
+        .town(town_id)
+        .is_some_and(|t| t.known_techs.contains(&TechId::Broadsheets))
+    {
+        130
+    } else {
+        100
+    }
+}
+
+/// `EnlightenmentThought`: scholarly research speed multiplier (%).
+pub fn tech_enlightenment_research_pct(world: &SimWorld, town_id: TownId) -> u32 {
+    if world
+        .town(town_id)
+        .is_some_and(|t| t.known_techs.contains(&TechId::EnlightenmentThought))
+    {
+        120
+    } else {
+        100
+    }
+}
+
+// ============================================================================
+// #contract Locked Cross-Module Tech Exposure & Single-Sack Library Hooks
+// ============================================================================
+
+/// Checks whether `town_id`'s geography/economy satisfies a `TechOriginGate` for independent invention.
+/// Towns failing the origin gate can still unlock the tech once they receive physical `tech_exposure`.
+pub fn town_satisfies_origin_gate(
+    world: &SimWorld,
+    town_id: TownId,
+    gate: TechOriginGate,
+) -> bool {
+    let Some(tw) = world.town(town_id) else {
+        return false;
+    };
+    let terrain = world.tile(tw.center.0, tw.center.1).terrain;
+    match gate {
+        TechOriginGate::Any => true,
+        TechOriginGate::Highland => matches!(
+            terrain,
+            TerrainKind::Hills
+                | TerrainKind::MountainPass
+                | TerrainKind::Mountain
+                | TerrainKind::SnowPeak
+                | TerrainKind::Taiga
+                | TerrainKind::Tundra
+        ),
+        TechOriginGate::Steppe => matches!(
+            terrain,
+            TerrainKind::Steppe | TerrainKind::Savanna | TerrainKind::Desert
+        ),
+        TechOriginGate::Coastal => tw.has_ocean_access || tw.dock_tier > 0,
+        TechOriginGate::Forest => matches!(
+            terrain,
+            TerrainKind::Forest | TerrainKind::Taiga | TerrainKind::Jungle
+        ),
+        TechOriginGate::Floodplain => {
+            tw.has_fishing_water
+                || matches!(
+                    terrain,
+                    TerrainKind::Plains | TerrainKind::Marsh | TerrainKind::Oasis
+                )
+        }
+        TechOriginGate::SaltOrTrade => {
+            tw.trade_partners.len() >= 2
+                || tw.stockpiles[GoodKind::Salt as usize] > 0
+                || tw.buildings.iter().any(|bid| {
+                    world
+                        .buildings
+                        .get(bid.index())
+                        .is_some_and(|b| b.kind == BuildingKind::Market && b.condition > 0)
+                })
+        }
+    }
+}
+
+/// `#contract` Carrier tech exposure hook called by `trade.rs`, `maritime.rs`, and `travel.rs`
+/// when a physical caravan, trade cog, traveling scholar, or refugee arrives from `src` at `dst`.
+pub fn grant_carrier_tech_exposure(world: &mut SimWorld, src: TownId, dst: TownId, amount: u16) {
+    if src == dst || amount == 0 {
+        return;
+    }
+    let Some((src_alive, src_known)) = world
+        .town(src)
+        .map(|t| (t.alive, t.known_techs.clone()))
+    else {
+        return;
+    };
+    let Some((dst_alive, dst_era, dst_known, openness)) = world
+        .town(dst)
+        .map(|t| (t.alive, t.era, t.known_techs.clone(), t.openness_score))
+    else {
+        return;
+    };
+    if !src_alive || !dst_alive {
+        return;
+    }
+
+    let Some(tech) = src_known
+        .iter()
+        .copied()
+        .find(|t| t.era() <= dst_era && !dst_known.contains(t))
+    else {
+        return;
+    };
+
+    let mut eff = (amount as u32 * (60 + openness as u32)).div_ceil(100);
+    eff = (eff * tech_broadsheets_diffusion_pct(world, src)) / 100;
+    if src_known.contains(&TechId::PublicPamphlets) {
+        eff = (eff * 115) / 100;
+    }
+    if src_known.contains(&TechId::RoyalPostalRelays) {
+        eff = (eff * 115) / 100;
+    }
+    let pts = eff.clamp(1, 240) as u16;
+    if let Some(dt) = world.town_mut(dst) {
+        let exp = dt.tech_exposure.entry(tech).or_insert(0);
+        *exp = exp.saturating_add(pts).min(1000);
+    }
+    grant_experiential_tech_progress(world, dst, tech, pts);
+}
+
+/// `#contract` Battlefield tech exposure hook called by `war.rs` after combat between realms.
+/// Exposes both sides (especially the loser reverse-engineering the winner's superior arms).
+pub fn grant_battlefield_tech_exposure(
+    world: &mut SimWorld,
+    winner_town: TownId,
+    loser_town: TownId,
+) {
+    let _ = trigger_combat_breakthrough(world, loser_town, Some(winner_town));
+    let _ = trigger_combat_breakthrough(world, winner_town, Some(loser_town));
+    grant_carrier_tech_exposure(world, winner_town, loser_town, 18);
+}
+
+/// `#contract` Single-sack Library lore loss & manuscript looting hook called by `siege.rs`.
+/// Burns an intact Library in `victim_town`, records any lost tech in `dormant_techs` (unless
+/// preserved by monastic scribes), and transfers looted lore exposure to `victor_town`.
+pub fn sack_town_library_lore(
+    world: &mut SimWorld,
+    victim_town: TownId,
+    victor_town: Option<TownId>,
+) {
+    let lost = apply_dark_age_sack_regression(world, victim_town);
+    if let Some(tech) = lost {
+        if let Some(vt) = victor_town {
+            if vt != victim_town && world.town(vt).is_some_and(|t| t.alive) {
+                if let Some(vtm) = world.town_mut(vt) {
+                    let e = vtm.tech_exposure.entry(tech).or_insert(0);
+                    *e = e.saturating_add(120).min(1000);
+                }
+                grant_experiential_tech_progress(world, vt, tech, 120);
+            }
+        }
+    } else if let Some(vt) = victor_town {
+        grant_carrier_tech_exposure(world, victim_town, vt, 45);
+    }
+}
+
+/// Seasonal technology research, event-driven breakthroughs, physical carrier diffusion,
+/// late-era civic tech effects, and Era advancement checks.
+/// Power Blocs & Ways of Life are exclusively updated in `politics.rs`.
 pub fn step_season_tech_and_blocs(world: &mut SimWorld) {
     let town_ids: Vec<TownId> = world
         .towns
@@ -21,18 +222,22 @@ pub fn step_season_tech_and_blocs(world: &mut SimWorld) {
         .map(|t| t.id)
         .collect();
 
-    // 1. Experiential research progress & focus selection
+    // 1. Contextual scholar-gated research progress, focus selection & event breakthroughs
     for &tid in &town_ids {
         advance_town_research(world, tid);
+        apply_late_era_civic_tech_effects(world, tid);
     }
 
-    // 2. Physical trade-route & +50% intra-realm tech diffusion
-    diffuse_techs_between_towns(world, &town_ids);
+    // 2. Physical carrier diffusion (caravans, ships, traveling scholars) + minimal ambient trickle
+    diffuse_techs_via_carriers(world, &town_ids);
+    diffuse_techs_ambient_trickle(world, &town_ids);
+    if world.clock.season != Season::Winter {
+        dispatch_traveling_scholars(world, &town_ids);
+    }
 
-    // 3. Era advancement checks & 4 Internal Power Blocs / Ways of Life
+    // 3. Era advancement checks (PowerBlocs/WayOfLife are owned solely by `politics.rs`)
     for &tid in &town_ids {
         check_era_advancement(world, tid);
-        update_power_blocs_and_way_of_life(world, tid);
     }
 }
 
@@ -59,6 +264,7 @@ pub fn grant_experiential_tech_progress(
         *entry = entry.saturating_add(points);
         if *entry >= threshold {
             t.known_techs.insert(tech);
+            t.dormant_techs.remove(&tech);
             t.tech_progress.remove(&tech);
             if t.active_research_focus == Some(tech) {
                 t.active_research_focus = None;
@@ -261,35 +467,51 @@ pub fn evaluate_era_requirements(world: &SimWorld, town_id: TownId) -> EraRequir
     }
 }
 
-/// Applies Dark Age tech regression when a sacked town loses its Library and scholars.
-/// Never strips base survival/maritime techs or techs gating existing built structures/gear.
+/// Applies single-sack Dark Age library loss and tech regression, with Monastic Preservation.
+/// A single sack can burn an intact Library and cause a Dark Age tech loss, unless monastic scribes
+/// (MonasticShrine, intact MonasticScholars commandery, or Temple with MonasticScholars clergy)
+/// preserve the manuscripts. Never strips base Era I survival techs or techs gating existing works.
 pub fn apply_dark_age_sack_regression(world: &mut SimWorld, town_id: TownId) -> Option<TechId> {
     let town = world.town(town_id)?;
-    let has_library = town.buildings.iter().any(|bid| {
+    let tname = town.name.clone();
+    let center = town.center;
+
+    // Single-sack Library destruction: a sack burns/ruins an intact Library immediately
+    let intact_lib_id = town.buildings.iter().copied().find(|bid| {
         world
             .buildings
             .get(bid.index())
-            .is_some_and(|b| b.kind == BuildingKind::Library)
+            .is_some_and(|b| b.kind == BuildingKind::Library && b.condition > 0)
     });
-    let scholars = town
-        .residents
-        .iter()
-        .filter(|&&pid| {
+    if let Some(lib_id) = intact_lib_id {
+        if let Some(b) = world.buildings.get_mut(lib_id.index()) {
+            b.condition = 0;
+        }
+    }
+
+    let town = world.town(town_id)?;
+    let has_monastic_shrine = town.founding_origin == FoundingOrigin::MonasticShrine;
+    let has_monastic_order = world.orders.iter().any(|o| {
+        o.commandery_town == town_id
+            && o.kind == OrderKind::MonasticScholars
+            && !o.members.is_empty()
+    });
+    let has_temple = town.buildings.iter().any(|bid| {
+        world
+            .buildings
+            .get(bid.index())
+            .is_some_and(|b| b.kind == BuildingKind::Temple && b.condition > 0)
+    });
+    let has_monastic_clergy = has_temple
+        && town.residents.iter().any(|&pid| {
             world.person(pid).is_some_and(|p| {
                 p.alive
-                    && matches!(
-                        p.role,
-                        SocialRole::Burgher {
-                            craft: CraftKind::Scholar,
-                            ..
-                        }
-                    )
+                    && matches!(p.role, SocialRole::Clergy { faith, .. } if world
+                        .faith(faith)
+                        .is_some_and(|f| f.doctrines.contains(&Doctrine::MonasticScholars)))
             })
-        })
-        .count();
-    if has_library || scholars > 0 {
-        return None;
-    }
+        });
+    let monastic_preserved = has_monastic_shrine || has_monastic_order || has_monastic_clergy;
 
     let has_stone_works = town.wall_tier >= 2
         || town.dock_tier >= 2
@@ -338,29 +560,183 @@ pub fn apply_dark_age_sack_regression(world: &mut SimWorld, town_id: TownId) -> 
         })
         .max_by_key(|t| (t.era(), *t))?;
 
-    let tname = town.name.clone();
-    let center = town.center;
+    if monastic_preserved {
+        crate::chronicle::log_chronicle(
+            world,
+            ChronicleCategory::Tech,
+            false,
+            format!("Monastic scribes preserved {} during the sack of {}", candidate.label(), tname),
+            format!(
+                "Though flames scarred {}, monastic copyists smuggled manuscripts of {} to safety.",
+                tname,
+                candidate.label()
+            ),
+            Some(town_id),
+            Some(center),
+            Vec::new(),
+            None,
+        );
+        return None;
+    }
+
     if let Some(tm) = world.town_mut(town_id) {
         tm.known_techs.remove(&candidate);
+        tm.dormant_techs.insert(candidate);
         tm.tech_progress.insert(candidate, 250);
     }
 
+    let lib_note = if intact_lib_id.is_some() {
+        format!(
+            "The sack burned the Library of {}, casting {} into oblivion.",
+            tname,
+            candidate.label()
+        )
+    } else {
+        format!(
+            "Without an intact Library or monastic scribes after devastation, {} lost mastery of {}.",
+            tname,
+            candidate.label()
+        )
+    };
     crate::chronicle::log_chronicle(
         world,
         ChronicleCategory::Tech,
         true,
         format!("Dark Age loss in {}: {} forgotten", tname, candidate.label()),
-        format!(
-            "Without a Library or surviving scholars after devastation, {} lost mastery of {}.",
-            tname,
-            candidate.label()
-        ),
+        lib_note,
         Some(town_id),
         Some(center),
         Vec::new(),
         None,
     );
     Some(candidate)
+}
+
+// ============================================================================
+// Event-Driven Breakthrough Hooks
+// ============================================================================
+
+/// Combat reverse-engineering breakthrough when fighting a foe with superior military tech.
+pub fn trigger_combat_breakthrough(
+    world: &mut SimWorld,
+    town_id: TownId,
+    enemy_town: Option<TownId>,
+) -> Option<TechId> {
+    let (era, known) = world
+        .town(town_id)
+        .filter(|t| t.alive)
+        .map(|t| (t.era, t.known_techs.clone()))?;
+    const MIL_TECHS: [TechId; 11] = [
+        TechId::Palisades,
+        TechId::Metallurgy,
+        TechId::Masonry,
+        TechId::Siegecraft,
+        TechId::FeudalHeraldry,
+        TechId::SteelArms,
+        TechId::Blackpowder,
+        TechId::PikeAndShot,
+        TechId::StarFortifications,
+        TechId::FieldArtillery,
+        TechId::StandingRegiments,
+    ];
+    let reverse_eng = enemy_town.and_then(|et| {
+        world.town(et).and_then(|enemy| {
+            MIL_TECHS
+                .into_iter()
+                .find(|t| t.era() <= era && enemy.known_techs.contains(t) && !known.contains(t))
+        })
+    });
+    let target = reverse_eng.or_else(|| {
+        MIL_TECHS
+            .into_iter()
+            .find(|t| t.era() <= era && !known.contains(t))
+    })?;
+    let pts = if reverse_eng.is_some() { 24 } else { 10 };
+    grant_experiential_tech_progress(world, town_id, target, pts);
+    Some(target)
+}
+
+/// Maritime voyage breakthrough for coastal towns sailing active ships.
+pub fn trigger_voyage_breakthrough(world: &mut SimWorld, town_id: TownId) -> Option<TechId> {
+    let (era, known) = world
+        .town(town_id)
+        .filter(|t| t.alive)
+        .map(|t| (t.era, t.known_techs.clone()))?;
+    const NAVAL_TECHS: [TechId; 6] = [
+        TechId::Sailing,
+        TechId::Shipbuilding,
+        TechId::Cartography,
+        TechId::OceanNavigation,
+        TechId::Galleons,
+        TechId::GrandCanals,
+    ];
+    let target = NAVAL_TECHS
+        .into_iter()
+        .find(|t| t.era() <= era && !known.contains(t))?;
+    let bonus = crate::culture_faith::tradition_naval_research_bonus(world, town_id);
+    grant_experiential_tech_progress(world, town_id, target, 12 + bonus);
+    Some(target)
+}
+
+/// Commercial breakthrough from active caravans, markets, and chartered trade.
+pub fn trigger_trade_breakthrough(world: &mut SimWorld, town_id: TownId) -> Option<TechId> {
+    let (era, known) = world
+        .town(town_id)
+        .filter(|t| t.alive)
+        .map(|t| (t.era, t.known_techs.clone()))?;
+    const TRADE_TECHS: [TechId; 8] = [
+        TechId::Pottery,
+        TechId::Writing,
+        TechId::Coinage,
+        TechId::Mathematics,
+        TechId::GuildCharters,
+        TechId::BankingCredit,
+        TechId::CharteredCompanies,
+        TechId::Broadsheets,
+    ];
+    let target = TRADE_TECHS
+        .into_iter()
+        .find(|t| t.era() <= era && !known.contains(t))?;
+    grant_experiential_tech_progress(world, town_id, target, 10);
+    Some(target)
+}
+
+/// Medical breakthrough from treating active plague outbreaks.
+pub fn trigger_plague_breakthrough(world: &mut SimWorld, town_id: TownId) -> Option<TechId> {
+    let (era, known) = world
+        .town(town_id)
+        .filter(|t| t.alive)
+        .map(|t| (t.era, t.known_techs.clone()))?;
+    const MED_TECHS: [TechId; 3] = [
+        TechId::Herbalism,
+        TechId::Quarantine,
+        TechId::PublicHospitals,
+    ];
+    let target = MED_TECHS
+        .into_iter()
+        .find(|t| t.era() <= era && !known.contains(t))?;
+    grant_experiential_tech_progress(world, town_id, target, 16);
+    Some(target)
+}
+
+/// Agrarian breakthrough driven by drought, famine, or winter food scarcity.
+pub fn trigger_drought_farming_breakthrough(world: &mut SimWorld, town_id: TownId) -> Option<TechId> {
+    let (era, known) = world
+        .town(town_id)
+        .filter(|t| t.alive)
+        .map(|t| (t.era, t.known_techs.clone()))?;
+    const FARM_TECHS: [TechId; 5] = [
+        TechId::Agriculture,
+        TechId::AnimalHusbandry,
+        TechId::CropRotation,
+        TechId::Milling,
+        TechId::GrandCanals,
+    ];
+    let target = FARM_TECHS
+        .into_iter()
+        .find(|t| t.era() <= era && !known.contains(t))?;
+    grant_experiential_tech_progress(world, town_id, target, 14);
+    Some(target)
 }
 
 fn advance_town_research(world: &mut SimWorld, town_id: TownId) {
@@ -378,6 +754,7 @@ fn advance_town_research(world: &mut SimWorld, town_id: TownId) {
         mythic_site,
         residents,
         buildings,
+        food_stock,
     )) = world.town(town_id).map(|t| {
         (
             t.era,
@@ -393,6 +770,9 @@ fn advance_town_research(world: &mut SimWorld, town_id: TownId) {
             t.mythic_site,
             t.residents.clone(),
             t.buildings.clone(),
+            t.stockpiles[GoodKind::Grain as usize]
+                .saturating_add(t.stockpiles[GoodKind::Bread as usize])
+                .saturating_add(t.stockpiles[GoodKind::Fish as usize]),
         )
     })
     else {
@@ -425,67 +805,151 @@ fn advance_town_research(world: &mut SimWorld, town_id: TownId) {
         })
         .count() as u32;
 
-    let library_tier = buildings
+    let monastic_clergy = residents
+        .iter()
+        .filter(|&&pid| {
+            world.person(pid).is_some_and(|p| {
+                p.alive
+                    && matches!(p.role, SocialRole::Clergy { faith, .. } if world
+                        .faith(faith)
+                        .is_some_and(|f| f.doctrines.contains(&Doctrine::MonasticScholars)))
+            })
+        })
+        .count() as u32;
+
+    let intact_library_tier = buildings
         .iter()
         .filter_map(|bid| world.buildings.get(bid.index()))
-        .find(|b| b.kind == BuildingKind::Library)
+        .find(|b| b.kind == BuildingKind::Library && b.condition > 0)
         .map(|b| b.tier as u32)
         .unwrap_or(0);
 
-    // Calibrated for authentic 6-Era pacing (~Y1-30 Era I, ~Y30-80 Era II, ~Y80-150 Era III,
-    // ~Y150-240 Era IV, ~Y240-350 Era V, ~Y350-480+ Era VI — never Era IV by Year 40!):
-    let mut base_pts: u32 = match era {
-        Era::Era1 => 7 + (dev as u32 / 14).min(4) + scholars.min(2) * 2 + library_tier * 3,
-        Era::Era2 => 6 + (dev as u32 / 14).min(5) + scholars.min(3) * 2 + library_tier * 3,
-        Era::Era3 => 7 + (dev as u32 / 13).min(6) + scholars.min(3) * 3 + library_tier * 4,
-        Era::Era4 => 9 + (dev as u32 / 12).min(7) + scholars.min(4) * 3 + library_tier * 5,
-        Era::Era5 => 12 + (dev as u32 / 11).min(9) + scholars.min(4) * 4 + library_tier * 6,
-        Era::Era6 => 15 + (dev as u32 / 10).min(10) + scholars.min(4) * 4 + library_tier * 6,
+    let has_university = known_techs.contains(&TechId::Universities)
+        && (intact_library_tier > 0 || scholars > 0 || monastic_clergy > 0);
+    let has_scholarly_institution =
+        scholars > 0 || monastic_clergy > 0 || intact_library_tier > 0 || has_university;
+
+    // Update `literacy_pct` and `openness_score` from real civic institutions & doctrines
+    let target_literacy: u8 = (4
+        + scholars.min(5) * 6
+        + monastic_clergy.min(4) * 5
+        + intact_library_tier * 10
+        + if known_techs.contains(&TechId::Writing) { 12 } else { 0 }
+        + if known_techs.contains(&TechId::PrintingLore) { 16 } else { 0 }
+        + if has_university { 14 } else { 0 }
+        + if known_techs.contains(&TechId::Broadsheets) { 8 } else { 0 }
+        + if known_techs.contains(&TechId::PublicPamphlets) { 8 } else { 0 }
+        + if known_techs.contains(&TechId::EnlightenmentThought) { 10 } else { 0 })
+    .min(100) as u8;
+
+    let target_openness: u8 = {
+        let mut op: i32 = 35;
+        if has_ocean { op += 12; }
+        op += (trade_trips.min(6) as i32) * 4;
+        if crate::culture_faith::town_has_doctrine(world, town_id, Doctrine::TolerantSyncretism) {
+            op += 16;
+        }
+        if crate::culture_faith::town_has_doctrine(world, town_id, Doctrine::SacredHospitality) {
+            op += 12;
+        }
+        if crate::culture_faith::town_has_tradition(world, town_id, CulturalTradition::CharteredGuilds) {
+            op += 10;
+        }
+        if known_techs.contains(&TechId::Broadsheets) || known_techs.contains(&TechId::PublicPamphlets) {
+            op += 10;
+        }
+        if under_siege { op -= 18; }
+        if plague_active { op -= 12; }
+        op.clamp(5, 100) as u8
     };
-    if known_techs.contains(&TechId::Writing) {
-        base_pts = (base_pts * 108) / 100;
-    }
-    if known_techs.contains(&TechId::PrintingLore) {
-        base_pts = (base_pts * 110) / 100;
-    }
-    if known_techs.contains(&TechId::Universities) {
-        base_pts = (base_pts * 122) / 100;
-    }
-    if known_techs.contains(&TechId::EnlightenmentThought) {
-        base_pts = (base_pts * 115) / 100;
+    if let Some(t) = world.town_mut(town_id) {
+        t.literacy_pct = ((t.literacy_pct as u16 * 3 + target_literacy as u16) / 4) as u8;
+        t.openness_score = ((t.openness_score as u16 * 3 + target_openness as u16) / 4) as u8;
     }
 
-    // Mythic Site & Artifact scholarship multipliers
-    if let Some(sk) = mythic_site
-        .and_then(|sid| world.mythic_sites.get(sid.index()))
-        .map(|s| s.kind)
-    {
-        match sk {
-            SiteKind::GlassSpire => base_pts = (base_pts * 112) / 100,
-            SiteKind::FallenStar | SiteKind::OraclesSpring => base_pts = (base_pts * 108) / 100,
-            _ => {}
+    // Scholar-gated Era II+ research: without living Scholars, MonasticScholars Clergy,
+    // or an intact Library/University, Era II+ passive research drops to a low trickle (1-2 pts/season)!
+    let mut base_pts: u32 = if era >= Era::Era2 && !has_scholarly_institution {
+        if dev >= 20 { 2 } else { 1 }
+    } else {
+        let scholar_power = scholars.min(4) * 3 + monastic_clergy.min(3) * 2;
+        let lit_bonus = (target_literacy as u32) / 25;
+        match era {
+            Era::Era1 => 7 + (dev as u32 / 14).min(4) + scholars.min(2) * 2 + intact_library_tier * 3,
+            Era::Era2 => 5 + (dev as u32 / 14).min(5) + scholar_power.min(8) + intact_library_tier * 3 + lit_bonus,
+            Era::Era3 => 6 + (dev as u32 / 13).min(6) + scholar_power.min(10) + intact_library_tier * 4 + lit_bonus,
+            Era::Era4 => 8 + (dev as u32 / 12).min(7) + scholar_power.min(12) + intact_library_tier * 5 + lit_bonus,
+            Era::Era5 => 11 + (dev as u32 / 11).min(9) + scholar_power.min(14) + intact_library_tier * 6 + lit_bonus,
+            Era::Era6 => 14 + (dev as u32 / 10).min(10) + scholar_power.min(16) + intact_library_tier * 6 + lit_bonus,
+        }
+    };
+    if let Some(f) = focus {
+        if world.town(town_id).is_some_and(|t| t.dormant_techs.contains(&f)) && has_scholarly_institution {
+            base_pts = (base_pts * 140) / 100; // Rediscovering dormant lore is faster once scholars return!
         }
     }
-    if crate::climate::town_holds_artifact(world, town_id, ArtifactKind::ChaliceOfTheOracle)
-        || crate::climate::town_holds_artifact(world, town_id, ArtifactKind::TomeOfUnmaking)
-    {
-        base_pts = (base_pts * 110) / 100;
+
+    if has_scholarly_institution || era == Era::Era1 {
+        if known_techs.contains(&TechId::Writing) {
+            base_pts = (base_pts * 108) / 100;
+        }
+        if known_techs.contains(&TechId::PrintingLore) {
+            base_pts = (base_pts * 110) / 100;
+        }
+        if has_university {
+            base_pts = (base_pts * 122) / 100;
+        }
+        let enlightenment_pct = tech_enlightenment_research_pct(world, town_id);
+        base_pts = (base_pts * enlightenment_pct) / 100;
+
+        // Cultural tradition: ScholarlyChronicles accelerates research!
+        let trad_pct = crate::culture_faith::tradition_research_speed_pct(world, town_id);
+        base_pts = (base_pts * trad_pct) / 100;
+
+        // Mythic Site & Artifact scholarship multipliers
+        if let Some(sk) = mythic_site
+            .and_then(|sid| world.mythic_sites.get(sid.index()))
+            .map(|s| s.kind)
+        {
+            match sk {
+                SiteKind::GlassSpire => base_pts = (base_pts * 112) / 100,
+                SiteKind::FallenStar | SiteKind::OraclesSpring => base_pts = (base_pts * 108) / 100,
+                _ => {}
+            }
+        }
+        if crate::climate::town_holds_artifact(world, town_id, ArtifactKind::ChaliceOfTheOracle)
+            || crate::climate::town_holds_artifact(world, town_id, ArtifactKind::TomeOfUnmaking)
+        {
+            base_pts = (base_pts * 110) / 100;
+        }
     }
 
-    let era_cap: u32 = match era {
-        Era::Era1 => 16,
-        Era::Era2 => 16,
-        Era::Era3 => 20,
-        Era::Era4 => 26,
-        Era::Era5 => 38,
-        Era::Era6 => 48,
+    let era_cap: u32 = if era >= Era::Era2 && !has_scholarly_institution {
+        2
+    } else {
+        match era {
+            Era::Era1 => 16,
+            Era::Era2 => 18,
+            Era::Era3 => 22,
+            Era::Era4 => 28,
+            Era::Era5 => 40,
+            Era::Era6 => 50,
+        }
     };
     if let Some(f) = focus {
         grant_experiential_tech_progress(world, town_id, f, base_pts.min(era_cap) as u16);
     }
 
-    // Experiential discovery bonuses driven by real town activity (subtle so 6-Era pacing holds!)
-    if has_ocean || has_fishing {
+    // Event-driven breakthroughs driven by real town experience:
+    // 1. Voyages (active ships or ocean/fishing activity)
+    let has_active_ship = world
+        .ships
+        .iter()
+        .any(|s| s.owner_town == Some(town_id) && s.hull > 0);
+    if has_active_ship {
+        let _ = trigger_voyage_breakthrough(world, town_id);
+    } else if has_ocean || has_fishing {
+        let naval_bonus = 4 + crate::culture_faith::tradition_naval_research_bonus(world, town_id);
         for mt in [
             TechId::Sailing,
             TechId::Shipbuilding,
@@ -495,69 +959,49 @@ fn advance_town_research(world: &mut SimWorld, town_id: TownId) {
             TechId::GrandCanals,
         ] {
             if mt.era() <= era && !known_techs.contains(&mt) {
-                grant_experiential_tech_progress(world, town_id, mt, 4);
+                grant_experiential_tech_progress(world, town_id, mt, naval_bonus);
                 break;
             }
         }
     }
 
+    // 2. Combat reverse-engineering against warring enemy realms
     let top_realm = crate::titles::top_liege(world, barony_id);
-    let at_war = world.active_wars.iter().any(|w| w.involves(top_realm));
-    if at_war || under_siege {
-        for wt in [
-            TechId::Palisades,
-            TechId::Metallurgy,
-            TechId::Masonry,
-            TechId::Siegecraft,
-            TechId::FeudalHeraldry,
-            TechId::SteelArms,
-            TechId::Blackpowder,
-            TechId::PikeAndShot,
-            TechId::StarFortifications,
-            TechId::FieldArtillery,
-            TechId::StandingRegiments,
-        ] {
-            if wt.era() <= era && !known_techs.contains(&wt) {
-                grant_experiential_tech_progress(world, town_id, wt, 5);
-                break;
-            }
+    let enemy_realm = world.active_wars.iter().find_map(|w| {
+        if w.attackers.contains(&top_realm) || w.allies_atk.contains(&top_realm) {
+            w.defenders.first().copied()
+        } else if w.defenders.contains(&top_realm) || w.allies_def.contains(&top_realm) {
+            w.attackers.first().copied()
+        } else {
+            None
         }
+    });
+    if enemy_realm.is_some() || under_siege {
+        let enemy_cap = enemy_realm.and_then(|er| crate::titles::realm_capital_town(world, er));
+        let _ = trigger_combat_breakthrough(world, town_id, enemy_cap);
     }
 
+    // 3. Trade breakthroughs (scaled by CharteredCompanies)
     if trade_trips > 0 {
-        for tt in [
-            TechId::Pottery,
-            TechId::Writing,
-            TechId::Coinage,
-            TechId::Mathematics,
-            TechId::GuildCharters,
-            TechId::BankingCredit,
-            TechId::CharteredCompanies,
-            TechId::Broadsheets,
-        ] {
-            if tt.era() <= era && !known_techs.contains(&tt) {
-                grant_experiential_tech_progress(world, town_id, tt, 4);
-                break;
-            }
-        }
+        let _ = trigger_trade_breakthrough(world, town_id);
     }
 
+    // 4. Plague treatment breakthroughs
     if plague_active {
-        for pt in [TechId::Herbalism, TechId::Quarantine, TechId::PublicHospitals] {
-            if pt.era() <= era && !known_techs.contains(&pt) {
-                grant_experiential_tech_progress(world, town_id, pt, 7);
-                break;
-            }
-        }
+        let _ = trigger_plague_breakthrough(world, town_id);
+    }
+
+    // 5. Drought / famine farming breakthroughs
+    if food_stock < 18 {
+        let _ = trigger_drought_farming_breakthrough(world, town_id);
     }
 
     // Practical Era II stoneworking & masonry momentum for growing/walled/quarrying towns
-    // so thriving towns unlock Masonry & raise Stone Walls cleanly around Year 45-58.
     if era >= Era::Era2 && !known_techs.contains(&TechId::Masonry) {
         let masonry_practice = world.town(town_id).is_some_and(|tw| {
             tw.residents.len() >= 16
                 || tw.wall_tier >= 1
-                || tw.stockpiles[crate::types::GoodKind::Stone as usize] >= 40
+                || tw.stockpiles[GoodKind::Stone as usize] >= 40
         });
         if masonry_practice {
             grant_experiential_tech_progress(world, town_id, TechId::Masonry, 8);
@@ -565,80 +1009,391 @@ fn advance_town_research(world: &mut SimWorld, town_id: TownId) {
     }
 }
 
+/// Applies tangible seasonal civic effects for unlocked late-era technologies
+/// (`LegalCodes`, `StandingRegiments`, `CharteredCompanies`, `Broadsheets`, `EnlightenmentThought`).
+fn apply_late_era_civic_tech_effects(world: &mut SimWorld, town_id: TownId) {
+    let Some((known, barony_id, residents)) = world
+        .town(town_id)
+        .map(|t| (t.known_techs.clone(), t.barony_title, t.residents.clone()))
+    else {
+        return;
+    };
+
+    if known.contains(&TechId::LegalCodes) {
+        let red = tech_legal_codes_unrest_reduction(world, town_id);
+        if let Some(t) = world.town_mut(town_id) {
+            t.unrest = t.unrest.saturating_sub(red.min(1));
+        }
+        let top = crate::titles::top_liege(world, barony_id);
+        if world.clock.season == Season::Spring
+            && world
+                .title(top)
+                .is_some_and(|ti| ti.capital_town == Some(town_id) && ti.legitimacy < 90)
+        {
+            if let Some(ti) = world.title_mut(top) {
+                ti.legitimacy = ti.legitimacy.saturating_add(1).min(100);
+            }
+        }
+    }
+
+    if known.contains(&TechId::StandingRegiments) {
+        if let Some(t) = world.town_mut(town_id) {
+            let floor = (t.residents.len() as u16 / 2).clamp(8, 30);
+            if t.garrison_strength < floor {
+                t.garrison_strength = t.garrison_strength.saturating_add(2).min(floor);
+            }
+        }
+    }
+
+    if known.contains(&TechId::EnlightenmentThought) && world.clock.season == Season::Spring {
+        for pid in residents.into_iter().take(6) {
+            if let Some(p) = world.person_mut(pid) {
+                if p.alive
+                    && matches!(
+                        p.role,
+                        SocialRole::Burgher {
+                            craft: CraftKind::Scholar,
+                            ..
+                        }
+                    )
+                    && p.skills.scholarship < 95
+                {
+                    p.skills.scholarship = p.skills.scholarship.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+/// Divergent contextual technology prioritization replacing any static conveyor belt.
+/// Weights every eligible technology by local geography, way of life, government, traditions,
+/// economy, and current crises so coastal, warring, market, and monastic towns genuinely diverge.
+pub fn score_tech_for_town(world: &SimWorld, town_id: TownId, tech: TechId) -> i32 {
+    let Some(tw) = world.town(town_id) else {
+        return 0;
+    };
+    let mut score: i32 = (6 - tech.era() as i32) * 10;
+    if let Some(&prog) = tw.tech_progress.get(&tech) {
+        score += (prog as i32 / 25).min(24);
+    }
+
+    let top_realm = crate::titles::top_liege(world, tw.barony_title);
+    let at_war = world.active_wars.iter().any(|w| w.involves(top_realm)) || tw.under_siege.is_some();
+    let gov = world
+        .title(top_realm)
+        .map(|ti| ti.government)
+        .unwrap_or(GovernmentForm::TribalChiefdom);
+    let has_market = tw.buildings.iter().any(|bid| {
+        world
+            .buildings
+            .get(bid.index())
+            .is_some_and(|b| b.kind == BuildingKind::Market && b.condition > 0)
+    });
+    let has_temple = tw.buildings.iter().any(|bid| {
+        world
+            .buildings
+            .get(bid.index())
+            .is_some_and(|b| b.kind == BuildingKind::Temple && b.condition > 0)
+    });
+
+    let is_coastal = tw.has_ocean_access
+        || tw.dock_tier > 0
+        || tw.way_of_life == WayOfLife::MaritimeMerchantRepublic
+        || gov == GovernmentForm::MaritimeRepublic
+        || crate::culture_faith::town_has_tradition(world, town_id, CulturalTradition::MaritimeBanking);
+
+    let is_martial = at_war
+        || tw.way_of_life == WayOfLife::FeudalKingdom
+        || tw.way_of_life == WayOfLife::HighlandClan
+        || gov == GovernmentForm::FeudalMonarchy
+        || gov == GovernmentForm::HighlandClan
+        || crate::culture_faith::town_has_tradition(world, town_id, CulturalTradition::FeudalLevies)
+        || crate::culture_faith::town_has_tradition(world, town_id, CulturalTradition::HighlandRaiding)
+        || crate::culture_faith::town_has_tradition(world, town_id, CulturalTradition::SteppeHorsemanship);
+
+    let is_mercantile = has_market
+        || tw.trade_trips_this_year > 0
+        || tw.way_of_life == WayOfLife::FreeCharteredCity
+        || gov == GovernmentForm::FreeCharteredCity
+        || crate::culture_faith::town_has_tradition(world, town_id, CulturalTradition::CharteredGuilds)
+        || crate::culture_faith::town_has_tradition(world, town_id, CulturalTradition::MasterSmithcraft);
+
+    let is_monastic = gov == GovernmentForm::Theocracy
+        || tw.way_of_life == WayOfLife::SacredCity
+        || tw.founding_origin == FoundingOrigin::MonasticShrine
+        || has_temple
+        || crate::culture_faith::town_has_tradition(world, town_id, CulturalTradition::SacredLiturgies)
+        || crate::culture_faith::town_has_tradition(world, town_id, CulturalTradition::ScholarlyChronicles)
+        || crate::culture_faith::town_has_doctrine(world, town_id, Doctrine::MonasticScholars);
+
+    match tech {
+        // Naval & Maritime Banking cluster
+        TechId::Sailing
+        | TechId::Shipbuilding
+        | TechId::OceanNavigation
+        | TechId::Galleons
+        | TechId::ClinkerLongships
+        | TechId::LettersOfMarque => {
+            if is_coastal {
+                score += 46;
+            } else {
+                score -= 65;
+            }
+        }
+        TechId::Cartography | TechId::GrandCanals | TechId::CanalLocksAndDikes => {
+            if is_coastal {
+                score += 36;
+            }
+            if is_mercantile {
+                score += 14;
+            }
+        }
+        // Military & Masonry cluster
+        TechId::Palisades
+        | TechId::Masonry
+        | TechId::Metallurgy
+        | TechId::Siegecraft
+        | TechId::FeudalHeraldry
+        | TechId::SteelArms
+        | TechId::Blackpowder
+        | TechId::PikeAndShot
+        | TechId::StarFortifications
+        | TechId::StarFortresses
+        | TechId::FieldArtillery
+        | TechId::StandingRegiments
+        | TechId::StirrupsAndCompositeBows => {
+            if is_martial {
+                score += 40;
+            }
+            if at_war {
+                score += 22;
+            }
+            if matches!(tech, TechId::Metallurgy | TechId::SteelArms)
+                && crate::culture_faith::town_has_tradition(
+                    world,
+                    town_id,
+                    CulturalTradition::MasterSmithcraft,
+                )
+            {
+                score += 18;
+            }
+            if tech == TechId::StirrupsAndCompositeBows
+                && crate::culture_faith::town_has_tradition(
+                    world,
+                    town_id,
+                    CulturalTradition::SteppeHorsemanship,
+                )
+            {
+                score += 26;
+            }
+        }
+        // Market, Craft, Coinage, Industry & Printing cluster
+        TechId::Pottery
+        | TechId::Carpentry
+        | TechId::Coinage
+        | TechId::Mathematics
+        | TechId::GuildCharters
+        | TechId::BankingCredit
+        | TechId::DoubleEntryBookkeeping
+        | TechId::PrintingLore
+        | TechId::Engineering
+        | TechId::CharteredCompanies
+        | TechId::Broadsheets
+        | TechId::PublicPamphlets
+        | TechId::Parliamentarism
+        | TechId::Constitutionalism
+        | TechId::DeepShaftMining
+        | TechId::CharcoalCoppicing
+        | TechId::SaltPreservation
+        | TechId::Manufactories => {
+            if is_mercantile {
+                score += 40;
+            }
+            if is_coastal
+                && matches!(
+                    tech,
+                    TechId::BankingCredit
+                        | TechId::CharteredCompanies
+                        | TechId::Coinage
+                        | TechId::SaltPreservation
+                        | TechId::DoubleEntryBookkeeping
+                )
+            {
+                score += 22;
+            }
+        }
+        // Monastic, Writing, Statecraft, Medicine & Universities cluster
+        TechId::Writing
+        | TechId::Herbalism
+        | TechId::LegalCodes
+        | TechId::Quarantine
+        | TechId::QuarantineLazarettos
+        | TechId::GrandArchitecture
+        | TechId::Universities
+        | TechId::PublicHospitals
+        | TechId::EnlightenmentThought
+        | TechId::RoyalPostalRelays
+        | TechId::DiplomaticCiphers => {
+            if is_monastic {
+                score += 42;
+            }
+            if tw.plague_id.is_some()
+                && matches!(
+                    tech,
+                    TechId::Herbalism
+                        | TechId::Quarantine
+                        | TechId::QuarantineLazarettos
+                        | TechId::PublicHospitals
+                )
+            {
+                score += 38;
+            }
+        }
+        // Agrarian survival cluster
+        TechId::Agriculture
+        | TechId::AnimalHusbandry
+        | TechId::CropRotation
+        | TechId::Milling
+        | TechId::TerraceFarming => {
+            if tw.stockpiles[GoodKind::Grain as usize]
+                .saturating_add(tw.stockpiles[GoodKind::Bread as usize])
+                .saturating_add(tw.stockpiles[GoodKind::Fish as usize])
+                < 35
+                || tw.era == Era::Era1
+            {
+                score += 34;
+            }
+            if gov == GovernmentForm::PeasantCommune || tw.way_of_life == WayOfLife::FrontierFolk {
+                score += 20;
+            }
+        }
+    }
+
+    // Small deterministic per-town tie-breaker so similar towns still branch organically
+    let jitter = ((town_id.0.wrapping_mul(31) ^ (tech as u32).wrapping_mul(17)) % 7) as i32;
+    score + jitter
+}
+
 fn pick_next_research_focus(
     world: &SimWorld,
     town_id: TownId,
     era: Era,
-    known: &std::collections::BTreeSet<TechId>,
-    has_ocean: bool,
+    known: &BTreeSet<TechId>,
+    _has_ocean: bool,
 ) -> Option<TechId> {
-    let priority_order = [
-        TechId::Agriculture,
-        TechId::Carpentry,
-        TechId::Sailing,
-        TechId::Palisades,
-        TechId::Pottery,
-        TechId::AnimalHusbandry,
-        TechId::Herbalism,
-        TechId::Masonry,
-        TechId::Metallurgy,
-        TechId::Writing,
-        TechId::Shipbuilding,
-        TechId::CropRotation,
-        TechId::Milling,
-        TechId::LegalCodes,
-        TechId::Mathematics,
-        TechId::Coinage,
-        TechId::Cartography,
-        TechId::GuildCharters,
-        TechId::FeudalHeraldry,
-        TechId::Siegecraft,
-        TechId::Quarantine,
-        TechId::SteelArms,
-        TechId::Engineering,
-        TechId::OceanNavigation,
-        TechId::GrandArchitecture,
-        TechId::BankingCredit,
-        TechId::PrintingLore,
-        TechId::Blackpowder,
-        TechId::PikeAndShot,
-        TechId::Universities,
-        TechId::Galleons,
-        TechId::StarFortifications,
-        TechId::CharteredCompanies,
-        TechId::Parliamentarism,
-        TechId::FieldArtillery,
-        TechId::StandingRegiments,
-        TechId::PublicHospitals,
-        TechId::Broadsheets,
-        TechId::GrandCanals,
-        TechId::Constitutionalism,
-        TechId::EnlightenmentThought,
-    ];
-    for tech in priority_order {
-        if tech.era() > era || known.contains(&tech) {
-            continue;
-        }
-        if !has_ocean
-            && matches!(
-                tech,
-                TechId::Sailing | TechId::Shipbuilding | TechId::OceanNavigation | TechId::Galleons
-            )
-            && world.town(town_id).is_some_and(|t| t.known_techs.len() < 16)
-        {
-            continue;
-        }
-        return Some(tech);
-    }
+    let exposure_map = world
+        .town(town_id)
+        .map(|t| t.tech_exposure.clone())
+        .unwrap_or_default();
+    let dormant = world
+        .town(town_id)
+        .map(|t| t.dormant_techs.clone())
+        .unwrap_or_default();
     TechId::ALL
         .into_iter()
-        .find(|t| t.era() <= era && !known.contains(t))
+        .filter(|&t| {
+            t.era() <= era
+                && !known.contains(&t)
+                && (town_satisfies_origin_gate(world, town_id, t.origin_gate())
+                    || exposure_map.get(&t).copied().unwrap_or(0) >= 40
+                    || dormant.contains(&t))
+        })
+        .max_by_key(|&t| (score_tech_for_town(world, town_id, t), std::cmp::Reverse(t)))
 }
 
-/// Physical trade-route & `+50%` intra-realm technology diffusion strictly gated by `can_towns_interact`.
-/// Bounded per receiving town per season (taking the strongest single contact per tech, max 1 diffused
-/// tech/season) so large empires diffuse smoothly without instant Era VI snowballing!
-fn diffuse_techs_between_towns(world: &mut SimWorld, town_ids: &[TownId]) {
+/// Physical carrier technology diffusion: active Caravans and Trade Ships physically transport
+/// ideas, tools, and broadsheets between their origin and destination towns!
+fn diffuse_techs_via_carriers(world: &mut SimWorld, _town_ids: &[TownId]) {
+    let mut grants: Vec<(TownId, TechId, u16)> = Vec::new();
+    let mut touched_dests: BTreeSet<TownId> = BTreeSet::new();
+
+    // 1. Active land Caravans carry tech between origin_town <-> target_town
+    let caravan_pairs: Vec<(TownId, TownId)> = world
+        .caravans
+        .iter()
+        .map(|c| (c.origin_town, c.target_town))
+        .collect();
+    for (a, b) in caravan_pairs {
+        for (src, dst) in [(a, b), (b, a)] {
+            if touched_dests.contains(&dst) {
+                continue;
+            }
+            if let Some((tech, pts)) = compute_carrier_transfer(world, src, dst, 12) {
+                grants.push((dst, tech, pts));
+                touched_dests.insert(dst);
+            }
+        }
+    }
+
+    // 2. Active Cogs / Ships carry tech between owner_town <-> target_town
+    let ship_pairs: Vec<(TownId, TownId)> = world
+        .ships
+        .iter()
+        .filter_map(|s| {
+            if s.hull == 0 {
+                return None;
+            }
+            Some((s.owner_town?, s.target_town?))
+        })
+        .collect();
+    for (a, b) in ship_pairs {
+        for (src, dst) in [(a, b), (b, a)] {
+            if touched_dests.contains(&dst) {
+                continue;
+            }
+            if let Some((tech, pts)) = compute_carrier_transfer(world, src, dst, 14) {
+                grants.push((dst, tech, pts));
+                touched_dests.insert(dst);
+            }
+        }
+    }
+
+    for (tid, tech, pts) in grants {
+        grant_experiential_tech_progress(world, tid, tech, pts);
+    }
+}
+
+fn compute_carrier_transfer(
+    world: &SimWorld,
+    src: TownId,
+    dst: TownId,
+    base_rate: u16,
+) -> Option<(TechId, u16)> {
+    if src == dst {
+        return None;
+    }
+    let (st, dt) = (world.town(src)?, world.town(dst)?);
+    if !st.alive || !dt.alive {
+        return None;
+    }
+    let tech = st
+        .known_techs
+        .iter()
+        .copied()
+        .find(|t| t.era() <= dt.era && !dt.known_techs.contains(t))?;
+
+    let mut rate = base_rate as u32;
+    if crate::titles::top_liege(world, st.barony_title)
+        == crate::titles::top_liege(world, dt.barony_title)
+    {
+        rate = (rate * 150) / 100;
+    }
+    if st.known_techs.contains(&TechId::PrintingLore) {
+        rate = (rate * 125) / 100;
+    }
+    rate = (rate * tech_broadsheets_diffusion_pct(world, src)) / 100;
+    if st.known_techs.contains(&TechId::CharteredCompanies) {
+        rate = (rate * 115) / 100;
+    }
+    if dt.known_techs.contains(&TechId::Writing) {
+        rate += 3;
+    }
+    Some((tech, rate.min(28) as u16))
+}
+
+/// Dramatically scaled-down ambient seasonal diffusion (1-3 pts/season; max 4 intra-realm)
+/// so real technology spread relies on physical carriers (caravans, cogs, traveling scholars, refugees).
+fn diffuse_techs_ambient_trickle(world: &mut SimWorld, town_ids: &[TownId]) {
     let mut grants: Vec<(TownId, TechId, u16)> = Vec::new();
 
     for &tid in town_ids {
@@ -676,34 +1431,15 @@ fn diffuse_techs_between_towns(world: &mut SimWorld, town_ids: &[TownId]) {
                 continue;
             }
 
-            let mut rate: u16 = if is_trade_partner { 12 } else { 8 };
+            // Minimal ambient trickle: 2 pts trade partner / 1 pt same-realm, +50% intra-realm, capped at 4!
+            let mut rate: u16 = if is_trade_partner { 2 } else { 1 };
             if same_realm {
-                rate = (rate * 150) / 100; // Explicit +50% intra-realm tech diffusion!
-            }
-            if ob.known_techs.contains(&TechId::PrintingLore) {
-                rate = (rate * 125) / 100;
+                rate = ((rate * 150) / 100).max(2);
             }
             if ob.known_techs.contains(&TechId::Broadsheets) {
-                rate = (rate * 120) / 100;
+                rate = rate.saturating_add(1);
             }
-            if ob.known_techs.contains(&TechId::Universities) {
-                rate = (rate * 115) / 100;
-            }
-            if known_a.contains(&TechId::Writing) {
-                rate = rate.saturating_add(3);
-            }
-            let dest_has_library = world.town(tid).is_some_and(|t| {
-                t.buildings.iter().any(|bid| {
-                    world
-                        .buildings
-                        .get(bid.index())
-                        .is_some_and(|b| b.kind == BuildingKind::Library && b.condition > 0)
-                })
-            });
-            if !dest_has_library && era >= Era::Era2 {
-                rate = ((rate * 65) / 100).max(3); // Losing or lacking a Library slows regional lore diffusion!
-            }
-            rate = rate.min(26);
+            rate = rate.min(4);
 
             for &tech in &ob.known_techs {
                 if tech.era() <= era && !known_a.contains(&tech) {
@@ -721,6 +1457,106 @@ fn diffuse_techs_between_towns(world: &mut SimWorld, town_ids: &[TownId]) {
 
     for (tid, tech, pts) in grants {
         grant_experiential_tech_progress(world, tid, tech, pts);
+    }
+}
+
+/// Dispatches physical Traveling Scholars from Libraries and Monasteries carrying real
+/// technology manuscripts (`economy_ledger.scholar_manuscripts`) to allied or trading towns.
+fn dispatch_traveling_scholars(world: &mut SimWorld, town_ids: &[TownId]) {
+    if world.economy_ledger.scholar_manuscripts.len() >= 6 {
+        return;
+    }
+    let mut dispatched = 0usize;
+    for &src_id in town_ids {
+        if dispatched >= 2 || world.economy_ledger.scholar_manuscripts.len() >= 6 {
+            break;
+        }
+        let Some((src_lm, src_known, known_towns, has_lib_or_monastery, residents)) =
+            world.town(src_id).map(|t| {
+                let has_lib = t.buildings.iter().any(|bid| {
+                    world
+                        .buildings
+                        .get(bid.index())
+                        .is_some_and(|b| b.kind == BuildingKind::Library && b.condition > 0)
+                });
+                let is_mon = t.founding_origin == FoundingOrigin::MonasticShrine;
+                (
+                    t.landmass_id,
+                    t.known_techs.clone(),
+                    t.known_towns.clone(),
+                    has_lib || is_mon,
+                    t.residents.clone(),
+                )
+            })
+        else {
+            continue;
+        };
+        if !has_lib_or_monastery || !world.rng.chance_pct(24) {
+            continue;
+        }
+
+        // Find a reachable destination town lacking a tech we know
+        let dest_pick = known_towns.iter().copied().find_map(|dst_id| {
+            if dst_id == src_id
+                || !crate::diplomacy::can_towns_interact(world, src_id, dst_id, true, false)
+            {
+                return None;
+            }
+            let dt = world.town(dst_id)?;
+            if !dt.alive
+                || dt.under_siege.is_some()
+                || dt.gates_quarantined
+                || (src_lm != 0 && dt.landmass_id != 0 && dt.landmass_id != src_lm)
+            {
+                return None;
+            }
+            let tech = src_known
+                .iter()
+                .copied()
+                .find(|t| t.era() <= dt.era && !dt.known_techs.contains(t))?;
+            Some((dst_id, dt.center, tech))
+        });
+        let Some((dst_id, dst_center, tech)) = dest_pick else {
+            continue;
+        };
+
+        // Pick a living Scholar or Monastic Clergy in `src_id`
+        let scholar = residents.into_iter().find(|&pid| {
+            Some(pid) != world.inhabited_person
+                && !crate::titles::is_sitting_ruler(world, pid)
+                && !world.economy_ledger.scholar_manuscripts.contains_key(&pid)
+                && world.person(pid).is_some_and(|p| {
+                    p.alive
+                        && (18..=65).contains(&p.age)
+                        && !p.occupation_locked
+                        && matches!(p.activity, ActivityMode::InTown { .. })
+                        && (matches!(
+                            p.role,
+                            SocialRole::Burgher {
+                                craft: CraftKind::Scholar,
+                                ..
+                            } | SocialRole::Clergy { .. }
+                        ) || p.skills.scholarship >= 55)
+                })
+        });
+        let Some(scholar_id) = scholar else {
+            continue;
+        };
+
+        if crate::travel::start_field_mission(
+            world,
+            scholar_id,
+            FieldMissionKind::DiplomaticEnvoy,
+            src_id,
+            dst_center,
+            None,
+        ) {
+            world
+                .economy_ledger
+                .scholar_manuscripts
+                .insert(scholar_id, (tech, dst_id));
+            dispatched += 1;
+        }
     }
 }
 
@@ -799,305 +1635,4 @@ fn log_tech_discovery(world: &mut SimWorld, town_id: TownId, tech: TechId) {
     );
 }
 
-// ============================================================================
-// 4 Internal Town Power Blocs & 5 Ways of Life (Strict Year-20 / Era-II Gate!)
-// ============================================================================
-
-fn update_power_blocs_and_way_of_life(world: &mut SimWorld, town_id: TownId) {
-    let Some((
-        pop,
-        era,
-        barony_id,
-        center,
-        estate_bp,
-        wall_tier,
-        dock_tier,
-        trade_trips,
-        has_ocean,
-        faith_id,
-        relics_len,
-        way_of_life,
-        cur_blocs,
-        bloc_dom_years,
-        known_techs,
-        buildings,
-        residents,
-    )) = world.town(town_id).map(|t| {
-        (
-            t.residents.len(),
-            t.era,
-            t.barony_title,
-            t.center,
-            t.estate_share_bp,
-            t.wall_tier,
-            t.dock_tier,
-            t.trade_trips_this_year,
-            t.has_ocean_access,
-            t.faith_id,
-            t.relics.len(),
-            t.way_of_life,
-            t.power_blocs,
-            t.bloc_dominance_years,
-            t.known_techs.clone(),
-            t.buildings.clone(),
-            t.residents.clone(),
-        )
-    })
-    else {
-        return;
-    };
-
-    let mut noble_cnt = 0u32;
-    let mut burgher_cnt = 0u32;
-    let mut clergy_cnt = 0u32;
-    let mut commoner_cnt = 0u32;
-    for pid in &residents {
-        if let Some(p) = world.person(*pid) {
-            if !p.alive {
-                continue;
-            }
-            match p.role {
-                SocialRole::Ruler { .. } | SocialRole::LandedNoble { .. } => noble_cnt += 1,
-                SocialRole::Burgher { .. } => burgher_cnt += 1,
-                SocialRole::Clergy { .. } => clergy_cnt += 1,
-                SocialRole::Commoner { .. } => commoner_cnt += 1,
-                _ => {}
-            }
-        }
-    }
-
-    let mut townhall_tier = 0u32;
-    let mut temple_tier = 0u32;
-    let mut has_market = false;
-    let mut pastures = 0u32;
-    let mut farms = 0u32;
-    for bid in &buildings {
-        if let Some(b) = world.buildings.get(bid.index()) {
-            match b.kind {
-                BuildingKind::TownHall => townhall_tier = b.tier as u32,
-                BuildingKind::Temple => temple_tier = b.tier as u32,
-                BuildingKind::Market => has_market = true,
-                BuildingKind::Pasture => pastures += 1,
-                BuildingKind::FarmPlot => farms += 1,
-                _ => {}
-            }
-        }
-    }
-
-    let guild_chapters = world
-        .guilds
-        .iter()
-        .filter(|g| g.chapters.contains(&town_id))
-        .count() as u32;
-    let is_holy_site = world
-        .faiths
-        .iter()
-        .any(|f| f.holy_site_town == Some(town_id));
-    let top_realm = crate::titles::top_liege(world, barony_id);
-    let at_war = world.active_wars.iter().any(|w| w.involves(top_realm));
-    let terrain = world.tile(center.0, center.1).terrain;
-    let is_highland_or_steppe = matches!(
-        terrain,
-        TerrainKind::Hills | TerrainKind::Tundra | TerrainKind::Steppe | TerrainKind::MountainPass
-    );
-
-    let w_nobility = 12
-        + noble_cnt * 7
-        + (estate_bp as u32) / 280
-        + (wall_tier as u32) * 14
-        + if at_war { 12 } else { 0 }
-        + if townhall_tier >= 2 { 12 } else { 0 };
-
-    let w_burghers = 10
-        + burgher_cnt * 7
-        + (dock_tier as u32) * 18
-        + if has_market { 22 } else { 0 }
-        + (trade_trips.min(10) as u32) * 3
-        + guild_chapters * 14
-        + if known_techs.contains(&TechId::GuildCharters) { 10 } else { 0 };
-
-    let w_clergy = 4
-        + clergy_cnt * 10
-        + temple_tier * 10
-        + (relics_len as u32) * 8
-        + if is_holy_site { 24 } else { 0 }
-        + if faith_id.is_some() { 6 } else { 0 };
-
-    let w_folk = 20
-        + commoner_cnt * 3
-        + pastures * 9
-        + farms * 5
-        + if is_highland_or_steppe { 22 } else { 0 }
-        + ((10_000u32.saturating_sub(estate_bp as u32)) / 360);
-
-    let total_w = (w_nobility + w_burghers + w_clergy + w_folk).max(1);
-    let t_nob = ((w_nobility * 100) / total_w) as u8;
-    let t_bur = ((w_burghers * 100) / total_w) as u8;
-    let t_clr = ((w_clergy * 100) / total_w) as u8;
-    let t_flk = 100u8.saturating_sub(t_nob.saturating_add(t_bur).saturating_add(t_clr));
-
-    let blend = |cur: u8, target: u8| -> u8 {
-        ((cur as u16 * 3 + target as u16) / 4) as u8
-    };
-    let mut next_blocs = PowerBlocs {
-        nobility: blend(cur_blocs.nobility, t_nob),
-        burghers: blend(cur_blocs.burghers, t_bur),
-        clergy: blend(cur_blocs.clergy, t_clr),
-        folk: blend(cur_blocs.folk, t_flk),
-    };
-    next_blocs.normalize();
-
-    if let Some(t) = world.town_mut(town_id) {
-        t.power_blocs = next_blocs;
-    }
-
-    // HARD GATE: ZERO settled Ways of Life before Year 20 (`early_archetypes_before_y20 == 0`)!
-    if world.clock.year < 20 || (era < Era::Era2 && pop < 18) {
-        return;
-    }
-
-    let candidate = pick_way_of_life_from_blocs(
-        next_blocs,
-        has_ocean,
-        dock_tier,
-        has_market,
-        known_techs.contains(&TechId::GuildCharters),
-        faith_id.is_some(),
-        temple_tier,
-        is_holy_site,
-        is_highland_or_steppe,
-        wall_tier,
-        townhall_tier,
-    );
-
-    if candidate == WayOfLife::FrontierFolk || candidate == way_of_life {
-        if let Some(t) = world.town_mut(town_id) {
-            t.bloc_dominance_years = 0;
-        }
-        return;
-    }
-
-    if candidate == WayOfLife::SacredCity {
-        let living = world.living_town_count().max(1);
-        let sacred_now = world
-            .towns
-            .iter()
-            .filter(|t| t.alive && t.way_of_life == WayOfLife::SacredCity)
-            .count();
-        if (sacred_now + 1) * 100 > living * 40 {
-            return;
-        }
-    }
-
-    let should_transform = if way_of_life == WayOfLife::FrontierFolk {
-        true
-    } else {
-        let next_dom = bloc_dom_years.saturating_add(1);
-        if let Some(t) = world.town_mut(town_id) {
-            t.bloc_dominance_years = next_dom;
-        }
-        next_dom >= 6
-    };
-
-    if !should_transform {
-        return;
-    }
-
-    let year = world.clock.year;
-    let tname = world
-        .town(town_id)
-        .map(|t| t.name.clone())
-        .unwrap_or_else(|| "A town".to_string());
-    if let Some(t) = world.town_mut(town_id) {
-        t.way_of_life = candidate;
-        t.way_of_life_adopted_year = Some(year);
-        t.bloc_dominance_years = 0;
-    }
-
-    let new_gov = match candidate {
-        WayOfLife::MaritimeMerchantRepublic => GovernmentForm::MaritimeRepublic,
-        WayOfLife::FreeCharteredCity => GovernmentForm::FreeCharteredCity,
-        WayOfLife::SacredCity => GovernmentForm::Theocracy,
-        WayOfLife::HighlandClan => GovernmentForm::HighlandClan,
-        WayOfLife::FeudalKingdom => GovernmentForm::FeudalMonarchy,
-        WayOfLife::FrontierFolk => GovernmentForm::TribalChiefdom,
-    };
-    if let Some(bt) = world.title_mut(barony_id) {
-        bt.government = new_gov;
-    }
-    let top_is_capital_here = world
-        .title(top_realm)
-        .is_some_and(|ti| ti.capital_town == Some(town_id));
-    if top_is_capital_here {
-        if let Some(top_t) = world.title_mut(top_realm) {
-            top_t.government = new_gov;
-        }
-    }
-
-    crate::chronicle::log_chronicle(
-        world,
-        ChronicleCategory::Politics,
-        true,
-        format!("{} embraced the {} way of life", tname, candidate.label()),
-        format!(
-            "Shifting civic power blocs ({}% Nobility, {}% Burghers, {}% Clergy, {}% Folk) reshaped governance in {}.",
-            next_blocs.nobility, next_blocs.burghers, next_blocs.clergy, next_blocs.folk, tname
-        ),
-        Some(town_id),
-        Some(center),
-        Vec::new(),
-        None,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pick_way_of_life_from_blocs(
-    b: PowerBlocs,
-    has_ocean: bool,
-    dock_tier: u8,
-    has_market: bool,
-    has_guild_charters: bool,
-    has_faith: bool,
-    temple_tier: u32,
-    is_holy_site: bool,
-    is_highland_or_steppe: bool,
-    wall_tier: u8,
-    townhall_tier: u32,
-) -> WayOfLife {
-    if b.burghers >= b.nobility && b.burghers >= b.clergy && b.burghers >= 32 {
-        if has_ocean && dock_tier >= 1 {
-            return WayOfLife::MaritimeMerchantRepublic;
-        }
-        if has_market || has_guild_charters {
-            return WayOfLife::FreeCharteredCity;
-        }
-    }
-    if has_faith
-        && (temple_tier >= 2 || is_holy_site)
-        && b.clergy >= 38
-        && b.clergy > b.nobility
-        && b.clergy > b.burghers
-        && b.clergy > b.folk
-    {
-        return WayOfLife::SacredCity;
-    }
-    if b.nobility >= b.burghers && b.nobility >= 30 && (wall_tier >= 1 || townhall_tier >= 2) {
-        return WayOfLife::FeudalKingdom;
-    }
-    if is_highland_or_steppe && b.folk >= 34 {
-        return WayOfLife::HighlandClan;
-    }
-    if has_ocean && dock_tier >= 1 && b.burghers >= 26 {
-        return WayOfLife::MaritimeMerchantRepublic;
-    }
-    if has_market || has_guild_charters {
-        return WayOfLife::FreeCharteredCity;
-    }
-    if wall_tier >= 1 || townhall_tier >= 2 {
-        return WayOfLife::FeudalKingdom;
-    }
-    if is_highland_or_steppe {
-        return WayOfLife::HighlandClan;
-    }
-    WayOfLife::FrontierFolk
-}
+// Note: Power Blocs, Ways of Life, and Government shifts are exclusively owned by `politics.rs`.

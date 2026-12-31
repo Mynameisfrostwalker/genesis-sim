@@ -184,8 +184,39 @@ pub fn step_season_mystic(world: &mut SimWorld) {
     maybe_dispatch_ai_delve(world);
 }
 
+/// Deterministic Era-lock seal (1..=4) for each `SiteKind` so the 16 unique Mythic Artifacts
+/// are paced across the centuries rather than farmed in the first 80 years.
+pub fn default_vault_era_for_site(kind: SiteKind) -> u8 {
+    match kind {
+        SiteKind::FallenStar | SiteKind::HollowOak | SiteKind::SunlessBarrow => 1,
+        SiteKind::OraclesSpring | SiteKind::ObsidianForge | SiteKind::CrownOfStones => 2,
+        SiteKind::SunkenVault | SiteKind::MirrorLake | SiteKind::EternalBeacon => 3,
+        SiteKind::LeviathansGraveyard | SiteKind::GlassSpire | SiteKind::WeepingMonolith => 4,
+    }
+}
+
+/// Returns `true` if `owner_id` is a sitting ruler whose capital/home town enshrines Crown Regalia
+/// behind a Keep, Temple, or fortification walls (sharply cutting hot-potato churn).
+fn is_vaulted_crown_regalia(world: &SimWorld, owner_id: PersonId) -> bool {
+    if !crate::titles::is_sitting_ruler(world, owner_id) {
+        return false;
+    }
+    let Some(tid) = world.person(owner_id).map(|p| p.home_town) else {
+        return false;
+    };
+    let has_walls = world.town(tid).is_some_and(|t| t.wall_tier >= 1);
+    let has_sanctum = world.buildings.iter().any(|b| {
+        b.town_id == tid
+            && matches!(
+                b.kind,
+                crate::types::BuildingKind::TownHall | crate::types::BuildingKind::Temple
+            )
+    });
+    has_walls || has_sanctum
+}
+
 /// Annual World Omens, strictly age-gated `Child of Prophecy` (`age <= 20`),
-/// hereditary bloodline inheritance, and Great Cathedral curse-lifting checks.
+/// age-16 destiny arcs, hereditary bloodline inheritance, and weighty hereditary curses.
 pub fn step_year_mystic(world: &mut SimWorld) {
     if !world.rules.mysticism.allows_mythic() {
         return;
@@ -217,8 +248,8 @@ pub fn step_year_mystic(world: &mut SimWorld) {
         }
     }
 
-    // 2. Annual Bloodline effects & Great Cathedral curse lifting.
-    let cursed_people: Vec<(PersonId, TownId)> = world
+    // 2. Weighty Annual Bloodline Curse effects & Great Cathedral curse lifting.
+    let cursed_people: Vec<(PersonId, TownId, u16)> = world
         .people[p_start..]
         .iter()
         .filter_map(|p| {
@@ -228,26 +259,119 @@ pub fn step_year_mystic(world: &mut SimWorld) {
             let bid = p.bloodline?;
             let bl = world.bloodlines.get(bid.index())?;
             if bl.lifted_year.is_none() && bl.kind.is_curse() {
-                Some((p.id, p.home_town))
+                Some((p.id, p.home_town, p.age))
             } else {
                 None
             }
         })
         .collect();
 
-    for (pid, town_id) in cursed_people {
+    for (pid, town_id, age) in cursed_people {
         let has_cathedral = world.town(town_id).is_some_and(|t| {
             t.completed_great_works
                 .contains(&GreatWorkKind::GreatCathedral)
         });
         if has_cathedral && world.rng.chance_pct(35) {
             lift_bloodline_curse(world, pid, "vigil within the Great Cathedral");
-        } else if let Some(p) = world.person_mut(pid) {
-            p.stress = p.stress.saturating_add(3).min(100);
+        } else {
+            if let Some(p) = world.person_mut(pid) {
+                p.stress = p.stress.saturating_add(4).min(100);
+                if age >= 25 {
+                    p.health = p.health.saturating_sub(1).max(15);
+                }
+            }
+            // Pious local ruler holds wary opinion of cursed bloodline bearers
+            if let Some(rid) = world
+                .town(town_id)
+                .and_then(|t| world.title(t.barony_title))
+                .and_then(|ti| ti.holder)
+            {
+                if rid != pid
+                    && world
+                        .person(rid)
+                        .is_some_and(|r| r.mind.zealous_vs_cynical >= 15)
+                {
+                    crate::people::add_opinion_modifier(
+                        world,
+                        rid,
+                        pid,
+                        "Cursed Bloodline".to_string(),
+                        -10,
+                        Some(5),
+                    );
+                }
+            }
         }
     }
 
-    // 3. Rare World Omens naming strictly age-gated Child of Prophecy (`age <= 20`).
+    // 2b. Age-16 Destiny Arcs for living `Child of Prophecy` characters!
+    let coming_of_age_prophets: Vec<PersonId> = world
+        .people[p_start..]
+        .iter()
+        .filter(|p| {
+            p.alive
+                && p.child_of_prophecy
+                && p.age >= 16
+                && !p
+                    .memories
+                    .iter()
+                    .any(|m| m.text.contains("Destiny of Prophecy"))
+        })
+        .map(|p| p.id)
+        .collect();
+    for cid in coming_of_age_prophets {
+        let (home_town, combat, schol, intr) = world
+            .person(cid)
+            .map(|p| (p.home_town, p.skills.combat, p.skills.scholarship, p.skills.intrigue))
+            .unwrap_or((TownId(0), 20, 20, 20));
+        let (arc_title, arc_desc) = if combat >= schol && combat >= intr {
+            if let Some(p) = world.person_mut(cid) {
+                p.skills.combat = p.skills.combat.saturating_add(15).min(100);
+                p.skills.leadership = p.skills.leadership.saturating_add(12).min(100);
+                p.prestige += 50;
+                if p.traits.len() < 3 && !p.traits.contains(&Trait::Brave) {
+                    p.traits.push(Trait::Brave);
+                }
+            }
+            ("Champion of Destiny", "Came of age as a prophesied martial champion.")
+        } else if schol >= intr {
+            if let Some(p) = world.person_mut(cid) {
+                p.skills.scholarship = p.skills.scholarship.saturating_add(15).min(100);
+                p.skills.diplomacy = p.skills.diplomacy.saturating_add(12).min(100);
+                p.prestige += 50;
+            }
+            ("Sage of Prophecy", "Came of age as an illuminated sage of the old omens.")
+        } else {
+            if let Some(p) = world.person_mut(cid) {
+                p.skills.intrigue = p.skills.intrigue.saturating_add(15).min(100);
+                p.skills.diplomacy = p.skills.diplomacy.saturating_add(10).min(100);
+                p.prestige += 50;
+            }
+            ("Shadow of Fate", "Came of age wielding uncanny courtly foresight.")
+        };
+        crate::people::add_memory_dedup(
+            world,
+            cid,
+            format!("destiny_prophecy_{}", cid.0),
+            format!("Destiny of Prophecy: awakened as {}", arc_title),
+            None,
+        );
+        let cname = world.full_name(cid);
+        let tile = world.town(home_town).map(|t| t.center);
+        crate::chronicle::log_chronicle(
+            world,
+            ChronicleCategory::Mystic,
+            true,
+            format!("{} came of age as the {}", cname, arc_title),
+            arc_desc.to_string(),
+            Some(home_town),
+            tile,
+            vec![cid],
+            None,
+        );
+    }
+
+    // 3. Rare World Omens naming strictly age-gated Child of Prophecy (~1/3 of omens, `age <= 20`).
     let has_oracle_spring = world
         .mythic_sites
         .iter()
@@ -288,7 +412,10 @@ fn apply_all_mythic_site_effects(world: &mut SimWorld) {
     let site_count = world.mythic_sites.len();
     for si in 0..site_count {
         let (site_id, kind, tile) = {
-            let s = &world.mythic_sites[si];
+            let s = &mut world.mythic_sites[si];
+            if s.vault_era == 0 {
+                s.vault_era = default_vault_era_for_site(s.kind);
+            }
             (s.id, s.kind, s.tile)
         };
 
@@ -565,12 +692,14 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
             None => continue,
         };
         let home_town = world.person(owner_id).map(|p| p.home_town);
+        let vaulted_regalia = is_vaulted_crown_regalia(world, owner_id);
 
-        // Apply active powers & real trade-offs for all 16 Mythic Artifacts!
+        // Apply active powers, temptation & real trade-offs for all 16 Mythic Artifacts!
         match kind {
             ArtifactKind::StarforgedBlade => {
-                // Draws rival duelists & theft attempts!
-                if world.rng.chance_pct(8) {
+                // Draws rival duelists & theft attempts (sharply reduced when vaulted as Crown Regalia!)
+                let pct = if vaulted_regalia { 2 } else { 7 };
+                if world.rng.chance_pct(pct) {
                     maybe_artifact_covet_duel_or_theft(world, art_id, owner_id, true);
                 }
             }
@@ -578,6 +707,8 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
                 let coping_roll = world.rng.chance_pct(15);
                 if let Some(p) = world.person_mut(owner_id) {
                     p.stress = p.stress.saturating_add(1).min(100); // +4 Stress/yr
+                    // Active temptation: whispers nudge bearer toward deceit
+                    p.mind.honest_vs_deceitful = p.mind.honest_vs_deceitful.saturating_sub(1).max(-100);
                     if p.stress >= 75
                         && p.coping_traits.len() < 2
                         && !p.coping_traits.contains(&CopingTrait::Reclusive)
@@ -618,6 +749,8 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
             ArtifactKind::CrownOfTheSunlessKing => {
                 if let Some(p) = world.person_mut(owner_id) {
                     p.stress = p.stress.saturating_add(1).min(100);
+                    // Active temptation: pale crown stokes ruthless ambition
+                    p.mind.ambitious_vs_content = p.mind.ambitious_vs_content.saturating_add(1).min(100);
                 }
                 if let Some(pt) = crate::titles::primary_title(world, owner_id) {
                     if let Some(title) = world.title_mut(pt) {
@@ -634,6 +767,10 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
                 }
             }
             ArtifactKind::SceptreOfTheGoldenScale => {
+                if let Some(p) = world.person_mut(owner_id) {
+                    // Active temptation: gilded sceptre nudges bearer toward avarice
+                    p.mind.generous_vs_greedy = p.mind.generous_vs_greedy.saturating_sub(1).max(-100);
+                }
                 if let Some(tid) = home_town {
                     crate::economy::mint_gold_to_town(world, tid, 12);
                     if let Some(t) = world.town_mut(tid) {
@@ -642,7 +779,7 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
                         t.debt_total = t.debt_total.saturating_sub(5);
                     }
                 }
-                if world.rng.chance_pct(7) {
+                if world.rng.chance_pct(if vaulted_regalia { 1 } else { 6 }) {
                     maybe_artifact_covet_duel_or_theft(world, art_id, owner_id, false);
                 }
             }
@@ -654,13 +791,14 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
                         *entry = (*entry).saturating_add(45).min(1000);
                     }
                 }
-                if world.rng.chance_pct(6) {
+                if world.rng.chance_pct(if vaulted_regalia { 1 } else { 5 }) {
                     maybe_artifact_covet_duel_or_theft(world, art_id, owner_id, false);
                 }
             }
             ArtifactKind::TomeOfUnmaking => {
                 if let Some(p) = world.person_mut(owner_id) {
                     p.stress = p.stress.saturating_add(2).min(100); // +6..8 Stress/yr
+                    p.mind.zealous_vs_cynical = p.mind.zealous_vs_cynical.saturating_sub(1).max(-100);
                 }
                 if let Some(tid) = home_town {
                     if let Some(t) = world.town_mut(tid) {
@@ -765,8 +903,10 @@ fn apply_artifact_effects_and_turnover(world: &mut SimWorld) {
             _ => {}
         }
 
-        // General mythic coveting chance so relics circulate through duels, thefts, and politics.
-        if is_mythic && world.rng.chance_pct(4) {
+        // General mythic coveting chance: Vaulted Crown Regalia in capital Keep/Temple
+        // sharply cuts hot-potato churn (1% vs 3%)!
+        let general_covet_pct = if vaulted_regalia { 1 } else { 3 };
+        if is_mythic && world.rng.chance_pct(general_covet_pct) {
             let is_duel = world.rng.chance_pct(50);
             maybe_artifact_covet_duel_or_theft(world, art_id, owner_id, is_duel);
         }
@@ -862,7 +1002,12 @@ fn maybe_artifact_covet_duel_or_theft(
         (a, d)
     };
 
-    let win_chance = (32 + (atk_stat - def_stat)).clamp(12, 72) as u32;
+    let vault_guard = if is_vaulted_crown_regalia(world, owner_id) {
+        25
+    } else {
+        0
+    };
+    let win_chance = (32 + (atk_stat - def_stat - vault_guard)).clamp(6, 72) as u32;
     if world.rng.chance_pct(win_chance) {
         let reason = if is_duel {
             "an honour duel over a coveted mythic relic"
@@ -905,6 +1050,7 @@ pub fn grant_unique_mythic_artifact(
         buried_in_ruin: None,
         created_year: world.clock.year,
         times_changed_hands: 0,
+            provenance: Vec::new(),
     });
     if let Some(p) = world.person_mut(owner_id) {
         p.artifacts.push(id);
@@ -913,6 +1059,18 @@ pub fn grant_unique_mythic_artifact(
 
     let owner_name = world.full_name(owner_id);
     let town_id = world.person(owner_id).map(|p| p.home_town);
+    let town_name = town_id
+        .and_then(|tid| world.town(tid))
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "the frontier".to_string());
+    if let Some(a) = world.artifacts.get_mut(id.index()) {
+        a.provenance.push(crate::types::ProvenanceHop {
+            year: world.clock.year,
+            holder_name: owner_name.clone(),
+            town_name,
+            reason: "Unearthed from Mythic Vault".to_string(),
+        });
+    }
     let (power, tradeoff) = kind.power_and_tradeoff();
     crate::chronicle::log_chronicle(
         world,
@@ -959,10 +1117,25 @@ pub fn forge_masterwork_heirloom(
         buried_in_ruin: None,
         created_year: world.clock.year,
         times_changed_hands: 0,
+            provenance: Vec::new(),
     });
     if let Some(p) = world.person_mut(owner_id) {
         p.artifacts.push(id);
         p.prestige += 15;
+    }
+    let owner_name = world.full_name(owner_id);
+    let town_name = world
+        .person(owner_id)
+        .and_then(|p| world.town(p.home_town))
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "the realm".to_string());
+    if let Some(a) = world.artifacts.get_mut(id.index()) {
+        a.provenance.push(crate::types::ProvenanceHop {
+            year: world.clock.year,
+            holder_name: owner_name,
+            town_name,
+            reason: "Commissioned Masterwork".to_string(),
+        });
     }
     id
 }
@@ -993,10 +1166,27 @@ pub fn transfer_artifact(
             pp.artifacts.retain(|&aid| aid != artifact_id);
         }
     }
+    let new_holder_name = world.full_name(new_owner_id);
+    let new_town_name = world
+        .person(new_owner_id)
+        .and_then(|p| world.town(p.home_town))
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "the realm".to_string());
+    let year_now = world.clock.year;
     if let Some(a) = world.artifacts.get_mut(artifact_id.index()) {
         a.owner_id = Some(new_owner_id);
         a.buried_in_ruin = None;
         a.times_changed_hands = a.times_changed_hands.saturating_add(1);
+        a.provenance.push(crate::types::ProvenanceHop {
+            year: year_now,
+            holder_name: new_holder_name,
+            town_name: new_town_name,
+            reason: reason.to_string(),
+        });
+        if a.provenance.len() > 8 {
+            let excess = a.provenance.len() - 8;
+            a.provenance.drain(0..excess);
+        }
     }
     if let Some(np) = world.person_mut(new_owner_id) {
         if !np.artifacts.contains(&artifact_id) {
@@ -1006,6 +1196,42 @@ pub fn transfer_artifact(
     }
 
     if is_mythic {
+        // Record `Reclaim Relic` grudge & opinion penalty if taken by theft, heist, or duel!
+        let hostile_seizure = reason.contains("heist")
+            || reason.contains("duel")
+            || reason.contains("stole")
+            || reason.contains("seized")
+            || reason.contains("plunder");
+        if hostile_seizure {
+            if let Some(prev) = old_owner {
+                if world.person(prev).is_some_and(|p| p.alive) {
+                    crate::people::add_opinion_modifier(
+                        world,
+                        prev,
+                        new_owner_id,
+                        format!("Reclaim Relic: {}", art_name),
+                        -40,
+                        Some(25),
+                    );
+                }
+                if let (Some(ph), Some(nh)) = (
+                    world.person(prev).map(|p| p.house_id),
+                    world.person(new_owner_id).map(|p| p.house_id),
+                ) {
+                    if ph != nh {
+                        crate::people::record_house_memory(
+                            world,
+                            ph,
+                            nh,
+                            true,
+                            -35,
+                            format!("Reclaim Relic: {} taken via {}", art_name, reason),
+                            60,
+                        );
+                    }
+                }
+            }
+        }
         let new_name = world.full_name(new_owner_id);
         let town_id = world.person(new_owner_id).map(|p| p.home_town);
         crate::chronicle::log_chronicle(
@@ -1114,6 +1340,12 @@ pub fn start_site_delve(
     };
     let site_tile = site.tile;
     let site_name = site.kind.name().to_string();
+    if world.clock.year < site.cooldown_until_year {
+        return CommandResult::err(format!(
+            "{}'s wards are sealed after a recent expedition (available in Year {}).",
+            site_name, site.cooldown_until_year
+        ));
+    }
 
     // Ensure site is reachable on the same landmass (zero water-walking!).
     let town_lm = world.town(home_town).map(|t| t.landmass_id).unwrap_or(0);
@@ -1181,6 +1413,9 @@ pub fn start_site_delve(
         target,
         sponsor_id,
     ) {
+        if let Some(s) = world.mythic_sites.get_mut(site_id.index()) {
+            s.cooldown_until_year = world.clock.year.saturating_add(15);
+        }
         if let Some(sp) = sponsor_id {
             CommandResult::ok(format!(
                 "{} sponsored {} to delve {}.",
@@ -1373,9 +1608,25 @@ pub fn resolve_site_delve_outcome(
     site_tile: (u16, u16),
     bold_attempt: bool,
 ) {
+    // Post-delve site cooldown (`year + 15..=25`) + Era-locked `vault_era` seal!
+    let cooldown_years = 15 + world.rng.gen_range_u32(0, 11);
+    let site_vault_era = world
+        .mythic_sites
+        .get(site_id.index())
+        .map(|s| {
+            if s.vault_era == 0 {
+                default_vault_era_for_site(s.kind)
+            } else {
+                s.vault_era
+            }
+        })
+        .unwrap_or_else(|| default_vault_era_for_site(site_kind));
+
     if let Some(s) = world.mythic_sites.get_mut(site_id.index()) {
         s.delves_completed = s.delves_completed.saturating_add(1);
         s.last_delved_year = Some(world.clock.year);
+        s.cooldown_until_year = world.clock.year.saturating_add(cooldown_years);
+        s.vault_era = site_vault_era;
         s.discovered = true;
     }
     world.counters.mythic_delves_completed =
@@ -1384,6 +1635,20 @@ pub fn resolve_site_delve_outcome(
     let beneficiary = sponsor_id
         .filter(|&sid| world.person(sid).is_some_and(|p| p.alive))
         .unwrap_or(delver_id);
+    let beneficiary_era = world
+        .person(beneficiary)
+        .and_then(|p| world.town(p.home_town))
+        .map(|t| t.era.era_number())
+        .unwrap_or(1);
+    let site_ctrl_era = world
+        .mythic_sites
+        .get(site_id.index())
+        .and_then(|s| s.controlling_town)
+        .and_then(|tid| world.town(tid))
+        .map(|t| t.era.era_number())
+        .unwrap_or(1);
+    let era_unlocked = beneficiary_era.max(site_ctrl_era) >= site_vault_era;
+
     let skill_score = world
         .person(delver_id)
         .map(|p| p.skills.combat as u32 + p.skills.scholarship as u32 + p.skills.exploration as u32)
@@ -1393,34 +1658,68 @@ pub fn resolve_site_delve_outcome(
 
     let is_dread = matches!(site_kind, SiteKind::SunlessBarrow | SiteKind::WeepingMonolith);
 
-    if bold_attempt && success_score >= 62 {
+    if bold_attempt && era_unlocked && success_score >= 68 {
         // Unearth a unique Mythic Artifact if one remains!
         if let Some(art_kind) = pick_available_mythic_artifact_for_site(world, site_kind) {
             let creator = format!("Ancients of {}", site_kind.name());
             grant_unique_mythic_artifact(world, art_kind, beneficiary, creator);
             return;
         }
-        // Otherwise grant a Bloodline Blessing or Masterwork Heirloom + lore!
-        let blessing = match site_kind {
-            SiteKind::FallenStar => BloodlineKind::StarTouched,
-            SiteKind::HollowOak => BloodlineKind::GroveBlessed,
-            SiteKind::EternalBeacon | SiteKind::LeviathansGraveyard => BloodlineKind::BeaconSworn,
-            _ => BloodlineKind::MiracleBorn,
-        };
-        found_bloodline(world, beneficiary, blessing, site_kind.name());
-        return;
+        // Otherwise rare earned Bloodline Blessing (~22% chance, globally paced!)
+        if world.rng.chance_pct(22) {
+            let blessing = match site_kind {
+                SiteKind::FallenStar => BloodlineKind::StarTouched,
+                SiteKind::HollowOak => BloodlineKind::GroveBlessed,
+                SiteKind::EternalBeacon | SiteKind::LeviathansGraveyard => BloodlineKind::BeaconSworn,
+                _ => BloodlineKind::MiracleBorn,
+            };
+            if found_bloodline(world, beneficiary, blessing, site_kind.name()).is_some() {
+                return;
+            }
+        }
     }
 
     if bold_attempt && is_dread && success_score < 22 {
-        // Reckless dread-site delve inflicts a Bloodline Curse or delve casualty!
-        let curse = if site_kind == SiteKind::SunlessBarrow {
-            BloodlineKind::BarrowBlighted
+        // Mythic Apex Beast / Guardian vs. Historical natural hazard differentiation!
+        if world.rules.mysticism.allows_mythic() {
+            let curse = if site_kind == SiteKind::SunlessBarrow {
+                BloodlineKind::BarrowBlighted
+            } else {
+                BloodlineKind::ShadowMarked
+            };
+            found_bloodline(world, beneficiary, curse, site_kind.name());
+            if world.rng.chance_pct(35) && Some(delver_id) != world.inhabited_person {
+                crate::people::on_person_died(world, delver_id, DeathCause::DelveHazard);
+            }
+            let dname = world.full_name(delver_id);
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Mystic,
+                true,
+                format!("A mythic guardian ambushed {}'s delve in {}", dname, site_kind.name()),
+                "An ancient apex beast and dread wards drove the expedition back in terror.".to_string(),
+                world.person(beneficiary).map(|p| p.home_town),
+                Some(site_tile),
+                vec![delver_id],
+                None,
+            );
         } else {
-            BloodlineKind::ShadowMarked
-        };
-        found_bloodline(world, beneficiary, curse, site_kind.name());
-        if world.rng.chance_pct(35) && Some(delver_id) != world.inhabited_person {
-            crate::people::on_person_died(world, delver_id, DeathCause::DelveHazard);
+            // Strictly grounded Historical hazard (rockfall / collapse, no supernatural curse!)
+            if let Some(p) = world.person_mut(delver_id) {
+                p.health = p.health.saturating_sub(25).max(15);
+            }
+            let dname = world.full_name(delver_id);
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Mystic,
+                false,
+                format!("{} survived a tunnel collapse in {}", dname, site_kind.name()),
+                "Unstable masonry and foul air forced the expedition to retreat.".to_string(),
+                world.person(beneficiary).map(|p| p.home_town),
+                Some(site_tile),
+                vec![delver_id],
+                None,
+            );
         }
         return;
     }
@@ -1436,11 +1735,11 @@ pub fn resolve_site_delve_outcome(
     if let Some(p) = world.person_mut(beneficiary) {
         p.wealth = p.wealth.saturating_add(30);
         p.prestige += 15;
+        world.economy_ledger.total_minted_gold = world
+            .economy_ledger
+            .total_minted_gold
+            .saturating_add(30);
     }
-    world.economy_ledger.total_minted_gold = world
-        .economy_ledger
-        .total_minted_gold
-        .saturating_add(30);
     if let Some(p) = world.person_mut(delver_id) {
         p.skills.exploration = p.skills.exploration.saturating_add(3).min(100);
         p.skills.scholarship = p.skills.scholarship.saturating_add(2).min(100);
@@ -1490,6 +1789,11 @@ pub fn resolve_ruin_delve(
     if let Some(p) = world.person_mut(beneficiary) {
         p.wealth = p.wealth.saturating_add(gold);
         p.prestige += 12;
+    } else if gold > 0 {
+        world.economy_ledger.total_destroyed_gold = world
+            .economy_ledger
+            .total_destroyed_gold
+            .saturating_add(gold as u64);
     }
     if let Some(home_town) = world.person(beneficiary).map(|p| p.home_town) {
         if let Some(t) = world.town_mut(home_town) {
@@ -1588,15 +1892,29 @@ fn maybe_dispatch_ai_delve(world: &mut SimWorld) {
     if world.clock.year < 5 || !world.rng.chance_pct(35) {
         return;
     }
-    // Pick a Mythic Site ONLY when mysticism allows supernatural sites!
+    // Pick a Mythic Site ONLY when mysticism allows supernatural sites, cooldown has elapsed,
+    // AND the controlling town has reached the site's `vault_era` seal!
     if world.rules.mysticism.allows_mythic() {
         let candidate = world
             .mythic_sites
             .iter()
             .find(|s| {
-                s.controlling_town.is_some()
+                let Some(ctrl_tid) = s.controlling_town else {
+                    return false;
+                };
+                let v_era = if s.vault_era == 0 {
+                    default_vault_era_for_site(s.kind)
+                } else {
+                    s.vault_era
+                };
+                let town_era = world
+                    .town(ctrl_tid)
+                    .map(|t| t.era.era_number())
+                    .unwrap_or(1);
+                world.clock.year >= s.cooldown_until_year
+                    && town_era >= v_era
                     && s.last_delved_year
-                        .is_none_or(|y| world.clock.year >= y.saturating_add(6))
+                        .is_none_or(|y| world.clock.year >= y.saturating_add(15))
             })
             .map(|s| (s.id, s.controlling_town.unwrap()));
 
@@ -1642,6 +1960,7 @@ fn maybe_dispatch_ai_delve(world: &mut SimWorld) {
 }
 
 /// Founds a hereditary Bloodline Blessing or Curse for `founder_id` and their `House`.
+/// Blessings are earned & scarce (~8–12 across 500y) so they stay legendary rather than commonplace.
 pub fn found_bloodline(
     world: &mut SimWorld,
     founder_id: PersonId,
@@ -1657,6 +1976,35 @@ pub fn found_bloodline(
             .is_some_and(|b| b.kind == kind && b.lifted_year.is_none())
         {
             return Some(existing_id);
+        }
+    }
+    // Pace non-curse bloodline blessings (~8-12 in 500y) unless explicitly granted by Divine Blessing.
+    if !kind.is_curse() && source_label != "a Divine Blessing" {
+        let blessing_count = world
+            .bloodlines
+            .iter()
+            .filter(|b| !b.kind.is_curse())
+            .count();
+        let last_blessing_year = world
+            .bloodlines
+            .iter()
+            .filter(|b| !b.kind.is_curse())
+            .map(|b| b.founded_year)
+            .max()
+            .unwrap_or(0);
+        if blessing_count >= 12
+            || (blessing_count > 0 && world.clock.year < last_blessing_year.saturating_add(25))
+        {
+            return None;
+        }
+        // Avoid stacking a second blessing onto a house that already bears one.
+        if world
+            .house(house_id)
+            .and_then(|h| h.bloodline)
+            .and_then(|bid| world.bloodlines.get(bid.index()))
+            .is_some_and(|b| !b.kind.is_curse() && b.lifted_year.is_none())
+        {
+            return None;
         }
     }
 
@@ -1741,22 +2089,71 @@ pub fn lift_bloodline_curse(world: &mut SimWorld, person_id: PersonId, method: &
     true
 }
 
-/// Fires a rare World Omen and names a strictly age-gated `Child of Prophecy` (`age <= 20`).
+/// Fires a rare Causal World Omen tied to recent mortal deeds (`Heavens-Favoured` / `Omen-Cursed`
+/// ruler modifier), naming a strictly age-gated `Child of Prophecy` (`age <= 20`) on ~1/3 of omens!
 pub fn trigger_world_omen(world: &mut SimWorld, kind: OmenKind) {
-    // STRICT AGE GATE: Child of Prophecy MUST have `age <= 20`!
+    // 1. Causal anchor: tie the omen to a recent major mortal deed in the Chronicle!
+    let recent_deed = world.chronicle.iter().rev().take(24).find(|e| {
+        e.major && !e.actors.is_empty() && e.category != ChronicleCategory::Mystic
+    });
+    let causal_headline = recent_deed.map(|e| e.headline.clone());
+    let causal_actor = recent_deed
+        .and_then(|e| e.actors.first().copied())
+        .filter(|&pid| world.person(pid).is_some_and(|p| p.alive));
+    let subject_ruler = causal_actor
+        .filter(|&pid| crate::titles::is_sitting_ruler(world, pid))
+        .or_else(|| {
+            world
+                .titles
+                .iter()
+                .filter(|t| t.dissolved_year.is_none() && t.de_facto_liege.is_none())
+                .filter_map(|t| t.holder)
+                .find(|&h| world.person(h).is_some_and(|p| p.alive))
+        });
+
+    let is_benevolent = matches!(kind, OmenKind::GreatComet | OmenKind::OraclesPronouncement);
+    if let Some(ruler_id) = subject_ruler {
+        let (mod_label, mod_val, leg_delta): (&str, i16, i16) = if is_benevolent {
+            ("Heavens-Favoured", 20, 8)
+        } else {
+            ("Omen-Cursed", -20, -8)
+        };
+        if let Some(pt) = crate::titles::primary_title(world, ruler_id) {
+            let top = crate::titles::top_liege(world, pt);
+            if let Some(t) = world.title_mut(top) {
+                t.legitimacy = (t.legitimacy as i16 + leg_delta).clamp(0, 100) as u8;
+            }
+            for vt in crate::titles::realm_vassal_titles(world, top) {
+                if let Some(vh) = world.title(vt).and_then(|t| t.holder) {
+                    if vh != ruler_id {
+                        crate::people::add_opinion_modifier(
+                            world,
+                            vh,
+                            ruler_id,
+                            mod_label.to_string(),
+                            mod_val,
+                            Some(15),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Rarer `Child of Prophecy` (~1/3 of omens), strictly age-gated (`age <= 20`)!
     let youths: Vec<PersonId> = world
         .people
         .iter()
         .filter(|p| p.alive && p.age <= 20 && !p.child_of_prophecy)
         .map(|p| p.id)
         .collect();
-    let chosen = if !youths.is_empty() {
+    let chosen = if !youths.is_empty() && world.rng.chance_pct(34) {
         Some(youths[world.rng.gen_range_usize(youths.len())])
     } else {
         None
     };
 
-    let (omen_title, omen_effect) = match kind {
+    let (omen_title, base_effect) = match kind {
         OmenKind::GreatComet => (
             "A Great Comet blazed across the heavens",
             "Zeal and ambition surged in courts and shrines across the known world.",
@@ -1773,6 +2170,10 @@ pub fn trigger_world_omen(world: &mut SimWorld, kind: OmenKind) {
             "The Oracle uttered a fateful pronouncement",
             "Scholars and seers recorded a prophecy foretelling a pivotal mortal soul.",
         ),
+    };
+    let omen_effect = match causal_headline {
+        Some(ref deed) => format!("{} Seers linked this sign to: {}.", base_effect, deed),
+        None => base_effect.to_string(),
     };
 
     if let Some(cid) = chosen {

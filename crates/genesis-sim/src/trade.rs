@@ -430,6 +430,8 @@ fn dispatch_caravan_internal(
                 returning_home: false,
                 path: Vec::new(),
                 discovered_towns: Vec::new(),
+        pending_proposal: None,
+        target_realm: None,
             },
         };
     }
@@ -569,15 +571,25 @@ fn pick_best_land_trade_target(world: &SimWorld, origin: TownId) -> Option<(Town
             + t_town.stockpiles[GoodKind::Bread as usize]
             + t_town.stockpiles[GoodKind::Fish as usize];
 
-        // Priority 1: Intra-realm famine relief shipment!
-        if same_realm && can_send_relief && t_food < t_pop.saturating_mul(3).max(20)
-            && pick_famine_relief_cargo(o_town).is_some() {
-                let score = 200;
-                if best.is_none_or(|(bs, _, _)| score > bs) {
-                    best = Some((score, other, true));
-                }
-                continue;
+        // Priority 1: Emergency Famine Relief shipment (same-realm OR friendly/neutral partner when acute shortage!)
+        let acute_famine = t_town.consecutive_starve_seasons > 0
+            || t_food < t_pop.saturating_mul(2).max(16)
+            || t_town.food_price_bp >= 240;
+        let mild_shortage = same_realm && t_food < t_pop.saturating_mul(3).max(20);
+        if can_send_relief
+            && (acute_famine || mild_shortage)
+            && pick_famine_relief_cargo(o_town).is_some()
+        {
+            let score = if acute_famine {
+                if same_realm { 270 } else { 245 }
+            } else {
+                200
+            };
+            if best.is_none_or(|(bs, _, _)| score > bs) {
+                best = Some((score, other, true));
             }
+            continue;
+        }
 
         // Priority 2: Need-driven surplus arbitrage with +35 intra-realm priority!
         let target_scaffolds = !t_town.scaffolds.is_empty();
@@ -618,7 +630,8 @@ fn pick_best_land_trade_target(world: &SimWorld, origin: TownId) -> Option<(Town
             }
             let dist = (o_town.center.0.abs_diff(t_town.center.0)
                 + o_town.center.1.abs_diff(t_town.center.1)) as i32;
-            score -= dist / 4;
+            // MAPI Spatial Bulk Friction: bulky staples incur steep distance friction, compact luxuries travel far!
+            score -= mapi_bulk_friction(good, dist);
             if best.is_none_or(|(bs, _, _)| score > bs) {
                 best = Some((score, other, false));
             }
@@ -628,11 +641,14 @@ fn pick_best_land_trade_target(world: &SimWorld, origin: TownId) -> Option<(Town
     best.map(|(_, tid, relief)| (tid, relief))
 }
 
+/// Picks 2–3x larger Emergency Famine Relief cargo (`16..=48` units of Grain/Bread/Fish)
+/// so wealthy starving towns can import enough food to recover quickly!
 fn pick_famine_relief_cargo(origin: &Town) -> Option<(GoodKind, u16)> {
     for good in [GoodKind::Grain, GoodKind::Bread, GoodKind::Fish] {
         let stock = origin.stockpiles[good as usize];
         if stock >= 14 {
-            return Some((good, (stock / 4).clamp(6, 20) as u16));
+            let qty = ((stock / 2).clamp(16, 48) as u16).min(stock as u16);
+            return Some((good, qty));
         }
     }
     None
@@ -687,6 +703,9 @@ fn pick_best_surplus_good(
             && target.stockpiles[GoodKind::Salt as usize] < 6
         {
             need_bonus += 24;
+        }
+        if target.guild_import_bounty == Some(g) {
+            need_bonus += 65; // Merchants actively fulfill active Guild import bounties!
         }
         if target.plague_id.is_some() && g == GoodKind::Herbs {
             need_bonus += 50;
@@ -1002,14 +1021,16 @@ fn maybe_route_bandit_ambush(world: &mut SimWorld, cidx: usize, pos: (u16, u16))
             .take(4)
             .collect();
         if let (Some(camp_tile), true) = (camp_tile_opt, outcasts.len() >= 2) {
+            let origin_town = world.caravans[cidx].origin_town;
             world.caravans[cidx].gold_carried -= loot;
             world.caravans[cidx].tolls_and_losses =
                 world.caravans[cidx].tolls_and_losses.saturating_add(loot);
             let leader_id = outcasts[0];
             let cid = crate::id::CampId(world.camps.len() as u32);
+            let bandit_name = crate::politics::generate_bandit_company_name(world, origin_town);
             world.camps.push(LandlessCamp {
                 id: cid,
-                name: format!("Road Bandits #{}", cid.0 + 1),
+                name: bandit_name,
                 kind: CampKind::OutlawBand,
                 leader_id,
                 members: outcasts,
@@ -1251,11 +1272,18 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
             {
                 gross = (gross * 120) / 100;
             }
+            if world
+                .town(origin)
+                .is_some_and(|t| t.known_techs.contains(&TechId::DoubleEntryBookkeeping))
+            {
+                gross = (gross * 115) / 100; // Double-Entry Bookkeeping +15% trade profit!
+            }
             if world.caravans[cidx].is_smuggler {
                 gross = ((gross * 165) / 100).min(220); // Steep +65% black-market smuggling markup!
             }
             // Conserved town payment + local private market-stall coin (when town treasury is low,
             // townsfolk still buy food/tools with local private coin, bounded cleanly!)
+            let is_emergency_food = matches!(good, GoodKind::Grain | GoodKind::Bread | GoodKind::Fish);
             let (treasury_paid, market_paid) = world
                 .town_mut(target)
                 .map(|t| {
@@ -1263,7 +1291,14 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
                         t.stockpiles[good as usize].saturating_add(amount as u32);
                     t.trade_trips_this_year = t.trade_trips_this_year.saturating_add(1);
                     t.trade_partners.insert(origin);
-                    let from_t = gross.min((t.treasury * 45) / 100);
+                    let spend_pct = if is_emergency_food
+                        && (t.consecutive_starve_seasons > 0 || t.food_price_bp >= 240)
+                    {
+                        70
+                    } else {
+                        45
+                    };
+                    let from_t = gross.min((t.treasury * spend_pct) / 100);
                     t.treasury -= from_t;
                     (from_t, gross.saturating_sub(from_t).min(18))
                 })
@@ -1316,8 +1351,36 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
 
             crate::travel::exchange_carrier_intel(world, origin, target);
             sync_carrier_intel_and_rumors(world, origin, target);
+            crate::tech::grant_carrier_tech_exposure(world, origin, target, 8);
             crate::tech::grant_experiential_tech_progress(world, origin, TechId::Coinage, 3);
             crate::tech::grant_experiential_tech_progress(world, target, TechId::Mathematics, 3);
+
+            // Claim active Guild Import Bounty (15g conserved from Guild chest or town treasury!)
+            if crate::politics::active_guild_import_bounty(world, target) == Some(good) {
+                let mut bounty_paid = 0u32;
+                if let Some(gid) = world
+                    .guilds
+                    .iter()
+                    .find(|g| g.chapters.contains(&target) && g.treasury >= 15)
+                    .map(|g| g.id)
+                {
+                    if let Some(g) = world.guilds.get_mut(gid.index()) {
+                        g.treasury -= 15;
+                        bounty_paid = 15;
+                    }
+                } else if let Some(tt) = world.town_mut(target) {
+                    let take = 15u32.min(tt.treasury / 4);
+                    tt.treasury -= take;
+                    bounty_paid = take;
+                }
+                if bounty_paid > 0 {
+                    world.caravans[cidx].gold_carried =
+                        world.caravans[cidx].gold_carried.saturating_add(bounty_paid);
+                }
+                if let Some(tt) = world.town_mut(target) {
+                    tt.guild_import_bounty = None;
+                }
+            }
         }
 
         if !dest_ok {
@@ -1383,10 +1446,13 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
             refund_and_close_caravan(world, cidx);
         }
     } else {
-        // Returned home to origin: repay toll advance first, then split net cash profit 35% merchant / 15% guild / 50% town!
+        // Returned home to origin: repay toll advance first, then split net cash profit strictly conserved:
+        // 25% merchant / 35% real local producers of `sold_good` / 15% guild / 25% Town Commons!
         let repay_advance = world.caravans[cidx].starting_purse.min(gold_carried);
         let net_cash = gold_carried.saturating_sub(repay_advance);
+        let sold_good_opt = world.caravans[cidx].sold_good;
         let mut merchant_cut = 0u32;
+        let mut producer_cut_paid = 0u32;
         let mut guild_cut = 0u32;
         if let Some(mid) = merchant_id {
             if world.person(mid).is_some_and(|p| p.alive) && net_cash >= 2 {
@@ -1396,19 +1462,26 @@ fn settle_caravan_leg(world: &mut SimWorld, cidx: usize) {
                 }
             }
         }
+        if let Some(sg) = sold_good_opt {
+            let rem_after_m = net_cash.saturating_sub(merchant_cut);
+            let prod_budget = ((net_cash * 25) / 100).min(rem_after_m);
+            if prod_budget > 0 {
+                producer_cut_paid = pay_local_producers_conserved(world, origin, sg, prod_budget);
+            }
+        }
         let guild_id = world
             .guilds
             .iter()
             .find(|g| g.chapters.contains(&origin))
             .map(|g| g.id);
         if let Some(gid) = guild_id {
-            let rem = net_cash.saturating_sub(merchant_cut);
+            let rem = net_cash.saturating_sub(merchant_cut + producer_cut_paid);
             guild_cut = ((net_cash * 15) / 100).min(rem);
             if let Some(g) = world.guilds.get_mut(gid.index()) {
                 g.treasury = g.treasury.saturating_add(guild_cut);
             }
         }
-        let town_profit = net_cash.saturating_sub(merchant_cut + guild_cut);
+        let town_profit = net_cash.saturating_sub(merchant_cut + producer_cut_paid + guild_cut);
         let to_treasury = repay_advance.saturating_add(town_profit);
         let had_mount = world.caravans[cidx].mounted;
         if let Some(o) = world.town_mut(origin) {
@@ -1597,9 +1670,17 @@ fn pick_best_sea_trade_target(
             + t_town.stockpiles[GoodKind::Bread as usize]
             + t_town.stockpiles[GoodKind::Fish as usize];
 
-        if same_realm && can_send_relief && t_food < t_pop.saturating_mul(3).max(20) {
+        let acute_famine = t_town.consecutive_starve_seasons > 0
+            || t_food < t_pop.saturating_mul(2).max(16)
+            || t_town.food_price_bp >= 240;
+        let mild_shortage = same_realm && t_food < t_pop.saturating_mul(3).max(20);
+        if can_send_relief && (acute_famine || mild_shortage) {
             if let Some((fg, fq)) = pick_famine_relief_cargo(o_town) {
-                let score = 210;
+                let score = if acute_famine {
+                    if same_realm { 275 } else { 250 }
+                } else {
+                    210
+                };
                 if best.is_none_or(|(bs, _, _, _, _)| score > bs) {
                     best = Some((score, other, fg, fq, true));
                 }
@@ -1647,6 +1728,10 @@ fn pick_best_sea_trade_target(
             {
                 score += 20; // Trade Outposts actively attract sea trade cogs!
             }
+            let sea_dist = (o_town.center.0.abs_diff(t_town.center.0)
+                + o_town.center.1.abs_diff(t_town.center.1)) as i32;
+            // Sea transport cuts MAPI bulk friction in half compared to overland haulage
+            score -= mapi_bulk_friction(good, sea_dist) / 2;
             if best.is_none_or(|(bs, _, _, _, _)| score > bs) {
                 best = Some((score, other, good, qty, false));
             }
@@ -1672,7 +1757,19 @@ pub fn settle_sea_trade_arrival(
             .town(dest)
             .map(|t| t.market_prices[good as usize])
             .unwrap_or_else(|| good.base_price());
-        let gross = unit_price.saturating_mul(amount as u32);
+        let mut gross = unit_price.saturating_mul(amount as u32);
+        if world
+            .town(origin)
+            .is_some_and(|t| t.known_techs.contains(&TechId::DoubleEntryBookkeeping))
+        {
+            gross = (gross * 115) / 100;
+        }
+        if world
+            .town(origin)
+            .is_some_and(|t| t.known_techs.contains(&TechId::CharteredCompanies))
+        {
+            gross = (gross * 120) / 100;
+        }
         let paid = world
             .town_mut(dest)
             .map(|t| {
@@ -1741,17 +1838,22 @@ pub fn settle_sea_trade_arrival(
             world.counters.route_linked_bandits_and_pirates =
                 world.counters.route_linked_bandits_and_pirates.saturating_add(1);
         }
-        // Profit split: 35% captain, 15% guild chest, 50% town treasury!
+        // Profit split: 25% captain, 30% local producers of exported good, 15% guild chest, 30% town treasury!
         let captain_id = world.ships.get(ship_id.index()).and_then(|s| s.captain_id);
         let mut cap_cut = 0u32;
+        let mut prod_cut = 0u32;
         let mut guild_cut = 0u32;
         if let Some(cid) = captain_id {
             if world.person(cid).is_some_and(|p| p.alive) && net_origin >= 4 {
-                cap_cut = ((net_origin * 35) / 100).max(2);
+                cap_cut = ((net_origin * 35) / 100).max(2).min(net_origin);
                 if let Some(p) = world.person_mut(cid) {
                     p.wealth = p.wealth.saturating_add(cap_cut);
                 }
             }
+        }
+        let prod_budget = ((net_origin * 25) / 100).min(net_origin.saturating_sub(cap_cut));
+        if prod_budget > 0 {
+            prod_cut = pay_local_producers_conserved(world, origin, good, prod_budget);
         }
         if let Some(gid) = world
             .guilds
@@ -1759,13 +1861,13 @@ pub fn settle_sea_trade_arrival(
             .find(|g| g.chapters.contains(&origin))
             .map(|g| g.id)
         {
-            let rem = net_origin.saturating_sub(cap_cut);
+            let rem = net_origin.saturating_sub(cap_cut + prod_cut);
             guild_cut = ((net_origin * 15) / 100).min(rem);
             if let Some(g) = world.guilds.get_mut(gid.index()) {
                 g.treasury = g.treasury.saturating_add(guild_cut);
             }
         }
-        let town_cut = net_origin.saturating_sub(cap_cut + guild_cut);
+        let town_cut = net_origin.saturating_sub(cap_cut + prod_cut + guild_cut);
         if let Some(o) = world.town_mut(origin) {
             o.treasury = o.treasury.saturating_add(town_cut);
             o.seasonal_ledger.trade_profit =
@@ -1796,8 +1898,37 @@ pub fn settle_sea_trade_arrival(
         crate::travel::exchange_carrier_intel(world, origin, dest);
         crate::maritime::deliver_overseas_news(world, origin, dest);
         sync_carrier_intel_and_rumors(world, origin, dest);
+        crate::tech::grant_carrier_tech_exposure(world, origin, dest, 10);
         crate::tech::grant_experiential_tech_progress(world, origin, TechId::Cartography, 3);
         crate::tech::grant_experiential_tech_progress(world, dest, TechId::Shipbuilding, 3);
+
+        // Claim active Guild Import Bounty on sea cog arrival (15g conserved!)
+        if crate::politics::active_guild_import_bounty(world, dest) == Some(good) {
+            let mut bounty_paid = 0u32;
+            if let Some(gid) = world
+                .guilds
+                .iter()
+                .find(|g| g.chapters.contains(&dest) && g.treasury >= 15)
+                .map(|g| g.id)
+            {
+                if let Some(g) = world.guilds.get_mut(gid.index()) {
+                    g.treasury -= 15;
+                    bounty_paid = 15;
+                }
+            }
+            if bounty_paid > 0 {
+                if let Some(cid) = captain_id.filter(|&c| world.person(c).is_some_and(|p| p.alive)) {
+                    if let Some(p) = world.person_mut(cid) {
+                        p.wealth = p.wealth.saturating_add(bounty_paid);
+                    }
+                } else if let Some(o) = world.town_mut(origin) {
+                    o.treasury = o.treasury.saturating_add(bounty_paid);
+                }
+            }
+            if let Some(dt) = world.town_mut(dest) {
+                dt.guild_import_bounty = None;
+            }
+        }
     }
 
     // Clear sold cargo (or keep unsold cargo onboard if destination was blocked!) & send Trade Cog home
@@ -1815,6 +1946,139 @@ pub fn settle_sea_trade_arrival(
             ship.path = home_path;
         }
     }
+}
+
+/// MAPI Spatial Bulk Friction: heavy raw staples incur steep overland distance penalties,
+/// while compact high-value luxuries/spices/tools/cloth travel profitably across continents.
+fn mapi_bulk_friction(good: GoodKind, manhattan_dist: i32) -> i32 {
+    let d = manhattan_dist.max(0);
+    match good {
+        GoodKind::Grain | GoodKind::Timber | GoodKind::Firewood | GoodKind::Stone => (d * 4) / 10,
+        GoodKind::Bread | GoodKind::Fish | GoodKind::Wool | GoodKind::Brew | GoodKind::Horses => {
+            (d * 2) / 10
+        }
+        GoodKind::Luxuries
+        | GoodKind::Spice
+        | GoodKind::Salt
+        | GoodKind::Tools
+        | GoodKind::Arms
+        | GoodKind::IronOre
+        | GoodKind::Cloth
+        | GoodKind::Herbs => d / 15,
+    }
+}
+
+/// Distributes a conserved export revenue share directly to living local producers of `good`
+/// in `town_id`. Returns exact gold paid to producers (caller routes any remainder to Town Commons).
+fn pay_local_producers_conserved(
+    world: &mut SimWorld,
+    town_id: TownId,
+    good: GoodKind,
+    budget: u32,
+) -> u32 {
+    if budget == 0 {
+        return 0;
+    }
+    let producers: Vec<PersonId> = world
+        .town(town_id)
+        .map(|t| {
+            t.residents
+                .iter()
+                .copied()
+                .filter(|&pid| {
+                    world.person(pid).is_some_and(|p| {
+                        p.alive
+                            && p.age >= 16
+                            && matches!(
+                                (good, p.role),
+                                (
+                                    GoodKind::Grain,
+                                    SocialRole::Commoner {
+                                        work: CommonerWork::FreeholderFarmer
+                                            | CommonerWork::TenantFarmer
+                                    }
+                                ) | (
+                                    GoodKind::Bread,
+                                    SocialRole::Burgher {
+                                        craft: CraftKind::Miller,
+                                        ..
+                                    }
+                                ) | (
+                                    GoodKind::Fish,
+                                    SocialRole::Commoner {
+                                        work: CommonerWork::Fisher | CommonerWork::Sailor
+                                    }
+                                ) | (
+                                    GoodKind::Timber | GoodKind::Firewood,
+                                    SocialRole::Commoner {
+                                        work: CommonerWork::Woodcutter
+                                    }
+                                ) | (
+                                    GoodKind::Stone | GoodKind::IronOre | GoodKind::Salt,
+                                    SocialRole::Commoner {
+                                        work: CommonerWork::Miner
+                                    }
+                                ) | (
+                                    GoodKind::Tools | GoodKind::Arms,
+                                    SocialRole::Burgher {
+                                        craft: CraftKind::Blacksmith,
+                                        ..
+                                    }
+                                ) | (
+                                    GoodKind::Wool | GoodKind::Horses,
+                                    SocialRole::Commoner {
+                                        work: CommonerWork::Shepherd
+                                            | CommonerWork::FreeholderFarmer
+                                    }
+                                ) | (
+                                    GoodKind::Cloth,
+                                    SocialRole::Burgher {
+                                        craft: CraftKind::Weaver,
+                                        ..
+                                    }
+                                ) | (
+                                    GoodKind::Brew,
+                                    SocialRole::Burgher {
+                                        craft: CraftKind::Tavernkeep,
+                                        ..
+                                    }
+                                ) | (
+                                    GoodKind::Luxuries | GoodKind::Spice,
+                                    SocialRole::Burgher {
+                                        craft: CraftKind::Weaver
+                                            | CraftKind::PotterKiln
+                                            | CraftKind::Merchant,
+                                        ..
+                                    }
+                                ) | (
+                                    GoodKind::Herbs,
+                                    SocialRole::Burgher {
+                                        craft: CraftKind::Apothecary,
+                                        ..
+                                    }
+                                )
+                            )
+                    })
+                })
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+    if producers.is_empty() {
+        return 0;
+    }
+    let share = budget / (producers.len() as u32);
+    if share == 0 {
+        return 0;
+    }
+    let mut paid = 0u32;
+    for pid in producers {
+        if let Some(p) = world.person_mut(pid) {
+            p.wealth = p.wealth.saturating_add(share);
+            paid += share;
+        }
+    }
+    paid
 }
 
 fn is_new_world_colony_pair(world: &SimWorld, a: TownId, b: TownId) -> bool {

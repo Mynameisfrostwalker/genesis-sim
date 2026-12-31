@@ -10,8 +10,8 @@ use crate::palette::{
 use crate::tiles::Sprite;
 use crate::RgbaBuffer;
 use genesis_sim::{
-    ActivityMode, CraftKind, Gender, GovernmentForm, PersonId, SimWorld, SocialRole, TitleTier,
-    Trait,
+    ActivityMode, ClothingStyle, CraftKind, Gender, GovernmentForm, HeadwearStyle, PersonId,
+    SimWorld, SocialRole, TitleTier, Trait,
 };
 
 /// Renders a 32x32 RGBA procedural portrait for any `PersonId` in `SimWorld`.
@@ -112,7 +112,40 @@ pub fn render_portrait(world: &SimWorld, person_id: PersonId) -> RgbaBuffer {
     s.fill_rect(16 - sh_half, sh_y + 2, 2, 30 - (sh_y + 2), rgb_to_rgba(garment_dk, 255));
     s.fill_rect(16 + sh_half - 2, sh_y + 2, 2, 30 - (sh_y + 2), rgb_to_rgba(garment_dk, 255));
 
-    // Role shoulder accents
+    // Role shoulder accents + Material Culture ClothingStyle trims
+    let cult_aest = world.culture(person.culture_id).map(|c| c.aesthetics);
+    if let Some(ca) = cult_aest {
+        let trim_rgb = ca.accent_rgb;
+        match ca.clothing {
+            ClothingStyle::FurParka => {
+                // Thick pale fur collar framing neck
+                s.hline(10, 21, sh_y, [232, 224, 210, 255]);
+                s.hline(11, 20, sh_y + 1, [206, 196, 180, 255]);
+            }
+            ClothingStyle::KaftanRobe => {
+                // Diagonal ornate sash & gilded trim
+                s.line(11, sh_y + 1, 19, 29, rgb_to_rgba(trim_rgb, 255));
+            }
+            ClothingStyle::TogaSash => {
+                // Draped diagonal senator sash
+                s.line(9, sh_y + 1, 21, 29, rgb_to_rgba(trim_rgb, 255));
+                s.line(10, sh_y + 1, 22, 29, rgb_to_rgba(lighten(trim_rgb, 0.2), 255));
+            }
+            ClothingStyle::QuiltedCoat => {
+                // Vertical stitched quilting lines
+                for qx in [12, 16, 20] {
+                    s.vline(qx, sh_y + 2, 29, rgb_to_rgba(darken(garment, 0.62), 255));
+                }
+            }
+            ClothingStyle::BrigandineVest => {
+                // Riveted leather/iron studs
+                for &(rx, ry) in &[(11, sh_y + 3), (15, sh_y + 3), (19, sh_y + 3), (13, sh_y + 6), (17, sh_y + 6)] {
+                    s.set_rgb(rx, ry, [198, 206, 218]);
+                }
+            }
+            ClothingStyle::TunicCloak => {}
+        }
+    }
     if is_armored {
         // Steel pauldrons & gorget
         s.fill_rect(7, sh_y + 1, 5, 6, [176, 186, 202, 255]);
@@ -352,7 +385,34 @@ pub fn render_portrait(world: &SimWorld, person_id: PersonId) -> RgbaBuffer {
                 s.fill_rect(hx0 - 2, head_y, 2, head_h + 1, [44, 44, 56, 255]);
                 s.fill_rect(hx0 + head_w, head_y, 2, head_h + 1, [44, 44, 56, 255]);
             }
-            _ => {}
+            _ => {
+                // Cultural headwear cue for citizens/commoners/artisans
+                if let Some(ca) = cult_aest {
+                    let hat_c = ca.primary_rgb;
+                    let hat_dk = darken(hat_c, 0.72);
+                    match ca.headwear {
+                        HeadwearStyle::Turban => {
+                            s.fill_rect(hx0 - 1, head_y - 4, head_w + 2, 4, rgb_to_rgba(hat_c, 255));
+                            s.hline(hx0, hx0 + head_w - 1, head_y - 2, rgb_to_rgba(ca.accent_rgb, 255));
+                        }
+                        HeadwearStyle::FurCap => {
+                            s.fill_rect(hx0 - 1, head_y - 3, head_w + 2, 3, [142, 114, 86, 255]);
+                            s.hline(hx0 - 1, hx0 + head_w, head_y - 1, [224, 214, 198, 255]);
+                        }
+                        HeadwearStyle::KettleHelm => {
+                            s.fill_rect(hx0, head_y - 3, head_w, 2, [168, 178, 194, 255]);
+                            s.hline(hx0 - 2, hx0 + head_w + 1, head_y - 1, [128, 138, 154, 255]);
+                        }
+                        HeadwearStyle::Circlet => {
+                            s.hline(hx0, hx0 + head_w - 1, head_y - 1, rgb_to_rgba(ca.accent_rgb, 255));
+                        }
+                        HeadwearStyle::Hood => {
+                            s.fill_rect(hx0 - 1, head_y - 2, head_w + 2, 2, rgb_to_rgba(hat_dk, 255));
+                        }
+                        HeadwearStyle::None => {}
+                    }
+                }
+            }
         }
     }
 

@@ -25,12 +25,16 @@ pub fn step_season_gatherings_and_milestones(world: &mut SimWorld) {
     maybe_wandering_visitor(world);
 }
 
-/// Annual Named Age transitions, millennial recurring global crises, and epitaph backfill.
+/// Annual Named Age transitions, systemic crises, and monotonic milestone checks.
+/// (Epitaphs are generated strictly at death time.)
 pub fn step_year_history(world: &mut SimWorld) {
     update_milestones(world);
     evaluate_named_age_transition(world);
-    maybe_trigger_millennial_crisis(world);
-    backfill_notable_epitaphs(world);
+    crate::climate::maybe_trigger_systemic_crisis(world);
+    // Final end-of-year title/ruler reconciliation after `buildings::step_year_ecology_and_ruins`
+    // and `mystic::step_year_mystic` so ruined towns or late-year title changes never leave
+    // `duplicate_title_rulers` or `ruler_living_outside_ruled_realm`!
+    crate::titles::reconcile_all_titles(world);
 }
 
 /// Monotonically updates the 7-bit `SimWorld::milestones` array (never decrements!).
@@ -75,7 +79,8 @@ pub fn update_milestones(world: &mut SimWorld) {
     }
 
     if world.milestones.iter().all(|&b| b) {
-        return; // O(1) fast path once all 7 milestones are unlocked!
+        update_28_milestone_records(world);
+        return; // Fast path once all 7 legacy milestones are unlocked
     }
     let m0 = !world.milestones[0] && world.towns.iter().any(|t| t.alive && t.wall_tier >= 2);
     let m1 = !world.milestones[1]
@@ -183,6 +188,146 @@ pub fn update_milestones(world: &mut SimWorld) {
             }
         }
     }
+
+    update_28_milestone_records(world);
+}
+
+/// Monotonically records unlocked Wave 6 tiered `MilestoneRecord`s (`MilestoneKind::ALL`, 28 total).
+fn update_28_milestone_records(world: &mut SimWorld) {
+    use crate::types::{MilestoneKind, MilestoneRecord};
+    if world.milestone_records.len() >= MilestoneKind::ALL.len() {
+        return;
+    }
+    let year = world.clock.year;
+    let has = |k: MilestoneKind, recs: &[MilestoneRecord]| recs.iter().any(|r| r.kind == k);
+    let alive_pop = world.people.iter().filter(|p| p.alive).count();
+    let max_era = world.highest_era();
+
+    let candidates: [(MilestoneKind, bool, &str); 20] = [
+        (
+            MilestoneKind::FirstHearth,
+            world.towns.iter().any(|t| t.alive),
+            "The first permanent hearth was kindled.",
+        ),
+        (
+            MilestoneKind::FirstFarm,
+            world
+                .buildings
+                .iter()
+                .any(|b| b.kind == BuildingKind::FarmPlot),
+            "The first cultivated fields were ploughed.",
+        ),
+        (
+            MilestoneKind::FirstPier,
+            world.towns.iter().any(|t| t.alive && t.dock_tier >= 1),
+            "The first harbour pier opened the sea lanes.",
+        ),
+        (
+            MilestoneKind::FirstContact,
+            world.counters.physical_first_contacts > 0
+                || world.towns.iter().any(|t| !t.known_towns.is_empty()),
+            "Scouts established first contact between distant settlements.",
+        ),
+        (
+            MilestoneKind::FirstGuild,
+            !world.guilds.is_empty(),
+            "Burghers chartered the world's first trade guild.",
+        ),
+        (
+            MilestoneKind::FirstDuchy,
+            world
+                .titles
+                .iter()
+                .any(|t| t.dissolved_year.is_none() && t.tier >= TitleTier::Duchy),
+            "A regional lord elevated their demesne into a Duchy.",
+        ),
+        (
+            MilestoneKind::FirstKingdom,
+            world.milestones[1],
+            "Regional lords swore fealty beneath a royal crown.",
+        ),
+        (
+            MilestoneKind::FirstEmpire,
+            world
+                .titles
+                .iter()
+                .any(|t| t.dissolved_year.is_none() && t.tier == TitleTier::Empire),
+            "An imperial crown united kingdoms beneath a single sovereign.",
+        ),
+        (
+            MilestoneKind::GreatCathedralBuilt,
+            world.milestones[5],
+            "Generations raised a Great Cathedral or Monument.",
+        ),
+        (
+            MilestoneKind::FirstOverseasColony,
+            world.milestones[2],
+            "Seafarers planted the first overseas colony.",
+        ),
+        (
+            MilestoneKind::FirstInlandColony,
+            world.counters.inland_colonies_founded > 0,
+            "Pioneers established a permanent inland frontier settlement.",
+        ),
+        (
+            MilestoneKind::ThousandSouls,
+            alive_pop >= 1000,
+            "World population surpassed one thousand living souls.",
+        ),
+        (
+            MilestoneKind::TwoThousandSouls,
+            alive_pop >= 2000,
+            "World population surpassed two thousand living souls.",
+        ),
+        (
+            MilestoneKind::EraThreeReached,
+            max_era >= Era::Era3,
+            "Civilisation entered the High Medieval Era III.",
+        ),
+        (
+            MilestoneKind::EraFourReached,
+            max_era >= Era::Era4,
+            "Civilisation dawned into Era IV.",
+        ),
+        (
+            MilestoneKind::EraFiveReached,
+            max_era >= Era::Era5,
+            "Civilisation entered Era V.",
+        ),
+        (
+            MilestoneKind::EraSixReached,
+            max_era >= Era::Era6,
+            "Civilisation reached the Enlightenment Era VI.",
+        ),
+        (
+            MilestoneKind::FirstTradeLeague,
+            world
+                .pacts
+                .iter()
+                .any(|p| p.kind == crate::types::PactKind::TradeCharter),
+            "Merchant realms signed the first Trade Charter.",
+        ),
+        (
+            MilestoneKind::MasterworkHoard,
+            world.artifacts.len() >= 5,
+            "Five or more legendary artifacts circulated in the known world.",
+        ),
+        (
+            MilestoneKind::ThousandYears,
+            year >= 1000,
+            "A full millennium of recorded history endured.",
+        ),
+    ];
+
+    for (kind, unlocked, desc) in candidates {
+        if unlocked && !has(kind, &world.milestone_records) {
+            world.milestone_records.push(MilestoneRecord {
+                kind,
+                unlocked_year: year,
+                description: desc.to_string(),
+            });
+        }
+    }
 }
 
 /// Appends a causal entry to `SimWorld::chronicle`, links `sparked_by` -> `led_to`,
@@ -222,12 +367,126 @@ pub fn log_chronicle(
         return dup.id;
     }
 
-    // Strip any accidental baked-in "Why: " prefix so the UI never prints "Why: Why: ...".
-    let clean_why = why
+    // Strip any accidental baked-in "Why: " prefix and weave atmospheric apophenia phrasing
+    // via `narrative_db::format_apophenia_why` (never producing "Why: Why: ").
+    let raw_why = why
         .strip_prefix("Why: ")
         .or_else(|| why.strip_prefix("why: "))
         .unwrap_or(&why)
         .to_string();
+    let clean_why = crate::narrative_db::format_apophenia_why(world, category, raw_why);
+
+    if major {
+        let stu_bit: u8 = match category {
+            ChronicleCategory::War => 0,
+            ChronicleCategory::Politics => 1,
+            ChronicleCategory::Dynasty => 2,
+            ChronicleCategory::Economy => 3,
+            ChronicleCategory::Faith => 4,
+            ChronicleCategory::Tech => 5,
+            ChronicleCategory::Climate => 6,
+            ChronicleCategory::Mystic => 7,
+            _ => 8,
+        };
+        let _ = crate::narrative_db::record_stu_bit(world, stu_bit);
+    }
+
+    // Automatically wire causal `sparked_by` -> `led_to` links when no explicit parent was passed,
+    // matching recent (<= 2 years) events sharing the same town or actors along real causal chains.
+    let resolved_sparked_by = sparked_by.or_else(|| {
+        let lower_hl = headline.to_ascii_lowercase();
+        let is_effect_event = matches!(
+            category,
+            ChronicleCategory::War
+                | ChronicleCategory::Politics
+                | ChronicleCategory::Dynasty
+                | ChronicleCategory::Economy
+                | ChronicleCategory::Faith
+                | ChronicleCategory::Climate
+                | ChronicleCategory::Intrigue
+        );
+        if !is_effect_event {
+            return None;
+        }
+        world
+            .chronicle
+            .iter()
+            .rev()
+            .take(48)
+            .find(|prev| {
+                if cur_year > prev.year.saturating_add(2) {
+                    return false;
+                }
+                let same_town = town_id.is_some() && prev.town_id == town_id;
+                let shared_actor = !actors.is_empty()
+                    && actors.iter().any(|a| prev.actors.contains(a));
+                if !same_town && !shared_actor {
+                    return false;
+                }
+                let prev_hl = prev.headline.to_ascii_lowercase();
+                // Real causal edges:
+                // 1) Succession / Personal Union / Dynasty sparked by Death or Marriage
+                if (lower_hl.contains("inherited") || lower_hl.contains("united crowns") || lower_hl.contains("personal union"))
+                    && (prev_hl.contains("died") || prev_hl.contains("slain") || prev_hl.contains("executed") || prev_hl.contains("inherited"))
+                {
+                    return true;
+                }
+                // 2) War / Siege / Battle / Peace sparked by War, Faction, Strike, Succession, or Personal Union
+                if category == ChronicleCategory::War
+                    && (prev.category == ChronicleCategory::War
+                        || prev_hl.contains("faction")
+                        || prev_hl.contains("liberty")
+                        || prev_hl.contains("strike")
+                        || prev_hl.contains("united crowns")
+                        || prev_hl.contains("personal union")
+                        || prev_hl.contains("mutinied")
+                        || prev_hl.contains("raid"))
+                {
+                    return true;
+                }
+                // 3) Regime Shift / Commune / Charter / Assembly / Palace Coup / Bread Riot / Execution
+                if category == ChronicleCategory::Politics
+                    && (prev_hl.contains("strike")
+                        || prev_hl.contains("riot")
+                        || prev_hl.contains("revolt")
+                        || prev_hl.contains("coup")
+                        || prev_hl.contains("famine")
+                        || prev_hl.contains("ruin")
+                        || prev_hl.contains("tax")
+                        || prev_hl.contains("usury")
+                        || prev_hl.contains("faction")
+                        || prev_hl.contains("war")
+                        || prev_hl.contains("senate")
+                        || prev_hl.contains("parliament")
+                        || prev_hl.contains("commune")
+                        || prev_hl.contains("inherited"))
+                {
+                    return true;
+                }
+                // 4) Plague / Crisis / Gathering / Bounty / Guild chapter sparked by Gathering, War, or Plague
+                if (lower_hl.contains("plague") || lower_hl.contains("pestilence") || lower_hl.contains("superspreader"))
+                    && (prev_hl.contains("fair")
+                        || prev_hl.contains("tournament")
+                        || prev_hl.contains("pilgrimage")
+                        || prev_hl.contains("plague")
+                        || prev_hl.contains("siege"))
+                {
+                    return true;
+                }
+                // 5) Shared actor chain across Politics/War/Dynasty/Intrigue/Economy
+                shared_actor
+                    && prev.category != category
+                    && matches!(
+                        prev.category,
+                        ChronicleCategory::War
+                            | ChronicleCategory::Politics
+                            | ChronicleCategory::Dynasty
+                            | ChronicleCategory::Intrigue
+                            | ChronicleCategory::Economy
+                    )
+            })
+            .map(|e| e.id)
+    });
 
     let id = ChronicleId(world.chronicle.len() as u32);
     let resolved_tile = tile.or_else(|| town_id.and_then(|tid| world.town(tid).map(|t| t.center)));
@@ -242,11 +501,11 @@ pub fn log_chronicle(
         town_id,
         tile: resolved_tile,
         actors: actors.clone(),
-        sparked_by,
+        sparked_by: resolved_sparked_by,
         led_to: Vec::new(),
     };
     world.chronicle.push(entry);
-    if let Some(parent_id) = sparked_by {
+    if let Some(parent_id) = resolved_sparked_by {
         if let Some(parent) = world.chronicle.get_mut(parent_id.index()) {
             parent.led_to.push(id);
         }
@@ -528,23 +787,6 @@ pub fn generate_epitaph(world: &SimWorld, person_id: PersonId, cause: DeathCause
     )
 }
 
-fn backfill_notable_epitaphs(world: &mut SimWorld) {
-    let mut to_fill: Vec<(PersonId, DeathCause)> = Vec::new();
-    for p in &world.people {
-        if !p.alive && p.epitaph.is_none() && (p.age >= 16 || p.prestige >= 25) {
-            if let ActivityMode::Dead { cause, .. } = p.activity {
-                to_fill.push((p.id, cause));
-            }
-        }
-    }
-    for (pid, cause) in to_fill {
-        let ep = generate_epitaph(world, pid, cause);
-        if let Some(p) = world.person_mut(pid) {
-            p.epitaph = Some(ep);
-        }
-    }
-}
-
 fn maybe_host_peacetime_gathering(world: &mut SimWorld) {
     // Throttle repetitive gathering chronicle spam: at most 1 gathering every 3 years world-wide,
     // and each town waits at least 15 years between hosting gatherings!
@@ -619,8 +861,8 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
     };
 
     let mut champion_or_guest: Option<PersonId> = None;
-    
-    
+    let mut visiting_source_towns: Vec<TownId> = Vec::new();
+    let host_lm = world.town(host_town).map(|t| t.landmass_id).unwrap_or(0);
 
     let (headline, why) = match kind {
         GatheringKind::GrandMarketFair => {
@@ -638,6 +880,39 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
                         .collect()
                 })
                 .unwrap_or_default();
+
+            // Dispatch up to 2 real walking merchants from neighboring same-landmass partner towns!
+            for &partner in known_partners.iter().take(2) {
+                visiting_source_towns.push(partner);
+                let same_lm = world
+                    .town(partner)
+                    .is_some_and(|pt| pt.alive && !pt.gates_quarantined && (host_lm == 0 || pt.landmass_id == host_lm));
+                if same_lm {
+                    let walker = world.town(partner).and_then(|pt| {
+                        pt.residents.iter().copied().find(|&pid| {
+                            Some(pid) != world.inhabited_person
+                                && !crate::titles::is_sitting_ruler(world, pid)
+                                && world.person(pid).is_some_and(|p| {
+                                    p.alive
+                                        && (18..=58).contains(&p.age)
+                                        && !p.occupation_locked
+                                        && matches!(p.activity, ActivityMode::InTown { .. })
+                                        && matches!(p.role, crate::types::SocialRole::Burgher { .. })
+                                })
+                        })
+                    });
+                    if let Some(wpid) = walker {
+                        let _ = crate::travel::start_field_mission(
+                            world,
+                            wpid,
+                            crate::types::FieldMissionKind::Tournament(host_town),
+                            partner,
+                            tile,
+                            None,
+                        );
+                    }
+                }
+            }
 
             let host_culture = world.town(host_town).map(|t| t.culture_id);
             // Conserved fair revenue drawn from visiting partner towns' merchant purses (zero free money printing!)
@@ -709,6 +984,63 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
             ))
         }
         GatheringKind::KnightlyTournament => {
+            // Dispatch up to 3 real traveling knights/warriors from peaceful same-landmass partner towns!
+            let tourney_partners: Vec<TownId> = world
+                .town(host_town)
+                .map(|t| {
+                    t.known_towns
+                        .iter()
+                        .copied()
+                        .filter(|&other| {
+                            other != host_town
+                                && world.town(other).is_some_and(|ot| {
+                                    ot.alive
+                                        && ot.under_siege.is_none()
+                                        && !ot.gates_quarantined
+                                        && (host_lm == 0 || ot.landmass_id == host_lm)
+                                })
+                                && crate::diplomacy::can_towns_interact(world, host_town, other, true, false)
+                        })
+                        .take(3)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for &partner in &tourney_partners {
+                visiting_source_towns.push(partner);
+                let knight_opt = world.town(partner).and_then(|pt| {
+                    pt.residents
+                        .iter()
+                        .copied()
+                        .filter(|&pid| {
+                            Some(pid) != world.inhabited_person
+                                && !crate::titles::is_sitting_ruler(world, pid)
+                                && world.person(pid).is_some_and(|p| {
+                                    p.alive
+                                        && (18..=52).contains(&p.age)
+                                        && !p.occupation_locked
+                                        && matches!(p.activity, ActivityMode::InTown { .. })
+                                        && (p.is_knight || p.skills.combat >= 35)
+                                })
+                        })
+                        .max_by_key(|&pid| {
+                            world
+                                .person(pid)
+                                .map(|p| (p.is_knight, p.skills.combat))
+                                .unwrap_or((false, 0))
+                        })
+                });
+                if let Some(kpid) = knight_opt {
+                    let _ = crate::travel::start_field_mission(
+                        world,
+                        kpid,
+                        crate::types::FieldMissionKind::Tournament(host_town),
+                        partner,
+                        tile,
+                        None,
+                    );
+                }
+            }
+
             let residents = world
                 .town(host_town)
                 .map(|t| t.residents.clone())
@@ -761,6 +1093,48 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
                     format!("Won the Knightly Tournament at {}", town_name),
                     None,
                 );
+                // Tournament fellowship bond & jousting injury outcomes between top finalists!
+                if let Some(&(runner_up, _)) = entrants.get(1) {
+                    if world.rng.chance_pct(65) {
+                        crate::people::add_opinion_modifier(
+                            world,
+                            winner,
+                            runner_up,
+                            "Tournament comrade".to_string(),
+                            18,
+                            Some(15),
+                        );
+                        crate::people::add_opinion_modifier(
+                            world,
+                            runner_up,
+                            winner,
+                            "Tournament comrade".to_string(),
+                            18,
+                            Some(15),
+                        );
+                        if world.rng.chance_pct(35) {
+                            crate::people::set_relationship(
+                                world,
+                                winner,
+                                runner_up,
+                                crate::types::RelationshipKind::Friend,
+                            );
+                        }
+                    } else if !crate::people::is_town_fragile(world, host_town) {
+                        // Jousting tilt injury (non-lethal wound/bruise + memory)
+                        if let Some(rp) = world.person_mut(runner_up) {
+                            rp.health = rp.health.saturating_sub(12).max(25);
+                            rp.stress = rp.stress.saturating_add(8).min(100);
+                        }
+                        crate::people::add_memory_dedup(
+                            world,
+                            runner_up,
+                            format!("tourney_inj_{}_{}", host_town.0, world.clock.year),
+                            format!("Unhorsed in the lists at {}", town_name),
+                            Some(winner),
+                        );
+                    }
+                }
                 actual_prize
             } else {
                 0
@@ -797,8 +1171,7 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
                     *e = (*e).saturating_add(offering);
                 }
 
-                // Dispatch up to 2 real walking pilgrims from neighboring known same-landmass towns!
-                let host_lm = world.town(host_town).map(|t| t.landmass_id).unwrap_or(0);
+                // Dispatch up to 3 real walking pilgrims from neighboring known same-landmass towns!
                 let neighbor_towns: Vec<TownId> = world
                     .towns
                     .iter()
@@ -813,9 +1186,10 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
                             && t.known_towns.contains(&host_town)
                     })
                     .map(|t| t.id)
-                    .take(2)
+                    .take(3)
                     .collect();
                 for n_tid in neighbor_towns {
+                    visiting_source_towns.push(n_tid);
                     let walker = world.town(n_tid).and_then(|t| {
                         t.residents.iter().copied().find(|&pid| {
                             Some(pid) != world.inhabited_person
@@ -893,7 +1267,7 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
         world.counters.peacetime_gatherings_held.saturating_add(1);
 
     let actors = champion_or_guest.into_iter().collect();
-    log_chronicle(
+    let gathering_cid = log_chronicle(
         world,
         match kind {
             GatheringKind::GrandMarketFair => ChronicleCategory::Economy,
@@ -908,6 +1282,45 @@ pub fn host_peacetime_gathering(world: &mut SimWorld, host_town: TownId) -> Opti
         actors,
         None,
     );
+
+    // Superspreader plague risk: if any visiting partner town has an active plague, crowds can seed an outbreak!
+    let plagued_visitor = visiting_source_towns.iter().copied().find(|&vt| {
+        world
+            .town(vt)
+            .is_some_and(|t| t.plague_id.is_some() || t.plague_severity >= 15)
+    });
+    if let Some(src_plague_town) = plagued_visitor {
+        let host_pop_ok = world
+            .town(host_town)
+            .is_some_and(|t| t.alive && t.plague_id.is_none() && t.residents.len() >= 16);
+        if host_pop_ok && world.rng.chance_pct(35) {
+            let src_name = world
+                .town(src_plague_town)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| "a distant town".to_string());
+            crate::plague::spawn_plague_at_town(
+                world,
+                host_town,
+                Some(format!("The {} Gathering Pestilence", town_name)),
+                22,
+                "Crowded visitors from an infected town spread contagion through the gathering.",
+            );
+            log_chronicle(
+                world,
+                ChronicleCategory::Climate,
+                true,
+                format!("Superspreader plague struck {} during the gathering", town_name),
+                format!(
+                    "Travellers arriving from plagued {} carried sickness into the crowded festival.",
+                    src_name
+                ),
+                Some(host_town),
+                Some(tile),
+                Vec::new(),
+                Some(gathering_cid),
+            );
+        }
+    }
     Some(id)
 }
 
@@ -1070,16 +1483,15 @@ fn maybe_wandering_visitor(world: &mut SimWorld) {
 
 fn evaluate_named_age_transition(world: &mut SimWorld) {
     let year = world.clock.year;
+    // Sync any pre-existing NamedAges into `world.seen_ages` so no age title ever repeats.
+    for age in &world.named_ages {
+        world.seen_ages.insert(age.name.clone());
+    }
     let last_start = world.named_ages.last().map(|a| a.start_year).unwrap_or(1);
     if year < last_start.saturating_add(18) {
         return;
     }
 
-    let current_name = world
-        .named_ages
-        .last()
-        .map(|a| a.name.as_str())
-        .unwrap_or("");
     let highest_era = world.highest_era();
     let kingdoms = world
         .titles
@@ -1091,77 +1503,172 @@ fn evaluate_named_age_transition(world: &mut SimWorld) {
         .iter()
         .filter(|t| t.dissolved_year.is_none() && t.tier == TitleTier::Empire)
         .count();
+    let communes = world
+        .titles
+        .iter()
+        .filter(|t| {
+            t.dissolved_year.is_none()
+                && t.de_facto_liege.is_none()
+                && t.government == crate::types::GovernmentForm::PeasantCommune
+        })
+        .count();
+    let republics = world
+        .titles
+        .iter()
+        .filter(|t| {
+            t.dissolved_year.is_none()
+                && t.de_facto_liege.is_none()
+                && matches!(
+                    t.government,
+                    crate::types::GovernmentForm::MaritimeRepublic
+                        | crate::types::GovernmentForm::FreeCharteredCity
+                )
+        })
+        .count();
+    let theocracies = world
+        .titles
+        .iter()
+        .filter(|t| {
+            t.dissolved_year.is_none()
+                && t.de_facto_liege.is_none()
+                && t.government == crate::types::GovernmentForm::Theocracy
+        })
+        .count();
     let heavy_plague = world
         .plagues
         .iter()
         .any(|p| p.active && p.total_deaths >= 15);
+    let dominant_realm_name: Option<String> = world
+        .titles
+        .iter()
+        .filter(|t| {
+            t.dissolved_year.is_none()
+                && t.de_facto_liege.is_none()
+                && t.tier >= TitleTier::Kingdom
+        })
+        .max_by_key(|t| {
+            (
+                crate::titles::realm_towns(world, t.id).len(),
+                t.tier,
+                std::cmp::Reverse(t.id.0),
+            )
+        })
+        .map(|t| t.name.clone());
 
-    let candidate: Option<(&str, &str)> = if world.climate.cycle == ClimateCycle::LittleIceAge
-        && current_name != "Age of the Great Frost"
+    let unseen = |name: &str, seen: &std::collections::BTreeSet<String>| !seen.contains(name);
+
+    let candidate: Option<(String, String)> = if world.climate.cycle == ClimateCycle::LittleIceAge
+        && unseen("Age of the Great Frost", &world.seen_ages)
     {
         Some((
-            "Age of the Great Frost",
-            "Bitter winters gripped the world, testing granaries, hearths, and crowns alike.",
+            "Age of the Great Frost".to_string(),
+            "Bitter winters gripped the world, testing granaries, hearths, and crowns alike."
+                .to_string(),
         ))
     } else if world.climate.cycle == ClimateCycle::GreatDrought
-        && current_name != "Age of Scorching Skies"
+        && unseen("Age of Scorching Skies", &world.seen_ages)
     {
         Some((
-            "Age of Scorching Skies",
-            "Relentless summers parched fields and drove bitter contests for fertile valleys.",
+            "Age of Scorching Skies".to_string(),
+            "Relentless summers parched fields and drove bitter contests for fertile valleys."
+                .to_string(),
         ))
-    } else if heavy_plague && current_name != "Age of the Red Shroud" {
+    } else if heavy_plague && unseen("Age of the Red Shroud", &world.seen_ages) {
         Some((
-            "Age of the Red Shroud",
-            "Carrier-borne pestilence swept trade roads and harbours, reshaping dynasties.",
+            "Age of the Red Shroud".to_string(),
+            "Carrier-borne pestilence swept trade roads and harbours, reshaping dynasties."
+                .to_string(),
+        ))
+    } else if communes >= 1 && unseen("Age of the People's Communes", &world.seen_ages) {
+        Some((
+            "Age of the People's Communes".to_string(),
+            "Freeholders and tribunes broke noble estates and forged self-governing communes."
+                .to_string(),
         ))
     } else if highest_era >= Era::Era6
-        && current_name != "Age of Enlightenment and Grand Empires"
+        && unseen("Age of Enlightenment and Grand Empires", &world.seen_ages)
     {
         Some((
-            "Age of Enlightenment and Grand Empires",
-            "Universities, broadsheets, constitutional charters, and grand canals reshaped the known world.",
+            "Age of Enlightenment and Grand Empires".to_string(),
+            "Universities, broadsheets, constitutional charters, and grand canals reshaped the known world."
+                .to_string(),
         ))
     } else if highest_era >= Era::Era5
-        && current_name != "Age of Gunpowder and Absolutism"
+        && unseen("Age of Gunpowder and Absolutism", &world.seen_ages)
     {
         Some((
-            "Age of Gunpowder and Absolutism",
-            "Blackpowder regiments, star fortifications, and ocean-spanning galleons redefined royal power.",
+            "Age of Gunpowder and Absolutism".to_string(),
+            "Blackpowder regiments, star fortifications, and ocean-spanning galleons redefined royal power."
+                .to_string(),
         ))
     } else if (empires >= 1 || highest_era >= Era::Era4)
-        && current_name != "Age of Empires"
+        && unseen("Age of Empires", &world.seen_ages)
     {
         Some((
-            "Age of Empires",
-            "Grand sovereign crowns, steel arms, and monumental stone cities dominated the continent.",
+            "Age of Empires".to_string(),
+            "Grand sovereign crowns, steel arms, and monumental stone cities dominated the continent."
+                .to_string(),
         ))
     } else if world.counters.overseas_colonies_founded >= 2
-        && !world.named_ages.iter().any(|a| a.name == "Age of Sail and Discovery")
+        && unseen("Age of Sail and Discovery", &world.seen_ages)
     {
         Some((
-            "Age of Sail and Discovery",
-            "Caravels charted distant waters and planted overseas dominions across the sea.",
+            "Age of Sail and Discovery".to_string(),
+            "Caravels charted distant waters and planted overseas dominions across the sea."
+                .to_string(),
+        ))
+    } else if republics >= 2 && unseen("Age of Merchant Princes", &world.seen_ages) {
+        Some((
+            "Age of Merchant Princes".to_string(),
+            "Chartered republics, guild treasuries, and merchant fleets rivalled the feudal crowns."
+                .to_string(),
+        ))
+    } else if theocracies >= 1
+        && world.relics.len() >= 2
+        && unseen("Age of Faith and Relics", &world.seen_ages)
+    {
+        Some((
+            "Age of Faith and Relics".to_string(),
+            "Sacred shrines, monastic orders, and holy sees commanded devotion across the realm."
+                .to_string(),
         ))
     } else if highest_era >= Era::Era3
-        && !world.named_ages.iter().any(|a| a.name == "Age of Guilds and Cathedrals")
+        && unseen("Age of Guilds and Cathedrals", &world.seen_ages)
     {
         Some((
-            "Age of Guilds and Cathedrals",
-            "Chartered markets, master guilds, and towering cathedrals transformed medieval towns.",
+            "Age of Guilds and Cathedrals".to_string(),
+            "Chartered markets, master guilds, and towering cathedrals transformed medieval towns."
+                .to_string(),
         ))
-    } else if world.active_wars.len() >= 3 && current_name != "Age of Blood and Banners" {
+    } else if world.active_wars.len() >= 3
+        && unseen("Age of Blood and Banners", &world.seen_ages)
+    {
         Some((
-            "Age of Blood and Banners",
-            "Rival hosts marched across contested frontiers in a generation of relentless war.",
+            "Age of Blood and Banners".to_string(),
+            "Rival hosts marched across contested frontiers in a generation of relentless war."
+                .to_string(),
         ))
     } else if (highest_era >= Era::Era2 || kingdoms >= 1)
-        && !world.named_ages.iter().any(|a| a.name == "Age of Iron and Crowns")
+        && unseen("Age of Iron and Crowns", &world.seen_ages)
     {
         Some((
-            "Age of Iron and Crowns",
-            "Forged mail, stone walls, and feudal kingdoms rose from the frontier camps.",
+            "Age of Iron and Crowns".to_string(),
+            "Forged mail, stone walls, and feudal kingdoms rose from the frontier camps."
+                .to_string(),
         ))
+    } else if let Some(ref dom) = dominant_realm_name {
+        let dyn_name = format!("The {} Ascendancy", dom);
+        if unseen(&dyn_name, &world.seen_ages) && year >= last_start.saturating_add(45) {
+            Some((
+                dyn_name,
+                format!(
+                    "{} stood pre-eminent among the realms of the known world.",
+                    dom
+                ),
+            ))
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1170,144 +1677,23 @@ fn evaluate_named_age_transition(world: &mut SimWorld) {
         if let Some(prev) = world.named_ages.last_mut() {
             prev.end_year = Some(year);
         }
+        world.seen_ages.insert(new_name.clone());
         world.named_ages.push(NamedAge {
-            name: new_name.to_string(),
+            name: new_name.clone(),
             start_year: year,
             end_year: None,
-            summary: summary.to_string(),
+            summary: summary.clone(),
         });
         log_chronicle(
             world,
             ChronicleCategory::Politics,
             true,
             format!("The {} began", new_name),
-            summary.to_string(),
+            summary,
             None,
             None,
             Vec::new(),
             None,
         );
-    }
-}
-
-/// Recurring multi-century Global Crises across Y1..=Y1000+ (Great Pestilence, Little Ice Age,
-/// Great Schism, Revolutionary / Coalition Wave) on multi-decade cooldowns!
-fn maybe_trigger_millennial_crisis(world: &mut SimWorld) {
-    let year = world.clock.year;
-    if year < 60 || !year.is_multiple_of(15) || !world.rng.chance_pct(35) {
-        return;
-    }
-    // Enforce >= 45-year cooldown between major recurring global crises.
-    let recent_crisis = world.chronicle.iter().rev().take(120).any(|e| {
-        e.major
-            && year < e.year.saturating_add(45)
-            && e.headline.starts_with("Global Crisis:")
-    });
-    if recent_crisis {
-        return;
-    }
-
-    let living_towns: Vec<TownId> = world
-        .towns
-        .iter()
-        .filter(|t| t.alive && t.residents.len() >= 12)
-        .map(|t| t.id)
-        .collect();
-    if living_towns.is_empty() {
-        return;
-    }
-
-    match world.rng.gen_range_u32(0, 4) {
-        0 => {
-            // Great Pestilence (only on thriving towns >= 20 pop so crises scar without extinguishing small camps).
-            let big_towns: Vec<TownId> = living_towns
-                .iter()
-                .copied()
-                .filter(|&tid| world.town(tid).is_some_and(|t| t.residents.len() >= 20))
-                .collect();
-            if world.plagues.iter().all(|p| !p.active) && !big_towns.is_empty() {
-                let epicenter = big_towns[world.rng.gen_range_usize(big_towns.len())];
-                crate::plague::spawn_plague_at_town(
-                    world,
-                    epicenter,
-                    Some(format!("The Great Pestilence of Year {}", year)),
-                    28,
-                    "Global trade traffic carried a virulent new strain across crowded ports.",
-                );
-                log_chronicle(
-                    world,
-                    ChronicleCategory::Climate,
-                    true,
-                    format!("Global Crisis: The Great Pestilence of Year {}", year),
-                    "A generation-defining epidemic tested quarantines, apothecaries, and crowns."
-                        .to_string(),
-                    Some(epicenter),
-                    None,
-                    Vec::new(),
-                    None,
-                );
-            }
-        }
-        1 => {
-            // Little Ice Age climate shift!
-            world.climate.cycle = ClimateCycle::LittleIceAge;
-            world.climate.cycle_years_remaining = 12;
-            log_chronicle(
-                world,
-                ChronicleCategory::Climate,
-                true,
-                format!("Global Crisis: The Frost of Year {}", year),
-                "A bitter Little Ice Age chilled harvests and drove desperate winter migrations."
-                    .to_string(),
-                None,
-                None,
-                Vec::new(),
-                None,
-            );
-        }
-        2 => {
-            // Great Schism / Religious Upheaval!
-            for f in &mut world.faiths {
-                f.fervor = f.fervor.saturating_sub(15).max(20);
-            }
-            for &tid in living_towns.iter().take(4) {
-                if let Some(t) = world.town_mut(tid) {
-                    t.unrest = t.unrest.saturating_add(15).min(100);
-                }
-            }
-            log_chronicle(
-                world,
-                ChronicleCategory::Faith,
-                true,
-                format!("Global Crisis: The Great Schism of Year {}", year),
-                "Bitter doctrinal disputes shook temples and fueled reformist movements.".to_string(),
-                None,
-                None,
-                Vec::new(),
-                None,
-            );
-        }
-        _ => {
-            // Revolutionary / Constitutional Wave (especially in Era IV-VI)!
-            for &tid in living_towns.iter().take(5) {
-                if let Some(t) = world.town_mut(tid) {
-                    t.unrest = t.unrest.saturating_add(18).min(100);
-                    t.colonial_autonomy_desire =
-                        t.colonial_autonomy_desire.saturating_add(20).min(100);
-                }
-            }
-            log_chronicle(
-                world,
-                ChronicleCategory::Politics,
-                true,
-                format!("Global Crisis: The Charter Wave of Year {}", year),
-                "Broadsheets, guilds, and restless dominions demanded charters and liberty."
-                    .to_string(),
-                None,
-                None,
-                Vec::new(),
-                None,
-            );
-        }
     }
 }

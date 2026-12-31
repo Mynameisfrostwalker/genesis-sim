@@ -861,7 +861,8 @@ fn w5_multi_phase_battles_realistic_casualties_and_no_lingering_vfx() {
                 .and_then(|t| t.holder)
                 .and_then(|hid| world.person(hid))
                 .is_some_and(|p| p.alive && !matches!(p.activity, ActivityMode::Imprisoned { .. }));
-            if ra != rb && rb_ruler_free && !war::have_active_truce(&world, ra, rb) {
+            let already_at_war = war::are_realms_at_war(&world, ra, rb);
+            if ra != rb && rb_ruler_free && !war::have_active_truce(&world, ra, rb) && !already_at_war {
                 pair = Some((ra, ta.id, rb, tb.id));
                 break;
             }
@@ -968,7 +969,8 @@ fn w5_liberation_assault_recaptures_enemy_occupied_friendly_town() {
                 .and_then(|t| t.holder)
                 .and_then(|hid| world.person(hid))
                 .is_some_and(|p| p.alive && !matches!(p.activity, ActivityMode::Imprisoned { .. }));
-            if ra != rb && rb_ruler_free && !war::have_active_truce(&world, ra, rb) {
+            let already_at_war = war::are_realms_at_war(&world, ra, rb);
+            if ra != rb && rb_ruler_free && !war::have_active_truce(&world, ra, rb) && !already_at_war {
                 pair = Some((ra, ta.id, rb, tb.id));
                 break;
             }
@@ -1380,6 +1382,7 @@ fn w5_ruin_decay_clears_buildings_walls_preserves_artifacts_and_conserves_gold()
         buried_in_ruin: None,
         created_year: 1,
         times_changed_hands: 0,
+            provenance: Vec::new(),
     });
     if let Some(pid) = owner_pid {
         world.person_mut(pid).unwrap().artifacts.push(art_id);
@@ -1711,7 +1714,8 @@ fn w5_zero_horse_duplication_on_army_muster_and_disband_with_holy_order() {
                 .and_then(|t| t.holder)
                 .and_then(|hid| world.person(hid))
                 .is_some_and(|p| p.alive && !matches!(p.activity, ActivityMode::Imprisoned { .. }));
-            if ra != rb && rb_ruler_free && !war::have_active_truce(&world, ra, rb) {
+            let already_at_war = war::are_realms_at_war(&world, ra, rb);
+            if ra != rb && rb_ruler_free && !war::have_active_truce(&world, ra, rb) && !already_at_war {
                 pair = Some((ra, ta.id, rb, tb.id));
                 break;
             }

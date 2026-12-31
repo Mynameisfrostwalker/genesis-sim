@@ -11,9 +11,11 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
 use genesis_sim::{
-    text, titles, ActivityMode, BuildingKind, Era, FieldMissionKind, Gender, GoodKind,
-    HookStrength, LifePathProgress, OpinionBreakdown, Person, PersonId, PlayerCommand,
-    RelationshipKind, SocialRole, TechId, TownId, TownTask, WatchPin,
+    text, titles, ActivityMode, BannerShape, BuildingKind, CampId, ClothingStyle, CultureId, Era,
+    FaithId, FaithOrganization, FaithPrecept, FieldMissionKind, Gender, GoodKind, GuildId,
+    HeadwearStyle, HookStrength, LifePathProgress, OpinionBreakdown, Person, PersonId,
+    PhoneticProfile, PinnedEntity, PlayerCommand, PlazaPropStyle, RelationshipKind, RuinId,
+    SailStyle, SchemeId, SiteId, SocialRole, TechId, TownId, TownTask, WatchPin,
     LIFE_PATH_TOTAL_STEPS,
 };
 use std::collections::BTreeMap;
@@ -47,6 +49,18 @@ pub fn draw_right_inspector(app: &mut GenesisApp, ctx: &egui::Context) {
             Selection::Person(person_id) => {
                 draw_character_inspector(app, ctx, ui, person_id, &mut left_tooltip)
             }
+            Selection::Culture(culture_id) => draw_culture_inspector(app, ui, culture_id),
+            Selection::Faith(faith_id) => draw_faith_inspector(app, ui, faith_id),
+            Selection::Landmark(lm_id) => draw_landmark_inspector(app, ui, lm_id),
+            Selection::MythicSite(site_id) => draw_mythic_site_inspector(app, ui, site_id),
+            Selection::HistoricSite(hs_id) => draw_historic_site_inspector(app, ui, hs_id),
+            Selection::Ruin(ruin_id) => draw_ruin_inspector(app, ui, ruin_id),
+            Selection::Guild(gid) => draw_guild_inspector(app, ui, gid),
+            Selection::Domicile(did) => draw_domicile_inspector(app, ui, did),
+            Selection::SpyNetwork(snid) => draw_spy_network_inspector(app, ui, snid),
+            Selection::Camp(cid) => draw_camp_inspector(app, ui, cid),
+            Selection::TradePost(tpid) => draw_trade_post_inspector(app, ui, tpid),
+            Selection::Scheme(sid) => draw_scheme_inspector(app, ui, sid),
             Selection::None => {}
         });
 
@@ -156,6 +170,28 @@ fn draw_town_inspector(
                 app.selection = Selection::None;
                 return;
             }
+            if ui
+                .add_enabled(
+                    !app.nav_forward.is_empty(),
+                    egui::Button::new(RichText::new(">").strong().size(12.0))
+                        .min_size(Vec2::new(22.0, 24.0)),
+                )
+                .on_hover_text("Inspector Forward")
+                .clicked()
+            {
+                app.nav_go_forward();
+            }
+            if ui
+                .add_enabled(
+                    !app.nav_back.is_empty(),
+                    egui::Button::new(RichText::new("<").strong().size(12.0))
+                        .min_size(Vec2::new(22.0, 24.0)),
+                )
+                .on_hover_text("Inspector Back")
+                .clicked()
+            {
+                app.nav_go_back();
+            }
             let pinned = app.world.watch_pins.contains(&WatchPin::Town(town_id));
             if ui
                 .add(theme::gold_button(if pinned { "★" } else { "☆" }, pinned).min_size(Vec2::new(24.0, 24.0)))
@@ -163,6 +199,12 @@ fn draw_town_inspector(
                 .clicked()
             {
                 app.execute_cmd(PlayerCommand::ToggleWatchPin(WatchPin::Town(town_id)));
+                let ent = PinnedEntity::Town(town_id);
+                if app.world.watch_pins.contains(&WatchPin::Town(town_id)) {
+                    app.world.pinned_entities.insert(ent);
+                } else {
+                    app.world.pinned_entities.remove(&ent);
+                }
             }
             if ui
                 .add(theme::gold_button("Go", false).min_size(Vec2::new(24.0, 24.0)))
@@ -265,6 +307,151 @@ fn draw_town_overview(
             });
         ui.add_space(4.0);
     }
+
+    // 1b. Town Control, Exclave, Literacy, Former Names, Dormant Techs & Stacked Demographic Bar
+    theme::section_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let ctrl_col = if town.control >= 75 {
+                theme::GOOD_GREEN
+            } else if town.control >= 40 {
+                theme::WARN_AMBER
+            } else {
+                theme::BAD_RED
+            };
+            ui.label(
+                RichText::new(format!("Control: {}%", town.control))
+                    .color(ctrl_col)
+                    .strong()
+                    .size(11.5),
+            );
+            ui.label(
+                RichText::new(format!("Literacy: {}%", town.literacy_pct))
+                    .color(theme::MYTHIC_CYAN)
+                    .size(11.5),
+            );
+            ui.label(
+                RichText::new(format!("Crowding: {}%", town.crowding_bp / 100))
+                    .color(if town.crowding_bp >= 9_500 { theme::BAD_RED } else if town.crowding_bp >= 7_500 { theme::WARN_AMBER } else { theme::TEXT_MUTED })
+                    .size(11.0),
+            );
+            if town.is_exclave {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(80, 42, 24))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(5, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("EXCLAVE")
+                                .color(theme::WARN_AMBER)
+                                .strong()
+                                .size(10.0),
+                        );
+                    });
+            }
+        });
+        if !town.former_names.is_empty() {
+            let names: Vec<String> = town
+                .former_names
+                .iter()
+                .map(|fnr| format!("{} (Y{})", fnr.name, fnr.renamed_year))
+                .collect();
+            ui.label(
+                RichText::new(format!("Formerly: {}", names.join(", ")))
+                    .color(theme::TEXT_MUTED)
+                    .italics()
+                    .size(10.5),
+            );
+        }
+        if !town.dormant_techs.is_empty() {
+            let dt: Vec<&str> = town.dormant_techs.iter().map(|t| t.label()).collect();
+            ui.label(
+                RichText::new(format!("Dormant Techs (unkept): {}", dt.join(", ")))
+                    .color(theme::WARN_AMBER)
+                    .size(10.5),
+            );
+        }
+        ui.label(
+            RichText::new(format!(
+                "Wild Food Base: {} | Sustainable Food EMA: {}",
+                town.wild_food_base, town.sustainable_food_ema
+            ))
+            .color(theme::TEXT_MUTED)
+            .size(10.5),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Pacification Dread: {}% | Rebel Org: {}% | Rebel War Chest: {}g",
+                town.pacification_dread, town.rebel_organization, town.rebel_war_chest
+            ))
+            .color(if town.rebel_organization >= 50 {
+                theme::BAD_RED
+            } else if town.pacification_dread >= 40 {
+                theme::WARN_AMBER
+            } else {
+                theme::TEXT_MUTED
+            })
+            .size(10.5),
+        );
+        if !town.last_unrest_breakdown.is_empty() {
+            ui.add_space(2.0);
+            ui.label(RichText::new("Unrest / Revolt Drivers:").color(theme::WARN_AMBER).strong().size(10.5));
+            for cause in town.last_unrest_breakdown.iter().take(4) {
+                ui.label(RichText::new(format!("  • {}", cause)).color(theme::TEXT_PRIMARY).size(10.0));
+            }
+        }
+
+        // Inline stacked demographic bar (Commoners / Burghers / Clergy / Nobles)
+        let mut c_cnt = 0u32;
+        let mut b_cnt = 0u32;
+        let mut cl_cnt = 0u32;
+        let mut n_cnt = 0u32;
+        for &pid in &town.residents {
+            if let Some(p) = app.world.person(pid) {
+                if !p.alive {
+                    continue;
+                }
+                match p.role {
+                    SocialRole::Burgher { .. } => b_cnt += 1,
+                    SocialRole::Clergy { .. } => cl_cnt += 1,
+                    SocialRole::Ruler { .. }
+                    | SocialRole::LandedNoble { .. }
+                    | SocialRole::ImpoverishedGentry { .. } => n_cnt += 1,
+                    _ => c_cnt += 1,
+                }
+            }
+        }
+        let total = (c_cnt + b_cnt + cl_cnt + n_cnt).max(1);
+        ui.add_space(3.0);
+        ui.label(
+            RichText::new(format!(
+                "Estates: Commoners {} | Burghers {} | Clergy {} | Nobles {}",
+                c_cnt, b_cnt, cl_cnt, n_cnt
+            ))
+            .color(theme::TEXT_MUTED)
+            .size(10.5),
+        );
+        let bar_w = ui.available_width().max(60.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 9.0), Sense::hover());
+        let pntr = ui.painter();
+        let segs = [
+            (c_cnt, Color32::from_rgb(138, 128, 110)),
+            (b_cnt, Color32::from_rgb(76, 154, 198)),
+            (cl_cnt, theme::FAITH_VIOLET),
+            (n_cnt, theme::GOLD_BRIGHT),
+        ];
+        let mut x = rect.min.x;
+        for (cnt, col) in segs {
+            if cnt == 0 {
+                continue;
+            }
+            let sw = (cnt as f32 / total as f32) * rect.width();
+            let sr = Rect::from_min_max(Pos2::new(x, rect.min.y), Pos2::new((x + sw).min(rect.max.x), rect.max.y));
+            pntr.rect_filled(sr, 0.0, col);
+            x += sw;
+        }
+        pntr.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, theme::BORDER), StrokeKind::Inside);
+    });
+    ui.add_space(4.0);
 
     // 2. Treasury, Debt & Housing Summary
     theme::section_card(ui, |ui| {
@@ -753,10 +940,15 @@ fn draw_town_overview(
                             .size(12.0),
                     );
                     ui.label(RichText::new(site.kind.effect_summary()).color(theme::TEXT_PRIMARY).size(11.5));
+                    let cd_note = if site.cooldown_until_year > app.world.clock.year {
+                        format!(" | Cooldown until Y{}", site.cooldown_until_year)
+                    } else {
+                        String::new()
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "Delves completed: {} | Active ticks: {}",
-                            site.delves_completed, site.effect_ticks
+                            "Delves completed: {} | Active ticks: {}{}",
+                            site.delves_completed, site.effect_ticks, cd_note
                         ))
                         .color(theme::TEXT_MUTED)
                         .size(10.5),
@@ -1469,10 +1661,26 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
     theme::section_card(ui, |ui| {
         if let Some(cult) = app.world.culture(town.culture_id) {
             let trads: Vec<&str> = cult.traditions.iter().map(|t| t.label()).collect();
+            let cult_id = cult.id;
+            let cult_name = cult.name.clone();
+            let cult_ethos = cult.ethos;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Culture:").color(theme::TEXT_MUTED).size(12.0));
+                if ui
+                    .link(
+                        RichText::new(&cult_name)
+                            .strong()
+                            .size(12.0),
+                    )
+                    .clicked()
+                {
+                    app.select_culture(cult_id);
+                }
+            });
             ui.label(
-                RichText::new(format!("Culture: {} ({})", cult.name, town.way_of_life.label()))
-                    .strong()
-                    .size(12.0),
+                RichText::new(format!("Way of Life: {}", town.way_of_life.label()))
+                    .color(theme::TEXT_MUTED)
+                    .size(11.0),
             );
             if !trads.is_empty() {
                 ui.label(
@@ -1481,6 +1689,38 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
                         .size(11.0),
                 );
             }
+            if cult_ethos != [0, 0, 0, 0] {
+                ui.label(
+                    RichText::new(format!(
+                        "Ethos: Martial {:+} | Mercantile {:+} | Pious {:+} | Traditional {:+}",
+                        cult_ethos[0], cult_ethos[1], cult_ethos[2], cult_ethos[3]
+                    ))
+                    .color(theme::TEXT_MUTED)
+                    .size(10.5),
+                );
+            }
+        }
+        if !town.shipyard_queue.is_empty() {
+            let sq: Vec<String> = town
+                .shipyard_queue
+                .iter()
+                .map(|(sk, days)| {
+                    let sname = match sk {
+                        genesis_sim::ShipKind::FishingBoat => "Fishing Boat",
+                        genesis_sim::ShipKind::TradeCog => "Trade Cog",
+                        genesis_sim::ShipKind::ExplorerCaravel => "Explorer Caravel",
+                        genesis_sim::ShipKind::WarGalley => "War Galley",
+                        genesis_sim::ShipKind::TroopTransport => "Troop Transport",
+                        genesis_sim::ShipKind::CorsairRaider => "Corsair Raider",
+                    };
+                    format!("{} ({}d)", sname, days)
+                })
+                .collect();
+            ui.label(
+                RichText::new(format!("Shipyard Queue: {}", sq.join(", ")))
+                    .color(theme::MYTHIC_CYAN)
+                    .size(11.0),
+            );
         }
 
         ui.label(
@@ -1534,15 +1774,21 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
 
         // Faith
         if let Some(fid) = town.faith_id {
+            let mut open_faith = false;
             if let Some(f) = app.world.faith(fid) {
                 let docs: Vec<&str> = f.doctrines.iter().map(|d| d.label()).collect();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("Faith: {} (Fervor {}%)", f.name, f.fervor))
-                            .color(theme::FAITH_VIOLET)
-                            .strong()
-                            .size(11.5),
-                    );
+                    if ui
+                        .link(
+                            RichText::new(format!("Faith: {} (Fervor {}%)", f.name, f.fervor))
+                                .color(theme::FAITH_VIOLET)
+                                .strong()
+                                .size(11.5),
+                        )
+                        .clicked()
+                    {
+                        open_faith = true;
+                    }
                     if let Some(hof) = f.head_of_faith {
                         if ui
                             .link(RichText::new(format!("Head: {}", app.world.full_name(hof))).size(11.0))
@@ -1583,6 +1829,9 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
                             .size(10.5),
                     );
                 }
+            }
+            if open_faith {
+                app.select_faith(fid);
             }
         } else {
             ui.label(RichText::new("Faith: Local folk shrines (no organized faith)").color(theme::TEXT_MUTED).size(11.0));
@@ -1745,6 +1994,20 @@ fn draw_town_politics(app: &mut GenesisApp, ui: &mut egui::Ui, town: &genesis_si
         if let Some(top) = app.world.title(top_id).cloned() {
             let player_is_sovereign = app.world.inhabited_person.is_some() && app.world.inhabited_person == top.holder;
             ui.label(RichText::new("Realm Council:").strong().size(11.5));
+            if top.threat > 0 || top.rally_cooldown_days > 0 {
+                let mut status_bits: Vec<String> = Vec::new();
+                if top.threat > 0 {
+                    status_bits.push(format!("Threat: {}", top.threat));
+                }
+                if top.rally_cooldown_days > 0 {
+                    status_bits.push(format!("Rally Cooldown: {}d", top.rally_cooldown_days));
+                }
+                ui.label(
+                    RichText::new(status_bits.join(" | "))
+                        .color(if top.threat >= 50 { theme::BAD_RED } else { theme::WARN_AMBER })
+                        .size(10.5),
+                );
+            }
             ui.horizontal_wrapped(|ui| {
                 for seat in genesis_sim::CouncilSeat::ALL {
                     if let Some(holder) = top.council.get(seat) {
@@ -2183,6 +2446,28 @@ fn draw_character_inspector(
             {
                 app.selection = Selection::None;
             }
+            if ui
+                .add_enabled(
+                    !app.nav_forward.is_empty(),
+                    egui::Button::new(RichText::new(">").strong().size(12.0))
+                        .min_size(Vec2::new(22.0, 24.0)),
+                )
+                .on_hover_text("Inspector Forward")
+                .clicked()
+            {
+                app.nav_go_forward();
+            }
+            if ui
+                .add_enabled(
+                    !app.nav_back.is_empty(),
+                    egui::Button::new(RichText::new("<").strong().size(12.0))
+                        .min_size(Vec2::new(22.0, 24.0)),
+                )
+                .on_hover_text("Inspector Back")
+                .clicked()
+            {
+                app.nav_go_back();
+            }
         });
     });
 
@@ -2252,18 +2537,39 @@ fn draw_character_inspector(
                 Gender::Male => "Man",
                 Gender::Female => "Woman",
             };
-            let home_name = app
-                .world
-                .town(person.home_town)
-                .map(|t| t.name.as_str())
-                .unwrap_or("Wanderer");
             let role_str = format_social_role(&app.world, &person);
+            // Fix Character Header mismatch: show primary title realm (with double prefixes stripped)
+            // instead of `home_town` when the character holds or regents a title.
+            let realm_str = if let Some(tid) = titles::primary_title(&app.world, person.id) {
+                app.world
+                    .title(tid)
+                    .map(|t| titles::strip_tier_prefix(&t.name))
+                    .unwrap_or_else(|| "Unknown Realm".to_string())
+            } else if let Some(home) = app.world.town(person.home_town) {
+                home.name.clone()
+            } else {
+                "Wanderer".to_string()
+            };
 
             ui.label(
-                RichText::new(format!("{}, {} | {} of {}", sex, person.age, role_str, home_name))
+                RichText::new(format!("{}, {} | {} of {}", sex, person.age, role_str, realm_str))
                     .color(theme::GOLD_BRIGHT)
                     .size(11.5),
             );
+            if person.stress >= 90 {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(120, 24, 34))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("MENTAL BREAK (Stress {}%)", person.stress))
+                                .color(Color32::from_rgb(255, 220, 220))
+                                .strong()
+                                .size(10.5),
+                        );
+                    });
+            }
 
             if let Some(house) = app.world.house(person.house_id) {
                 let is_head = house.head_id == Some(person_id);
@@ -2332,6 +2638,12 @@ fn draw_character_inspector(
                         .clicked()
                     {
                         app.execute_cmd(PlayerCommand::ToggleWatchPin(WatchPin::Person(person_id)));
+                        let ent = PinnedEntity::Person(person_id);
+                        if app.world.watch_pins.contains(&WatchPin::Person(person_id)) {
+                            app.world.pinned_entities.insert(ent);
+                        } else {
+                            app.world.pinned_entities.remove(&ent);
+                        }
                     }
 
                     if ui.add(theme::gold_button("Dynasty", false)).clicked() {
@@ -2656,9 +2968,18 @@ fn draw_char_sheet(
     theme::section_card(ui, |ui| {
         ui.label(RichText::new("Faith & Culture").color(theme::GOLD).strong().size(11.5));
         if let Some(fid) = person.faith_id {
+            let mut open_faith = false;
             if let Some(f) = app.world.faith(fid) {
                 let docs: Vec<&str> = f.doctrines.iter().map(|d| d.label()).collect();
-                ui.label(RichText::new(format!("Faith: {}", f.name)).color(theme::FAITH_VIOLET).size(11.5));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Faith:").color(theme::TEXT_MUTED).size(11.5));
+                    if ui
+                        .link(RichText::new(&f.name).color(theme::FAITH_VIOLET).size(11.5))
+                        .clicked()
+                    {
+                        open_faith = true;
+                    }
+                });
                 if let Some(hof) = f.head_of_faith {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Head of Faith:").color(theme::TEXT_MUTED).size(11.0));
@@ -2669,12 +2990,20 @@ fn draw_char_sheet(
                 }
                 ui.label(RichText::new(format!("Doctrines: {}", docs.join(", "))).color(theme::TEXT_MUTED).size(11.0));
             }
+            if open_faith {
+                app.select_faith(fid);
+            }
         } else {
             ui.label(RichText::new("Faith: Unorganized folk custom").color(theme::TEXT_MUTED).size(11.0));
         }
 
-        if let Some(c) = app.world.culture(person.culture_id) {
-            ui.label(RichText::new(format!("Culture: {}", c.name)).size(11.5));
+        if let Some((cid, cname)) = app.world.culture(person.culture_id).map(|c| (c.id, c.name.clone())) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Culture:").color(theme::TEXT_MUTED).size(11.5));
+                if ui.link(RichText::new(&cname).size(11.5)).clicked() {
+                    app.select_culture(cid);
+                }
+            });
         }
         if let Some(home) = app.world.town(person.home_town) {
             ui.horizontal(|ui| {
@@ -2683,6 +3012,29 @@ fn draw_char_sheet(
                     jump_town = Some(home.id);
                 }
             });
+        }
+        if let Some(wid) = person.workplace {
+            if let Some(b) = app.world.buildings.get(wid.index()) {
+                ui.label(
+                    RichText::new(format!("Workplace: at {}", b.kind.tier_label(b.tier)))
+                        .color(theme::GOLD)
+                        .size(11.0),
+                );
+            }
+        }
+        if let genesis_sim::ActivityMode::InFieldMission { mission: fm } = &person.activity {
+            if let Some(pact) = fm.pending_proposal {
+                let tgt = fm
+                    .target_realm
+                    .and_then(|rid| app.world.title(rid))
+                    .map(|t| t.name.as_str())
+                    .unwrap_or("foreign court");
+                ui.label(
+                    RichText::new(format!("Envoy Proposal: {} -> {}", pact.label(), tgt))
+                        .color(theme::MYTHIC_CYAN)
+                        .size(11.0),
+                );
+            }
         }
     });
 
@@ -2763,6 +3115,19 @@ fn draw_char_sheet(
                             .color(if art.is_mythic { theme::MYTHIC_CYAN } else { theme::TEXT_MUTED })
                             .size(10.5),
                     );
+                    if !art.provenance.is_empty() {
+                        let hops: Vec<String> = art
+                            .provenance
+                            .iter()
+                            .take(5)
+                            .map(|h| format!("Y{}: {} ({})", h.year, h.holder_name, h.town_name))
+                            .collect();
+                        ui.label(
+                            RichText::new(format!("  Provenance: {}", hops.join(" -> ")))
+                                .color(theme::TEXT_MUTED)
+                                .size(10.0),
+                        );
+                    }
                     if resp.hovered() {
                         *left_tooltip = Some((
                             resp.rect.left_top(),
@@ -3224,38 +3589,110 @@ fn draw_char_mind(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
         }
     });
 
-    // 2. Active Schemes
-    let schemes: Vec<_> = app
+    // 2. Active Schemes (clickable to open Scheme Inspector!)
+    let schemes: Vec<(genesis_sim::SchemeId, String, Color32)> = app
         .world
         .schemes
         .iter()
         .filter(|s| s.active && (s.owner_id == person.id || s.target_id == person.id))
+        .map(|s| {
+            let target_nm = app.world.full_name(s.target_id);
+            let owner_nm = app.world.full_name(s.owner_id);
+            let txt = format!(
+                "{}: {} -> {} ({}% prog | {}% chance | {}% secrecy | {} agents)",
+                s.kind.label(),
+                owner_nm,
+                target_nm,
+                s.progress,
+                s.success_chance,
+                s.secrecy,
+                s.agents.len()
+            );
+            let col = if s.kind.is_hostile() { theme::BAD_RED } else { theme::GOOD_GREEN };
+            (s.id, txt, col)
+        })
         .collect();
     theme::section_card(ui, |ui| {
         ui.label(RichText::new("Active Schemes").color(theme::INTRIGUE_MAGENTA).strong().size(12.0));
         if schemes.is_empty() {
             ui.label(RichText::new("No active schemes.").color(theme::TEXT_MUTED).size(11.0));
         } else {
-            for s in schemes {
-                let target_nm = app.world.full_name(s.target_id);
-                let owner_nm = app.world.full_name(s.owner_id);
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {} -> {} ({}% prog | {}% chance | {}% secrecy | {} agents)",
-                        s.kind.label(),
-                        owner_nm,
-                        target_nm,
-                        s.progress,
-                        s.success_chance,
-                        s.secrecy,
-                        s.agents.len()
-                    ))
-                    .color(if s.kind.is_hostile() { theme::BAD_RED } else { theme::GOOD_GREEN })
-                    .size(11.0),
-                );
+            for (sid, txt, col) in schemes {
+                if ui.link(RichText::new(txt).color(col).size(11.0)).clicked() {
+                    app.set_selection(Selection::Scheme(sid));
+                }
             }
         }
     });
+
+    // 2b. NotableMemoryBank (with CoreMemory highlighted in bright magenta & cross-section dedup!)
+    let mut displayed_memory_keys: std::collections::BTreeSet<(u32, String)> = std::collections::BTreeSet::new();
+    let norm_mem = |s: &str| -> String {
+        s.trim()
+            .to_ascii_lowercase()
+            .trim_end_matches('.')
+            .to_string()
+    };
+    if let Some(bank) = &person.memory_bank {
+        theme::section_card(ui, |ui| {
+            ui.label(RichText::new("Notable Memories").color(theme::GOLD_BRIGHT).strong().size(12.0));
+            if let Some(core) = &bank.core {
+                displayed_memory_keys.insert((core.year, norm_mem(&core.text)));
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(64, 18, 58))
+                    .stroke(Stroke::new(1.2_f32, Color32::from_rgb(255, 64, 220)))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!("CORE MEMORY (Y{} - {})", core.year, format_memory_tag(&core.tag)))
+                                .color(Color32::from_rgb(255, 96, 232))
+                                .strong()
+                                .size(11.0),
+                        );
+                        ui.label(
+                            RichText::new(&core.text)
+                                .color(Color32::from_rgb(255, 220, 250))
+                                .size(11.0),
+                        );
+                    });
+                ui.add_space(3.0);
+            }
+            let personal_dedup: Vec<_> = bank
+                .personal
+                .iter()
+                .take(6)
+                .filter(|m| displayed_memory_keys.insert((m.year, norm_mem(&m.text))))
+                .collect();
+            if !personal_dedup.is_empty() {
+                ui.label(RichText::new("Personal:").color(theme::GOLD).size(10.5).strong());
+                for mem in personal_dedup {
+                    ui.label(
+                        RichText::new(format!("  Y{} [{}]: {}", mem.year, format_memory_tag(&mem.tag), mem.text))
+                            .color(theme::TEXT_PRIMARY)
+                            .size(10.5),
+                    );
+                }
+            }
+            let world_dedup: Vec<_> = bank
+                .world
+                .iter()
+                .take(6)
+                .filter(|m| displayed_memory_keys.insert((m.year, norm_mem(&m.text))))
+                .collect();
+            if !world_dedup.is_empty() {
+                ui.label(RichText::new("World:").color(theme::MYTHIC_CYAN).size(10.5).strong());
+                for mem in world_dedup {
+                    ui.label(
+                        RichText::new(format!("  Y{} [{}]: {}", mem.year, format_memory_tag(&mem.tag), mem.text))
+                            .color(theme::TEXT_PRIMARY)
+                            .size(10.5),
+                    );
+                }
+            }
+        });
+    }
 
     // 3. Epitaph (if deceased) & Deduplicated Memories
     if let Some(ep) = &person.epitaph {
@@ -3267,10 +3704,19 @@ fn draw_char_mind(app: &mut GenesisApp, ui: &mut egui::Ui, person: &Person) {
 
     theme::section_card(ui, |ui| {
         ui.label(RichText::new("Memories").color(theme::GOLD).strong().size(12.0));
-        if person.memories.is_empty() {
+        let mems: Vec<_> = person
+            .memories
+            .iter()
+            .rev()
+            .filter(|m| displayed_memory_keys.insert((m.year, norm_mem(&m.text))))
+            .take(25)
+            .collect();
+        if mems.is_empty() && displayed_memory_keys.is_empty() {
             ui.label(RichText::new("A quiet life so far.").color(theme::TEXT_MUTED).size(11.0));
+        } else if mems.is_empty() {
+            ui.label(RichText::new("No additional memories beyond Notable Memories above.").color(theme::TEXT_MUTED).size(10.5));
         } else {
-            for mem in person.memories.iter().rev().take(25) {
+            for mem in mems {
                 ui.label(
                     RichText::new(format!("Y{} {}: {}", mem.year, mem.season.short(), mem.text))
                         .color(theme::TEXT_PRIMARY)
@@ -3437,6 +3883,8 @@ pub fn describe_activity(world: &genesis_sim::SimWorld, person: &Person) -> Stri
             FieldMissionKind::RefugeeFlight(_) => "Fleeing war or pestilence".to_string(),
             FieldMissionKind::ExileRefuge(_) => "Seeking refuge abroad".to_string(),
             FieldMissionKind::CampMarch(_) => "Marching with their landless company".to_string(),
+            FieldMissionKind::EconomicMigrant => "Migrating in search of wages and hearth".to_string(),
+            FieldMissionKind::RefugeeExodus => "Fleeing famine and ruin with family".to_string(),
         },
         ActivityMode::InTown { task } => match task {
             TownTask::Sleeping => "Sleeping, because night has fallen".to_string(),
@@ -3469,4 +3917,1008 @@ pub fn describe_activity(world: &genesis_sim::SimWorld, person: &Person) -> Stri
             other => other.describe().to_string(),
         },
     }
+}
+
+// ============================================================================
+// Culture & Faith Inspectors (Wave 6)
+// ============================================================================
+
+fn inspector_nav_header(app: &mut GenesisApp, ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    inspector_nav_header_pin(app, ui, title, subtitle, None);
+}
+
+fn inspector_nav_header_pin(
+    app: &mut GenesisApp,
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    pin_entity: Option<PinnedEntity>,
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width(214.0);
+            ui.label(
+                RichText::new(title)
+                    .color(theme::TEXT_PRIMARY)
+                    .strong()
+                    .size(18.0),
+            );
+            ui.label(RichText::new(subtitle).color(theme::TEXT_MUTED).size(11.0));
+        });
+        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("X").strong().size(13.0))
+                        .min_size(Vec2::new(24.0, 24.0)),
+                )
+                .clicked()
+            {
+                app.selection = Selection::None;
+            }
+            if ui
+                .add_enabled(
+                    !app.nav_forward.is_empty(),
+                    egui::Button::new(RichText::new(">").strong().size(12.0))
+                        .min_size(Vec2::new(22.0, 24.0)),
+                )
+                .on_hover_text("Inspector Forward")
+                .clicked()
+            {
+                app.nav_go_forward();
+            }
+            if ui
+                .add_enabled(
+                    !app.nav_back.is_empty(),
+                    egui::Button::new(RichText::new("<").strong().size(12.0))
+                        .min_size(Vec2::new(22.0, 24.0)),
+                )
+                .on_hover_text("Inspector Back")
+                .clicked()
+            {
+                app.nav_go_back();
+            }
+            if let Some(ent) = pin_entity {
+                let pinned = app.world.pinned_entities.contains(&ent);
+                if ui
+                    .add(theme::gold_button(if pinned { "★" } else { "☆" }, pinned).min_size(Vec2::new(24.0, 24.0)))
+                    .on_hover_text("Pin/Unpin on Pinboard")
+                    .clicked()
+                {
+                    app.toggle_pinned_entity(ent);
+                }
+            }
+        });
+    });
+    ui.separator();
+}
+
+/// Converts raw internal memory tags like `arc_BorderWarden_0` or `shock_RedDeath_7`
+/// into crisp human-readable labels.
+pub fn format_memory_tag(tag: &str) -> String {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return "Memory".to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("arc_") {
+        let base = rest.split('_').next().unwrap_or(rest);
+        return split_camel_case(base);
+    }
+    if let Some(rest) = trimmed.strip_prefix("shock_") {
+        let base = rest.split('_').next().unwrap_or(rest);
+        return match base {
+            "RedDeath" => "The Red Death".to_string(),
+            "VolcanicWinter" => "Volcanic Winter".to_string(),
+            "GreatSteppeHorde" => "Great Steppe Horde".to_string(),
+            "SchismCouncil" => "Schism Council".to_string(),
+            other => split_camel_case(other),
+        };
+    }
+    trimmed.replace('_', " ")
+}
+
+fn split_camel_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && ch.is_uppercase() {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn phonetic_profile_label(p: PhoneticProfile) -> &'static str {
+    match p {
+        PhoneticProfile::NordicHard => "Nordic Hard",
+        PhoneticProfile::LatinateFlow => "Latinate Flow",
+        PhoneticProfile::SteppeGuttural => "Steppe Guttural",
+        PhoneticProfile::CelticMist => "Celtic Mist",
+        PhoneticProfile::DesertSibilant => "Desert Sibilant",
+        PhoneticProfile::RiverineSoft => "Riverine Soft",
+    }
+}
+
+pub fn faith_org_label(org: FaithOrganization) -> &'static str {
+    match org {
+        FaithOrganization::UnorganizedFolk => "Unorganized Folk",
+        FaithOrganization::Organized => "Organized",
+        FaithOrganization::ReformedSchism => "Reformed Schism",
+    }
+}
+
+pub fn faith_precept_label(p: FaithPrecept) -> &'static str {
+    match p {
+        FaithPrecept::CharityFirst => "Charity First",
+        FaithPrecept::CrusadingZeal => "Crusading Zeal",
+        FaithPrecept::SilentContemplation => "Silent Contemplation",
+        FaithPrecept::SacredMerchants => "Sacred Merchants",
+        FaithPrecept::AncestorVeneration => "Ancestor Veneration",
+        FaithPrecept::PuritanAusterity => "Puritan Austerity",
+    }
+}
+
+fn clothing_label(s: ClothingStyle) -> &'static str {
+    match s {
+        ClothingStyle::TunicCloak => "Tunic & Cloak",
+        ClothingStyle::QuiltedCoat => "Quilted Coat",
+        ClothingStyle::KaftanRobe => "Kaftan Robe",
+        ClothingStyle::FurParka => "Fur Parka",
+        ClothingStyle::TogaSash => "Toga & Sash",
+        ClothingStyle::BrigandineVest => "Brigandine Vest",
+    }
+}
+
+fn headwear_label(s: HeadwearStyle) -> &'static str {
+    match s {
+        HeadwearStyle::None => "Bareheaded",
+        HeadwearStyle::Hood => "Hood",
+        HeadwearStyle::FurCap => "Fur Cap",
+        HeadwearStyle::Turban => "Turban",
+        HeadwearStyle::Circlet => "Circlet",
+        HeadwearStyle::KettleHelm => "Kettle Helm",
+    }
+}
+
+fn banner_label(s: BannerShape) -> &'static str {
+    match s {
+        BannerShape::Pennant => "Pennant",
+        BannerShape::Swallowtail => "Swallowtail",
+        BannerShape::SquareStandard => "Square Standard",
+        BannerShape::Gonfalon => "Gonfalon",
+        BannerShape::Horsetail => "Horsetail",
+    }
+}
+
+fn sail_label(s: SailStyle) -> &'static str {
+    match s {
+        SailStyle::Square => "Square Sail",
+        SailStyle::Lateen => "Lateen Sail",
+        SailStyle::Junk => "Junk Sail",
+    }
+}
+
+fn plaza_prop_label(s: PlazaPropStyle) -> &'static str {
+    match s {
+        PlazaPropStyle::StoneWell => "Stone Well",
+        PlazaPropStyle::Runestone => "Runestone",
+        PlazaPropStyle::MarketCanopy => "Market Canopy",
+        PlazaPropStyle::Fountain => "Fountain",
+        PlazaPropStyle::FireBrazier => "Fire Brazier",
+        PlazaPropStyle::Obelisk => "Obelisk",
+    }
+}
+
+fn draw_culture_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, culture_id: CultureId) {
+    let Some(cult) = app.world.culture(culture_id).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+
+    let status = if let Some(yr) = cult.extinct_year {
+        format!("Extinct (Y{})", yr)
+    } else {
+        format!("Living | Formed Y{}", cult.formed_year.max(cult.created_year))
+    };
+    inspector_nav_header_pin(
+        app,
+        ui,
+        &cult.name,
+        &format!("Culture | {}", status),
+        Some(PinnedEntity::Culture(culture_id)),
+    );
+
+    ScrollArea::vertical()
+        .id_salt(("culture_inspector_scroll", culture_id.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Identity & Heritage").color(theme::GOLD).strong().size(12.0));
+                if let Some(ext) = cult.extinct_year {
+                    ui.label(
+                        RichText::new(format!("EXTINCT since Year {}", ext))
+                            .color(theme::BAD_RED)
+                            .strong()
+                            .size(11.5),
+                    );
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Way of Life: {} | Heritage #{} | Prestige Gravity: {}",
+                        cult.way_of_life.label(),
+                        cult.heritage_id.0,
+                        cult.prestige_gravity
+                    ))
+                    .color(theme::TEXT_PRIMARY)
+                    .size(11.5),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Phonetics: {} | Dialect Seed: {}",
+                        phonetic_profile_label(cult.phonetics),
+                        cult.dialect_seed
+                    ))
+                    .color(theme::TEXT_MUTED)
+                    .size(11.0),
+                );
+                if let Some(obs) = cult.obsession {
+                    ui.label(
+                        RichText::new(format!("Cultural Obsession: {}", obs.label()))
+                            .color(theme::MYTHIC_CYAN)
+                            .strong()
+                            .size(11.5),
+                    );
+                }
+                if let Some((hid, hname)) = app.world.town(cult.homeland_town).map(|h| (h.id, h.name.clone())) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Homeland:").color(theme::TEXT_MUTED).size(11.0));
+                        if ui.link(RichText::new(&hname).size(11.0)).clicked() {
+                            app.select_town(hid, true);
+                        }
+                    });
+                }
+            });
+
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Ethos").color(theme::GOLD).strong().size(12.0));
+                let e = cult.ethos;
+                for (lbl, val) in [
+                    ("Martial", e[0]),
+                    ("Mercantile", e[1]),
+                    ("Pious", e[2]),
+                    ("Traditional", e[3]),
+                ] {
+                    draw_bipolar_bar(ui, &format!("Low {}", lbl), lbl, val);
+                }
+            });
+
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Traditions").color(theme::GOLD).strong().size(12.0));
+                if cult.traditions.is_empty() {
+                    ui.label(RichText::new("No formal traditions recorded.").color(theme::TEXT_MUTED).size(11.0));
+                } else {
+                    for tr in &cult.traditions {
+                        ui.label(RichText::new(format!("• {}", tr.label())).color(theme::TEXT_PRIMARY).size(11.0));
+                    }
+                }
+            });
+
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Aesthetics").color(theme::GOLD).strong().size(12.0));
+                let a = &cult.aesthetics;
+                ui.horizontal(|ui| {
+                    let pcol = Color32::from_rgb(a.primary_rgb[0], a.primary_rgb[1], a.primary_rgb[2]);
+                    let acol = Color32::from_rgb(a.accent_rgb[0], a.accent_rgb[1], a.accent_rgb[2]);
+                    let (pr, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                    ui.painter().rect_filled(pr, 2.0, pcol);
+                    ui.painter().rect_stroke(pr, 2.0, Stroke::new(1.0_f32, theme::BORDER), StrokeKind::Inside);
+                    let (ar, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                    ui.painter().rect_filled(ar, 2.0, acol);
+                    ui.painter().rect_stroke(ar, 2.0, Stroke::new(1.0_f32, theme::BORDER), StrokeKind::Inside);
+                    ui.label(RichText::new("Palette (Primary / Accent)").color(theme::TEXT_MUTED).size(10.5));
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Clothing: {} | Headwear: {}\nBanner: {} | Sail: {}\nPlaza Prop: {}",
+                        clothing_label(a.clothing),
+                        headwear_label(a.headwear),
+                        banner_label(a.banner),
+                        sail_label(a.sail),
+                        plaza_prop_label(a.plaza_prop),
+                    ))
+                    .color(theme::TEXT_PRIMARY)
+                    .size(11.0),
+                );
+            });
+
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Cultural Acceptance").color(theme::GOLD).strong().size(12.0));
+                if cult.acceptance.is_empty() {
+                    ui.label(RichText::new("No external culture relations yet.").color(theme::TEXT_MUTED).size(11.0));
+                } else {
+                    let mut rows: Vec<(CultureId, u8)> = cult.acceptance.iter().map(|(&k, &v)| (k, v)).collect();
+                    rows.sort_by_key(|a| std::cmp::Reverse(a.1));
+                    for (other_id, pct) in rows.into_iter().take(12) {
+                        if let Some(oc) = app.world.culture(other_id) {
+                            let cname = oc.name.clone();
+                            ui.horizontal(|ui| {
+                                if ui.link(RichText::new(&cname).size(11.0)).clicked() {
+                                    app.select_culture(other_id);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let col = if pct >= 65 {
+                                        theme::GOOD_GREEN
+                                    } else if pct >= 35 {
+                                        theme::WARN_AMBER
+                                    } else {
+                                        theme::BAD_RED
+                                    };
+                                    ui.label(RichText::new(format!("{}%", pct)).color(col).strong().size(11.0));
+                                });
+                            });
+                        }
+                    }
+                }
+            });
+        });
+}
+
+fn draw_faith_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, faith_id: FaithId) {
+    let Some(faith) = app.world.faith(faith_id).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+
+    inspector_nav_header_pin(
+        app,
+        ui,
+        &faith.name,
+        &format!("{} | Founded Y{}", faith_org_label(faith.organization), faith.founded_year),
+        Some(PinnedEntity::Faith(faith_id)),
+    );
+
+    ScrollArea::vertical()
+        .id_salt(("faith_inspector_scroll", faith_id.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+
+            let treasury = app
+                .world
+                .economy_ledger
+                .faith_treasuries
+                .get(&faith_id)
+                .copied()
+                .unwrap_or(0);
+
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Overview & Authority").color(theme::FAITH_VIOLET).strong().size(12.0));
+                ui.label(
+                    RichText::new(format!(
+                        "Organization: {} {}",
+                        faith_org_label(faith.organization),
+                        if faith.is_heresy { "(Heresy)" } else { "" }
+                    ))
+                    .color(theme::TEXT_PRIMARY)
+                    .size(11.5),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Fervor: {}% | Clerical Decadence: {}%",
+                        faith.fervor, faith.clerical_decadence
+                    ))
+                    .color(if faith.clerical_decadence >= 60 { theme::BAD_RED } else { theme::GOOD_GREEN })
+                    .size(11.5),
+                );
+                ui.label(
+                    RichText::new(format!("Church Treasury: {} gold", treasury))
+                        .color(theme::GOLD_BRIGHT)
+                        .size(11.5),
+                );
+                if let Some(h_id) = faith.liturgical_language_heritage {
+                    ui.label(
+                        RichText::new(format!("Liturgical Heritage: #{}", h_id.0))
+                            .color(theme::TEXT_MUTED)
+                            .size(10.5),
+                    );
+                }
+                if let Some(hof) = faith.head_of_faith {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Head of Faith:").color(theme::TEXT_MUTED).size(11.0));
+                        if ui.link(RichText::new(app.world.full_name(hof)).size(11.0)).clicked() {
+                            app.select_person(hof, true);
+                        }
+                    });
+                }
+                if let Some(hs_id) = faith.holy_site_town {
+                    if let Some(town) = app.world.town(hs_id) {
+                        let tname = town.name.clone();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Holy Site:").color(theme::TEXT_MUTED).size(11.0));
+                            if ui.link(RichText::new(&tname).color(theme::GOLD_BRIGHT).size(11.0)).clicked() {
+                                app.select_town(hs_id, true);
+                            }
+                        });
+                    }
+                }
+            });
+
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Doctrines").color(theme::GOLD).strong().size(12.0));
+                if faith.doctrines.is_empty() {
+                    ui.label(RichText::new("None codified.").color(theme::TEXT_MUTED).size(11.0));
+                } else {
+                    for d in &faith.doctrines {
+                        ui.label(RichText::new(format!("• {}", d.label())).color(theme::TEXT_PRIMARY).size(11.0));
+                    }
+                }
+                if !faith.precepts.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Precepts").color(theme::MYTHIC_CYAN).strong().size(11.5));
+                    for p in &faith.precepts {
+                        ui.label(RichText::new(format!("• {}", faith_precept_label(*p))).color(theme::TEXT_PRIMARY).size(11.0));
+                    }
+                }
+            });
+
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Interfaith Syncretism Matrix").color(theme::GOLD).strong().size(12.0));
+                let others: Vec<(FaithId, String, bool, bool)> = app
+                    .world
+                    .faiths
+                    .iter()
+                    .filter(|f| f.id != faith_id)
+                    .map(|of| {
+                        let is_sync = faith.syncretic_with.contains(&of.id)
+                            || of.syncretic_with.contains(&faith_id);
+                        let is_kin = faith.parent_faith == Some(of.id)
+                            || of.parent_faith == Some(faith_id);
+                        (of.id, of.name.clone(), is_sync, is_kin)
+                    })
+                    .collect();
+                if others.is_empty() {
+                    ui.label(RichText::new("No other faiths founded yet.").color(theme::TEXT_MUTED).size(11.0));
+                } else {
+                    for (of_id, of_name, is_sync, is_kin) in others {
+                        let (badge, col) = if is_sync {
+                            ("Syncretic", theme::GOOD_GREEN)
+                        } else if is_kin {
+                            ("Schism Kin", theme::WARN_AMBER)
+                        } else {
+                            ("Rival", theme::BAD_RED)
+                        };
+                        ui.horizontal(|ui| {
+                            if ui.link(RichText::new(&of_name).size(11.0)).clicked() {
+                                app.select_faith(of_id);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(badge).color(col).strong().size(10.5));
+                            });
+                        });
+                    }
+                }
+            });
+        });
+}
+
+// ============================================================================
+// Landmark, Mythic Site, Historic Site & Ruin Inspectors (Wave 6B)
+// ============================================================================
+
+fn draw_landmark_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, lm_id: u16) {
+    let Some(lm) = app.world.landmarks.iter().find(|l| l.id == lm_id).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+    let region_name = app
+        .world
+        .regions
+        .get(lm.region_id.index())
+        .map(|r| r.name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Uncharted Wilds".to_string());
+    inspector_nav_header(
+        app,
+        ui,
+        &lm.name,
+        &format!("{} | {}", lm.kind.label(), region_name),
+    );
+    ScrollArea::vertical()
+        .id_salt(("landmark_inspector", lm_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Geographic Landmark").color(theme::GOLD_BRIGHT).strong().size(12.0));
+                ui.label(RichText::new(format!("Coordinates: ({}, {})", lm.tile.0, lm.tile.1)).color(theme::TEXT_MUTED).size(11.0));
+                if let Some(dy) = lm.discovered_year {
+                    ui.label(RichText::new(format!("Discovered: Year {}", dy)).color(theme::TEXT_PRIMARY).size(11.5));
+                }
+                if let Some(owner_id) = lm.owner_realm {
+                    let oname = app
+                        .world
+                        .title(owner_id)
+                        .map(|t| titles::strip_tier_prefix(&t.name))
+                        .unwrap_or_else(|| "Unknown Realm".to_string());
+                    let cap_opt = app.world.title(owner_id).and_then(|t| t.capital_town);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Owner Realm:").color(theme::TEXT_MUTED).size(11.0));
+                        if ui.link(RichText::new(oname).color(theme::GOLD_BRIGHT).size(11.0)).clicked() {
+                            if let Some(cap) = cap_opt {
+                                app.select_town(cap, true);
+                            }
+                        }
+                    });
+                } else {
+                    ui.label(RichText::new("Owner Realm: Unclaimed").color(theme::TEXT_MUTED).size(11.0));
+                }
+                if ui.add(theme::gold_button("Center Camera", false)).clicked() {
+                    app.focus_tile(lm.tile, Some(2.0));
+                }
+            });
+        });
+}
+
+fn draw_mythic_site_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, site_id: SiteId) {
+    let Some(site) = app.world.mythic_sites.get(site_id.index()).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+    inspector_nav_header(
+        app,
+        ui,
+        site.kind.name(),
+        "Mythic Site of Power",
+    );
+    ScrollArea::vertical()
+        .id_salt(("mythic_site_inspector", site_id.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Lore & Mechanical Effect").color(theme::MYTHIC_CYAN).strong().size(12.0));
+                ui.label(RichText::new(site.kind.effect_summary()).color(theme::TEXT_PRIMARY).size(11.5));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Coordinates: ({}, {}) | Delves Completed: {} | Vault Era: {}",
+                        site.tile.0, site.tile.1, site.delves_completed, site.vault_era
+                    ))
+                    .color(theme::TEXT_MUTED)
+                    .size(11.0),
+                );
+                if site.cooldown_until_year > app.world.clock.year {
+                    ui.label(
+                        RichText::new(format!("Cooldown until Year {}", site.cooldown_until_year))
+                            .color(theme::WARN_AMBER)
+                            .size(11.0),
+                    );
+                }
+                if let Some(ctrl_id) = site.controlling_town {
+                    if let Some((cid, cname)) = app.world.town(ctrl_id).map(|t| (t.id, t.name.clone())) {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Controlled by:").color(theme::TEXT_MUTED).size(11.0));
+                            if ui.link(RichText::new(cname).color(theme::GOLD_BRIGHT).size(11.0)).clicked() {
+                                app.select_town(cid, true);
+                            }
+                        });
+                    }
+                } else {
+                    ui.label(RichText::new("Controlled by: Unclaimed").color(theme::TEXT_MUTED).size(11.0));
+                }
+                if ui.add(theme::gold_button("Center Camera", false)).clicked() {
+                    app.focus_tile(site.tile, Some(2.0));
+                }
+            });
+        });
+}
+
+fn draw_historic_site_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, hs_id: u32) {
+    let Some(hs) = app.world.historic_sites.iter().find(|h| h.id == hs_id).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+    inspector_nav_header(
+        app,
+        ui,
+        &hs.name,
+        &format!("Historic Site | Year {}", hs.year),
+    );
+    ScrollArea::vertical()
+        .id_salt(("historic_site_inspector", hs_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Historical Record").color(theme::GOLD).strong().size(12.0));
+                if !hs.description.is_empty() {
+                    ui.label(RichText::new(&hs.description).color(theme::TEXT_PRIMARY).size(11.5));
+                }
+                if hs.casualties > 0 {
+                    ui.label(
+                        RichText::new(format!("Casualties: {}", hs.casualties))
+                            .color(theme::BAD_RED)
+                            .strong()
+                            .size(11.5),
+                    );
+                }
+                ui.label(
+                    RichText::new(format!("Coordinates: ({}, {})", hs.tile.0, hs.tile.1))
+                        .color(theme::TEXT_MUTED)
+                        .size(11.0),
+                );
+                if ui.add(theme::gold_button("Center Camera", false)).clicked() {
+                    app.focus_tile(hs.tile, Some(2.0));
+                }
+            });
+        });
+}
+
+fn draw_ruin_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, ruin_id: RuinId) {
+    let Some(ruin) = app.world.ruins.get(ruin_id.index()).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+    inspector_nav_header(
+        app,
+        ui,
+        &format!("Ruins of {}", ruin.old_town_name),
+        &format!("Y{} - Y{} | {}", ruin.founded_year, ruin.fell_year, if ruin.resettled { "Resettled" } else { "Abandoned" }),
+    );
+    ScrollArea::vertical()
+        .id_salt(("ruin_inspector", ruin_id.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Cause of Fall").color(theme::BAD_RED).strong().size(12.0));
+                ui.label(RichText::new(&ruin.fall_cause).color(theme::TEXT_PRIMARY).size(11.5));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Buried Remnants").color(theme::WARN_AMBER).strong().size(11.5));
+                ui.label(
+                    RichText::new(format!(
+                        "Gold: {}g | Stone: {} | Lost Techs: {} | Artifacts: {} | Delves: {}",
+                        ruin.buried_gold,
+                        ruin.buried_stone,
+                        ruin.lost_techs.len(),
+                        ruin.buried_artifacts.len(),
+                        ruin.delved_count
+                    ))
+                    .color(theme::TEXT_MUTED)
+                    .size(11.0),
+                );
+                if ui.add(theme::gold_button("Center Camera", false)).clicked() {
+                    app.focus_tile(ruin.tile, Some(2.0));
+                }
+            });
+        });
+}
+
+// ============================================================================
+// Wave 6C Non-State & Intrigue Inspectors
+// (Guild, Domicile, SpyNetwork, Camp, TradePost, Scheme)
+// ============================================================================
+
+fn draw_guild_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, guild_id: GuildId) {
+    let Some(guild) = app.world.guilds.iter().find(|g| g.id == guild_id).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+    inspector_nav_header(
+        app,
+        ui,
+        &guild.name,
+        &format!("{} Guild | Power {}%", guild.kind.label(), guild.power),
+    );
+    ScrollArea::vertical()
+        .id_salt(("guild_inspector", guild_id.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Treasury & Leadership").color(theme::GOLD).strong().size(12.0));
+                ui.label(
+                    RichText::new(format!("Treasury: {} gold | Members: {}", guild.treasury, guild.members.len()))
+                        .color(theme::GOLD_BRIGHT)
+                        .size(11.5),
+                );
+                if let Some(gm) = guild.guildmaster {
+                    let gname = app.world.full_name(gm);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Guildmaster:").color(theme::TEXT_MUTED).size(11.0));
+                        if ui.link(RichText::new(gname).size(11.0)).clicked() {
+                            app.select_person(gm, true);
+                        }
+                    });
+                }
+            });
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new(format!("Chapters ({})", guild.chapters.len())).color(theme::GOLD).strong().size(12.0));
+                for &tid in &guild.chapters {
+                    if let Some((id, name)) = app.world.town(tid).map(|t| (t.id, t.name.clone())) {
+                        let striking = guild.striking_towns.contains(&tid);
+                        ui.horizontal(|ui| {
+                            if ui.link(RichText::new(name).size(11.0)).clicked() {
+                                app.select_town(id, true);
+                            }
+                            if striking {
+                                ui.label(RichText::new("[STRIKE]").color(theme::BAD_RED).strong().size(10.0));
+                            }
+                        });
+                    }
+                }
+            });
+            if !guild.members.is_empty() {
+                theme::section_card(ui, |ui| {
+                    ui.label(RichText::new(format!("Members ({})", guild.members.len())).color(theme::GOLD).strong().size(12.0));
+                    for &pid in guild.members.iter().take(16) {
+                        let pname = app.world.full_name(pid);
+                        if ui.link(RichText::new(pname).size(11.0)).clicked() {
+                            app.select_person(pid, true);
+                        }
+                    }
+                });
+            }
+        });
+}
+
+fn draw_domicile_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, dom_id: u32) {
+    let Some(dom) = app.world.domiciles.iter().find(|d| d.id == dom_id).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+    let kind_lbl = match dom.kind {
+        genesis_sim::DomicileKind::AdventurerCamp => "Adventurer Camp",
+        genesis_sim::DomicileKind::OutlawHideout => "Outlaw Hideout",
+        genesis_sim::DomicileKind::MonasticHermitage => "Monastic Hermitage",
+        genesis_sim::DomicileKind::MerchantCaravanserai => "Merchant Caravanserai",
+    };
+    let purpose_lbl = match dom.purpose {
+        genesis_sim::CampPurpose::RelicDelving => "Relic Delving",
+        genesis_sim::CampPurpose::MercenaryService => "Mercenary Service",
+        genesis_sim::CampPurpose::Raiding => "Raiding",
+        genesis_sim::CampPurpose::Preaching => "Preaching",
+        genesis_sim::CampPurpose::Trading => "Trading",
+    };
+    inspector_nav_header(app, ui, &dom.name, &format!("{} | {}", kind_lbl, purpose_lbl));
+    ScrollArea::vertical()
+        .id_salt(("domicile_inspector", dom_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+            theme::section_card(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Treasury: {}g | Provisions: {} | Founded Y{}",
+                        dom.treasury, dom.provisions, dom.founded_year
+                    ))
+                    .color(theme::GOLD_BRIGHT)
+                    .size(11.5),
+                );
+                let lname = app.world.full_name(dom.leader_id);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Leader:").color(theme::TEXT_MUTED).size(11.0));
+                    if ui.link(RichText::new(lname).size(11.0)).clicked() {
+                        app.select_person(dom.leader_id, true);
+                    }
+                });
+                if ui.add(theme::gold_button("Center Camera", false)).clicked() {
+                    app.focus_tile(dom.tile, Some(2.0));
+                }
+            });
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new(format!("Members ({})", dom.members.len())).color(theme::MYTHIC_CYAN).strong().size(12.0));
+                for &pid in dom.members.iter().take(20) {
+                    let pname = app.world.full_name(pid);
+                    if ui.link(RichText::new(pname).size(11.0)).clicked() {
+                        app.select_person(pid, true);
+                    }
+                }
+            });
+        });
+}
+
+fn draw_spy_network_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, sn_id: u32) {
+    let Some(sn) = app.world.spy_networks.iter().find(|s| s.id == sn_id).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+    let owner_name = app
+        .world
+        .title(sn.owner_realm)
+        .map(|t| titles::strip_tier_prefix(&t.name))
+        .unwrap_or_else(|| "Unknown Realm".to_string());
+    let target_name = app
+        .world
+        .town(sn.target_town)
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "Unknown Town".to_string());
+    inspector_nav_header(
+        app,
+        ui,
+        &format!("Spy Network: {}", target_name),
+        &format!("Run by {}", owner_name),
+    );
+    ScrollArea::vertical()
+        .id_salt(("spy_net_inspector", sn_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+            theme::section_card(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Strength: {}% | Operations Completed: {}",
+                        sn.strength, sn.ops_completed
+                    ))
+                    .color(if sn.compromised { theme::BAD_RED } else { theme::INTRIGUE_MAGENTA })
+                    .strong()
+                    .size(11.5),
+                );
+                if sn.compromised {
+                    ui.label(RichText::new("STATUS: COMPROMISED (rebuilding cells)").color(theme::BAD_RED).strong().size(11.0));
+                }
+                if let Some(last) = &sn.last_operation {
+                    ui.label(RichText::new(format!("Last Operation: {}", last)).color(theme::TEXT_PRIMARY).size(11.0));
+                }
+                if ui.small_button(format!("Inspect Target: {}", target_name)).clicked() {
+                    app.select_town(sn.target_town, true);
+                }
+            });
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new("Operation Log").color(theme::GOLD).strong().size(12.0));
+                if sn.operation_log.is_empty() {
+                    ui.label(RichText::new("No covert operations logged yet.").color(theme::TEXT_MUTED).size(11.0));
+                } else {
+                    for line in sn.operation_log.iter().rev().take(16) {
+                        ui.label(RichText::new(format!("• {}", line)).color(theme::TEXT_PRIMARY).size(10.5));
+                    }
+                }
+            });
+        });
+}
+
+fn draw_camp_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, camp_id: CampId) {
+    let Some(camp) = app.world.camps.iter().find(|c| c.id == camp_id).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+    inspector_nav_header(app, ui, &camp.name, &format!("Landless Camp ({} members)", camp.members.len()));
+    ScrollArea::vertical()
+        .id_salt(("camp_inspector", camp_id.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+            theme::section_card(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Treasury: {}g | Rations: {} days",
+                        camp.treasury, camp.rations_days
+                    ))
+                    .color(theme::GOLD_BRIGHT)
+                    .size(11.5),
+                );
+                let lname = app.world.full_name(camp.leader_id);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Leader:").color(theme::TEXT_MUTED).size(11.0));
+                    if ui.link(RichText::new(lname).size(11.0)).clicked() {
+                        app.select_person(camp.leader_id, true);
+                    }
+                });
+                if ui.add(theme::gold_button("Center Camera", false)).clicked() {
+                    app.focus_tile(camp.tile, Some(2.0));
+                }
+            });
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new(format!("Members ({})", camp.members.len())).color(theme::GOLD).strong().size(12.0));
+                for &pid in camp.members.iter().take(20) {
+                    let pname = app.world.full_name(pid);
+                    if ui.link(RichText::new(pname).size(11.0)).clicked() {
+                        app.select_person(pid, true);
+                    }
+                }
+            });
+        });
+}
+
+fn draw_trade_post_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, tp_id: u32) {
+    let Some(tp) = app.world.trade_posts.iter().find(|t| t.id == tp_id).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+    let owner_name = app
+        .world
+        .title(tp.owner_realm)
+        .map(|t| titles::strip_tier_prefix(&t.name))
+        .unwrap_or_else(|| "Unknown Realm".to_string());
+    let host_name = app
+        .world
+        .town(tp.host_town)
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "Unknown Town".to_string());
+    inspector_nav_header(
+        app,
+        ui,
+        &format!("Trade Post in {}", host_name),
+        &format!("Owned by {}", owner_name),
+    );
+    ScrollArea::vertical()
+        .id_salt(("trade_post_inspector", tp_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+            theme::section_card(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Status: {} | Built Y{} | Seasonal Revenue: +{}g",
+                        if tp.active { "Active" } else { "Closed" },
+                        tp.built_year,
+                        tp.seasonal_revenue
+                    ))
+                    .color(if tp.active { theme::GOOD_GREEN } else { theme::TEXT_MUTED })
+                    .strong()
+                    .size(11.5),
+                );
+                if ui.small_button(format!("Inspect Host Town: {}", host_name)).clicked() {
+                    app.select_town(tp.host_town, true);
+                }
+            });
+        });
+}
+
+fn draw_scheme_inspector(app: &mut GenesisApp, ui: &mut egui::Ui, scheme_id: SchemeId) {
+    let Some(s) = app.world.schemes.iter().find(|sc| sc.id == scheme_id).cloned() else {
+        app.selection = Selection::None;
+        return;
+    };
+    inspector_nav_header(
+        app,
+        ui,
+        s.kind.label(),
+        &format!("{} | Started Y{}", if s.active { "Active Scheme" } else { "Ended" }, s.started_year),
+    );
+    ScrollArea::vertical()
+        .id_salt(("scheme_inspector", scheme_id.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(INSPECTOR_WIDTH - 28.0);
+            theme::section_card(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Progress: {}% | Success Chance: {}% | Secrecy: {}%",
+                        s.progress, s.success_chance, s.secrecy
+                    ))
+                    .color(if s.kind.is_hostile() { theme::BAD_RED } else { theme::GOOD_GREEN })
+                    .strong()
+                    .size(11.5),
+                );
+                let owner_nm = app.world.full_name(s.owner_id);
+                let target_nm = app.world.full_name(s.target_id);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Initiator:").color(theme::TEXT_MUTED).size(11.0));
+                    if ui.link(RichText::new(owner_nm).size(11.0)).clicked() {
+                        app.select_person(s.owner_id, true);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Target:").color(theme::TEXT_MUTED).size(11.0));
+                    if ui.link(RichText::new(target_nm).size(11.0)).clicked() {
+                        app.select_person(s.target_id, true);
+                    }
+                });
+            });
+            theme::section_card(ui, |ui| {
+                ui.label(RichText::new(format!("Agents Involved ({})", s.agents.len())).color(theme::INTRIGUE_MAGENTA).strong().size(12.0));
+                if s.agents.is_empty() {
+                    ui.label(RichText::new("No co-conspirators recruited yet.").color(theme::TEXT_MUTED).size(11.0));
+                } else {
+                    for &aid in &s.agents {
+                        let aname = app.world.full_name(aid);
+                        if ui.link(RichText::new(aname).size(11.0)).clicked() {
+                            app.select_person(aid, true);
+                        }
+                    }
+                }
+            });
+        });
 }

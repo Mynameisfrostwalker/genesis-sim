@@ -9,13 +9,13 @@ use crate::palette::{
     lighten, mythic_site_glow, palette_color, rgb_to_rgba, tile_hash, SeasonPalette, HUD_BG_RGB,
     HUD_GOLD_RGB, OUTLINE_DARK, PALETTE_24,
 };
-use crate::sprites::{render_villager_atomic, SpriteAtlas};
+use crate::sprites::{render_villager_atomic, render_villager_atomic_cultural, SpriteAtlas};
 use crate::tiles::{Sprite, TileAtlas, MASK_E, MASK_N, MASK_S, MASK_W};
 use crate::{CameraView, MapMode, RenderOptions, RgbaBuffer};
 use genesis_sim::{
-    ActivityMode, BuildingKind, CarryKind, CommonerWork, CraftKind, Gender, Person, RoadTier,
-    Season, ShipKind, SimWorld, SiteKind, SocialRole, TerrainKind, TitleId, TownId, VisualScene,
-    VisualSceneKind, WallKind, WeatherKind,
+    ActivityMode, BannerShape, BuildingKind, CarryKind, CommonerWork, CraftKind, Gender, Person,
+    RoadTier, SailStyle, Season, ShipKind, SimWorld, SiteKind, SocialRole, TerrainKind, TitleId,
+    TownId, VisualScene, VisualSceneKind, WallKind, WeatherKind,
 };
 use std::cell::RefCell;
 use std::fs::{self, File};
@@ -372,6 +372,23 @@ pub fn render_world_into(
             if tile.ruin.is_some() {
                 let r_var = (tile_hash(tx as u32, ty as u32, 911) % 3) as usize;
                 buf.blit_sprite_exact(&tiles.ruins[r_var], sx0, sy0, sw, sh);
+            }
+
+            // 1g. Ecological Scarring & VolcanicWinter Ash Wash
+            if world.tile_ecology.len() == world.tiles.len() {
+                let eco = world.tile_ecology[world.tile_idx(tx as u16, ty as u16)];
+                if eco.soil_scar >= 20 {
+                    let a = ((eco.soil_scar as u16 * 88) / 100).min(88) as u8;
+                    buf.fill_rect_blend(sx0, sy0, sw, sh, [118, 92, 58, a]);
+                }
+                if eco.forest_scar >= 25 && sw >= 6 {
+                    let a = ((eco.forest_scar as u16 * 120) / 100).min(130) as u8;
+                    buf.fill_rect_blend(sx0 + sw / 3, sy0 + sh / 2, (sw / 4).max(2), (sh / 4).max(2), [92, 68, 44, a]);
+                }
+                if eco.ash_cover >= 10 {
+                    let a = ((eco.ash_cover as u16 * 115) / 100).min(115) as u8;
+                    buf.fill_rect_blend(sx0, sy0, sw, sh, [86, 82, 88, a]);
+                }
             }
         }
     }
@@ -836,6 +853,99 @@ pub fn render_world_into(
         }
     }
 
+    // 3c2. World Landmarks (8 distinct procedural landmarks)
+    for lm in &world.landmarks {
+        let (lx, ly) = (lm.tile.0 as i32, lm.tile.1 as i32);
+        if lx < min_tx || lx >= max_tx || ly < min_ty || ly >= max_ty {
+            continue;
+        }
+        let sx0 = tile_screen_x(lx);
+        let sy0 = tile_screen_y(ly);
+        let sp = sprites.get_landmark(lm.kind);
+        buf.blit_sprite_anchored_nearest(sp, sx0, sy0, zoom);
+    }
+
+    // 3c3. Historic Site / Battlefield Markers
+    for hs in &world.historic_sites {
+        let (hx, hy) = (hs.tile.0 as i32, hs.tile.1 as i32);
+        if hx < min_tx || hx >= max_tx || hy < min_ty || hy >= max_ty {
+            continue;
+        }
+        let sx0 = tile_screen_x(hx);
+        let sy0 = tile_screen_y(hy);
+        buf.blit_sprite_anchored_nearest(&sprites.historic_marker, sx0, sy0, zoom);
+    }
+
+    // 3c4. Biome Building Palette Accents, Domestic Pride Trim & Festival Lanterns/Braziers
+    for town in &world.towns {
+        if !town.alive {
+            continue;
+        }
+        let (tx, ty) = (town.center.0 as i32, town.center.1 as i32);
+        if tx < min_tx - 1 || tx > max_tx || ty < min_ty - 1 || ty > max_ty {
+            continue;
+        }
+        let sx0 = tile_screen_x(tx);
+        let sy0 = tile_screen_y(ty);
+        let sw = (tile_screen_x(tx + 1) - sx0).max(1);
+        let sh = (tile_screen_y(ty + 1) - sy0).max(1);
+        // Subtle Steppe felt-yurt / Tundra snow-longhouse / Highland slate-gable accent over town center
+        match town.biome_archetype {
+            genesis_sim::BiomeArchetype::Steppe => {
+                buf.fill_rect_blend(sx0 + sw / 4, sy0 + sh / 6, (sw / 2).max(3), (sh / 5).max(2), [232, 218, 188, 110]);
+            }
+            genesis_sim::BiomeArchetype::Tundra => {
+                buf.fill_rect_blend(sx0 + sw / 5, sy0 + sh / 8, (sw * 3 / 5).max(3), (sh / 5).max(2), [236, 242, 250, 128]);
+            }
+            genesis_sim::BiomeArchetype::Highland => {
+                buf.fill_rect_blend(sx0 + sw / 5, sy0 + sh / 8, (sw * 3 / 5).max(3), (sh / 5).max(2), [176, 186, 200, 96]);
+            }
+            _ => {}
+        }
+        // High domestic_pride golden cornice trim
+        if town.domestic_pride >= 70 && sw >= 6 {
+            buf.fill_rect_blend(sx0 + 1, sy0, (sw - 2).max(2), 2, [242, 206, 86, 210]);
+        }
+        // Material Culture Plaza Prop + Town Hall Cultural Banner (5 BannerShapes)
+        if !is_atlas {
+            if let Some(cult) = world.culture(town.culture_id) {
+                let ca = cult.aesthetics;
+                let px_prop = tile_screen_x(tx + 1);
+                let py_prop = sy0 + (sh / 8);
+                let prop_sp = sprites.get_plaza_prop(ca.plaza_prop);
+                let prop_w = (sw * 3 / 4).max(7);
+                let prop_h = (sh * 3 / 4).max(7);
+                buf.blit_sprite_exact(prop_sp, px_prop, py_prop, prop_w, prop_h);
+                let bx = sx0 + sw - (2.0 * zoom).round().max(2.0) as i32;
+                let by = sy0 - (7.0 * zoom).round().max(4.0) as i32;
+                let pole_h = (11.0 * zoom).round().max(5.0) as i32;
+                let bw = (7.0 * zoom).round().max(4.0) as i32;
+                let bh = (5.0 * zoom).round().max(3.0) as i32;
+                draw_cultural_banner(&mut buf, bx, by, pole_h, bw, bh, ca.banner, ca.primary_rgb, ca.accent_rgb, OUTLINE_DARK);
+            }
+        }
+        // Active Festival lanterns (GrandFeast / HarvestJubilee) vs somber braziers (GrimFast / SolsticeVigil)
+        if let Some(fest) = &town.active_festival {
+            let (lrgb, lint) = match fest.mood {
+                genesis_sim::FestivalMood::GrandFeast | genesis_sim::FestivalMood::HarvestJubilee => {
+                    ([255, 208, 72], 0.88)
+                }
+                genesis_sim::FestivalMood::GrimFast | genesis_sim::FestivalMood::SolsticeVigil => {
+                    ([232, 92, 62], 0.72)
+                }
+            };
+            buf.fill_rect_blend(sx0 - 2, sy0 + sh / 3, 3, 3, rgb_to_rgba(lrgb, 240));
+            buf.fill_rect_blend(sx0 + sw - 1, sy0 + sh / 3, 3, 3, rgb_to_rgba(lrgb, 240));
+            lights.push(LightEmitter {
+                sx: sx0 + sw / 2,
+                sy: sy0 + sh / 2,
+                radius_px: tile_px * 2.5,
+                rgb: lrgb,
+                intensity: lint * flicker,
+            });
+        }
+    }
+
     // 3d. Visible Construction Scaffolds + Green Progress Bar (O(scaffolds))!
     for sc in &world.scaffolds {
         if sc.progress >= 100 {
@@ -884,7 +994,7 @@ pub fn render_world_into(
         if !band.campfire_lit {
             continue;
         }
-        let (tx, ty) = (band.target_site.0 as i32, band.target_site.1 as i32);
+        let (tx, ty) = (band.tile.0 as i32, band.tile.1 as i32);
         if tx < min_tx - 1 || tx > max_tx || ty < min_ty - 1 || ty > max_ty {
             continue;
         }
@@ -901,6 +1011,37 @@ pub fn render_world_into(
             rgb: [255, 162, 62],
             intensity: (if lit { 0.92 } else { 0.36 }) * flicker,
         });
+        // Spread un-founded band members organically in radial offsets around campfire
+        if !is_atlas && !band.members.is_empty() {
+            const NOMAD_OFFSETS: [(f32, f32); 10] = [
+                (-0.85, -0.35), (0.85, -0.30), (-0.75, 0.55), (0.78, 0.50),
+                (0.0, -0.92), (-1.15, 0.10), (1.12, 0.12), (-0.35, 0.88),
+                (0.42, 0.86), (0.35, -0.82),
+            ];
+            let nw = ((sw as f32) * 0.72).round().max(6.0) as i32;
+            let nh = ((sh as f32) * 0.72).round().max(6.0) as i32;
+            for (mi, &mpid) in band.members.iter().take(10).enumerate() {
+                if let Some(mp) = world.person(mpid) {
+                    if !mp.alive {
+                        continue;
+                    }
+                    let (ox, oy) = NOMAD_OFFSETS[mi];
+                    let bob = (((opts.anim_time_secs * 3.8 + mpid.0 as f32).sin().abs()) * zoom * 0.8).round() as i32;
+                    let mx = sx0 + (sw - nw) / 2 + (ox * tile_px).round() as i32;
+                    let my = sy0 + (sh - nh) / 2 + (oy * tile_px).round() as i32 - bob;
+                    let ca = world.culture(mp.culture_id).map(|c| c.aesthetics);
+                    let atom = render_villager_atomic_cultural(
+                        mp,
+                        [214, 152, 68],
+                        bob.min(1),
+                        false,
+                        ca,
+                        season == Season::Winter,
+                    );
+                    buf.blit_atomic16_exact(&atom.pixels, mx, my, nw, nh);
+                }
+            }
+        }
     }
 
     // 3e. Harbor Blockade Iron Chains + Offshore Red-Pennant Blockade Galley!
@@ -1065,16 +1206,14 @@ pub fn render_world_into(
             buf.fill_rect_blend(tx_d, ty_d + 1, tr_w, (tr_h / 2).max(2), [232, 188, 152, 255]);
             buf.fill_rect_blend(tx_d - 1, ty_d, tr_w + 2, (tr_h / 4).max(1), [154, 102, 54, 255]);
 
-            // Visible mounted outrider horse for horse-drawn fast caravans
+            // Visible crisp pixel-art horse for horse-drawn fast caravans
             if caravan.mounted && !is_atlas {
                 let h_bob = ((opts.anim_time_secs * 6.5 + caravan.id.0 as f32).sin().abs() * zoom * 1.1).round() as i32;
-                let hx = sx0 + sw - (sw / 5);
-                let hy = sy0 + (sh / 3) - h_bob;
-                let hw = (sw * 3 / 5).max(5);
-                let hh = (sh * 2 / 5).max(3);
-                buf.fill_rect_blend(hx - 1, hy - 1, hw + 2, hh + 2, OUTLINE_DARK);
-                buf.fill_rect_blend(hx, hy, hw, hh, [154, 96, 54, 255]);
-                buf.fill_rect_blend(hx + hw - 2, hy - 2, 2, 3, [122, 74, 42, 255]);
+                let hw = (sw * 3 / 4).max(7);
+                let hh = (sh * 3 / 4).max(7);
+                let hx = sx0 + sw - (sw / 3);
+                let hy = sy0 + sh - hh - h_bob;
+                buf.blit_sprite_exact(&sprites.caravan_horse, hx, hy, hw, hh);
             }
             // Visible armed mercenary/watch escort guard beside high-value caravans
             if caravan.escort_guards > 0 && !is_atlas {
@@ -1135,6 +1274,41 @@ pub fn render_world_into(
             let sw = tile_px.round().max(1.0) as i32;
             let sh = tile_px.round().max(1.0) as i32;
             buf.blit_sprite_exact(sprites.get_ship(ship.kind), sx0, sy0, sw, sh);
+            // Material Culture SailStyle overlay (Square / Lateen / Junk) tinted by culture dye
+            if !is_atlas && sw >= 6 {
+                let ca_sail = ship
+                    .owner_town
+                    .and_then(|tid| world.town(tid))
+                    .and_then(|t| world.culture(t.culture_id))
+                    .map(|c| (c.aesthetics.sail, c.aesthetics.primary_rgb, c.aesthetics.accent_rgb));
+                if let Some((sail_style, pri, acc)) = ca_sail {
+                    let mast_x = sx0 + sw / 2;
+                    let mast_top = sy0 + (sh / 8);
+                    let s_w = (sw / 2).max(4);
+                    let s_h = (sh * 2 / 5).max(3);
+                    match sail_style {
+                        SailStyle::Square => {
+                            buf.fill_rect_blend(mast_x - s_w / 2, mast_top, s_w, s_h, rgb_to_rgba(pri, 215));
+                            buf.fill_rect_blend(mast_x - s_w / 2, mast_top + s_h / 2, s_w, 1, rgb_to_rgba(acc, 235));
+                        }
+                        SailStyle::Lateen => {
+                            // Swept triangular lateen sail
+                            for r in 0..s_h {
+                                let w = ((r + 1) * s_w / s_h.max(1)).max(1);
+                                buf.fill_rect_blend(mast_x - w / 2 + 1, mast_top + r, w, 1, rgb_to_rgba(pri, 220));
+                            }
+                            buf.fill_rect_blend(mast_x, mast_top + s_h - 1, (s_w / 2).max(2), 1, rgb_to_rgba(acc, 235));
+                        }
+                        SailStyle::Junk => {
+                            // Ribbed horizontal battens junk sail
+                            buf.fill_rect_blend(mast_x - s_w / 2, mast_top, s_w, s_h + 1, rgb_to_rgba(pri, 220));
+                            for b in (mast_top..=mast_top + s_h).step_by(2) {
+                                buf.fill_rect_blend(mast_x - s_w / 2, b, s_w, 1, rgb_to_rgba(acc, 200));
+                            }
+                        }
+                    }
+                }
+            }
             if ship.blockading_town.is_some() {
                 // Highlight blockade chain right under warship if directly stationed
                 buf.blit_sprite_exact(&sprites.blockade_chain, sx0, sy0, sw, sh);
@@ -1314,21 +1488,20 @@ pub fn render_world_into(
                     buf.blit_sprite_exact(&sprites.cavalry_rider, cx, cy, cav_w, cav_h);
                 }
 
-                // Waving Realm Battle Standard (outlined in crimson while actively engaged in combat!)
+                // Waving Cultural Battle Standard (5 BannerShapes; crimson border when engaged!)
                 let bx = sx0 + sw - (2.0 * zoom).round().max(2.0) as i32;
                 let by = sy0 - (6.0 * zoom).round() as i32 - bob;
                 let pole_h = (13.0 * zoom).round().max(6.0) as i32;
                 let bw = (7.0 * zoom).round().max(4.0) as i32;
                 let bh = (4.5 * zoom).round().max(3.0) as i32;
-                buf.fill_rect_blend(bx, by, 1, pole_h, OUTLINE_DARK);
-                buf.fill_rect_blend(bx + 1, by, bw, bh, rgb_to_rgba(realm_rgb, 255));
-                buf.stroke_rect_blend(
-                    bx + 1,
-                    by,
-                    bw,
-                    bh,
-                    if army.engaged_with.is_some() { [248, 72, 68, 255] } else { OUTLINE_DARK },
-                );
+                let (b_shape, b_acc) = army
+                    .commander
+                    .and_then(|cid| world.person(cid))
+                    .and_then(|p| world.culture(p.culture_id))
+                    .map(|c| (c.aesthetics.banner, c.aesthetics.accent_rgb))
+                    .unwrap_or((BannerShape::Pennant, [242, 206, 86]));
+                let b_border = if army.engaged_with.is_some() { [248, 72, 68, 255] } else { OUTLINE_DARK };
+                draw_cultural_banner(&mut buf, bx, by, pole_h, bw, bh, b_shape, realm_rgb, b_acc, b_border);
             }
         }
     }
@@ -1411,21 +1584,27 @@ pub fn render_world_into(
             && matches!(person.activity, ActivityMode::InFieldMission { .. })
             && person.cooldowns.contains_key("mounted_steed");
         if is_mounted_traveler {
-            // Crisp chestnut mount beneath mounted scout/envoy/settler
-            let hy = sy0 + (sh * 5 / 9);
-            let hw = (sw * 7 / 8).max(6);
-            let hh = (sh * 2 / 5).max(4);
+            // Crisp anatomical riding horse beneath mounted scout/envoy/settler
+            let hw = (sw * 7 / 8).max(7);
+            let hh = (sh * 7 / 8).max(7);
             let hx = sx0 + (sw - hw) / 2;
-            buf.fill_rect_blend(hx - 1, hy - 1, hw + 2, hh + 2, OUTLINE_DARK);
-            buf.fill_rect_blend(hx, hy, hw, hh, [148, 92, 52, 255]);
-            buf.fill_rect_blend(hx + hw - 2, hy - 2, 3, 3, [122, 74, 42, 255]);
+            let hy = sy0 + sh - hh;
+            buf.blit_sprite_exact(&sprites.caravan_horse, hx, hy, hw, hh);
         }
         let rider_y = if is_mounted_traveler {
-            sy0 - (sh / 4).max(2)
+            sy0 - (sh / 3).max(2)
         } else {
             sy0
         };
-        let atomic = render_villager_atomic(person, realm_rgb, step_bob, is_intimate);
+        let ca = world.culture(person.culture_id).map(|c| c.aesthetics);
+        let atomic = render_villager_atomic_cultural(
+            person,
+            realm_rgb,
+            step_bob,
+            is_intimate,
+            ca,
+            season == Season::Winter,
+        );
         buf.blit_atomic16_exact(&atomic.pixels, sx0, rider_y, sw, sh);
 
         // Subtle warm chat pip above villagers pausing to talk
@@ -2686,6 +2865,7 @@ fn make_preview_person(
         faith_id: None,
         role,
         occupation_locked: false,
+            workplace: None,
         daily_order: genesis_sim::DailyOrder::WorkFocus,
         activity: ActivityMode::InTown {
             task: genesis_sim::TownTask::Governing,
@@ -2731,6 +2911,9 @@ fn make_preview_person(
         memories: Vec::new(),
         epitaph: None,
         cooldowns: Default::default(),
+        memory_bank: None,
+        conqueror_until_year: None,
+        immune_strains_mask: 0,
     }
 }
 
@@ -2815,6 +2998,63 @@ fn unrest_heat_rgb_ext(unrest: u8, in_crisis: bool, has_plague: bool) -> [u8; 3]
     [82, 168, 122] // Calm peace green
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_cultural_banner(
+    buf: &mut RgbaBuffer,
+    bx: i32,
+    by: i32,
+    pole_h: i32,
+    bw: i32,
+    bh: i32,
+    shape: BannerShape,
+    primary: [u8; 3],
+    accent: [u8; 3],
+    border: [u8; 4],
+) {
+    buf.fill_rect_blend(bx, by, 1, pole_h, OUTLINE_DARK);
+    let p_rgba = rgb_to_rgba(primary, 255);
+    let a_rgba = rgb_to_rgba(accent, 255);
+    match shape {
+        BannerShape::Pennant => {
+            // Tapered triangular pennant
+            for c in 0..bw {
+                let h = ((bh * (bw - c)) / bw.max(1)).max(1);
+                let y_off = (bh - h) / 2;
+                buf.fill_rect_blend(bx + 1 + c, by + y_off, 1, h, p_rgba);
+            }
+            buf.fill_rect_blend(bx + 1, by + bh / 2, (bw / 2).max(2), 1, a_rgba);
+        }
+        BannerShape::Swallowtail => {
+            // Forked swallowtail banner
+            buf.fill_rect_blend(bx + 1, by, (bw - 2).max(2), bh, p_rgba);
+            buf.fill_rect_blend(bx + bw - 1, by, 2, (bh / 3).max(1), p_rgba);
+            buf.fill_rect_blend(bx + bw - 1, by + bh - (bh / 3).max(1), 2, (bh / 3).max(1), p_rgba);
+            buf.fill_rect_blend(bx + 2, by + bh / 2, (bw / 2).max(2), 1, a_rgba);
+        }
+        BannerShape::SquareStandard => {
+            // Heraldic square standard with bordered accent trim
+            buf.fill_rect_blend(bx + 1, by, bw, bh, p_rgba);
+            buf.stroke_rect_blend(bx + 1, by, bw, bh, border);
+            buf.fill_rect_blend(bx + 2, by + 1, (bw - 2).max(1), 1, a_rgba);
+        }
+        BannerShape::Gonfalon => {
+            // Vertical hanging gonfalon with twin tails
+            let gw = (bw * 2 / 3).max(3);
+            let gh = (bh + 2).max(4);
+            buf.fill_rect_blend(bx + 1, by, gw, gh, p_rgba);
+            buf.fill_rect_blend(bx + 1, by + gh, 1, 2, a_rgba);
+            buf.fill_rect_blend(bx + gw, by + gh, 1, 2, a_rgba);
+            buf.stroke_rect_blend(bx + 1, by, gw, gh, border);
+        }
+        BannerShape::Horsetail => {
+            // Steppe horsetail standard tuft + iron crossbar
+            buf.fill_rect_blend(bx - 1, by, 3, 1, a_rgba);
+            buf.fill_rect_blend(bx + 1, by + 1, 2, (bh + 1).max(3), rgb_to_rgba([224, 212, 188], 255));
+            buf.fill_rect_blend(bx + 2, by + 2, 2, (bh + 1).max(3), p_rgba);
+        }
+    }
+}
+
 fn minimap_terrain_rgb(kind: TerrainKind, pal: &SeasonPalette) -> [u8; 3] {
     match kind {
         TerrainKind::DeepOcean => pal.deep_ocean,
@@ -2835,6 +3075,10 @@ fn minimap_terrain_rgb(kind: TerrainKind, pal: &SeasonPalette) -> [u8; 3] {
         TerrainKind::Oasis => pal.oasis_water,
         TerrainKind::Tundra => pal.tundra_base,
         TerrainKind::SaltFlat => pal.salt_base,
+        TerrainKind::Jungle => [26, 98, 46],
+        TerrainKind::Savanna => [194, 162, 78],
+        TerrainKind::Taiga => [44, 84, 74],
+        TerrainKind::SnowPeak => [244, 248, 254],
     }
 }
 

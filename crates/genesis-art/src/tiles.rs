@@ -2,8 +2,8 @@
 //! historical ruins, and 4-bit cardinal auto-tiled fortifications.
 
 use crate::palette::{
-    darken, lighten, rgb_to_rgba, tile_hash, SeasonPalette, OUTLINE_DARK, VOLCANIC_ASH_DARK,
-    VOLCANIC_ASH_EMBER, VOLCANIC_ASH_MID, VOLCANIC_ASH_SPECK,
+    darken, lerp_rgb, lighten, rgb_to_rgba, tile_hash, SeasonPalette, OUTLINE_DARK,
+    VOLCANIC_ASH_DARK, VOLCANIC_ASH_EMBER, VOLCANIC_ASH_MID, VOLCANIC_ASH_SPECK,
 };
 use genesis_sim::{BridgeMaterial, RoadTier, Season, TerrainKind};
 
@@ -206,7 +206,7 @@ impl Sprite {
     }
 }
 
-pub const TERRAIN_COUNT: usize = 18;
+pub const TERRAIN_COUNT: usize = 22;
 
 #[inline]
 pub const fn terrain_index(kind: TerrainKind) -> usize {
@@ -229,6 +229,10 @@ pub const fn terrain_index(kind: TerrainKind) -> usize {
         TerrainKind::Oasis => 15,
         TerrainKind::Tundra => 16,
         TerrainKind::SaltFlat => 17,
+        TerrainKind::Jungle => 18,
+        TerrainKind::Savanna => 19,
+        TerrainKind::Taiga => 20,
+        TerrainKind::SnowPeak => 21,
     }
 }
 
@@ -250,7 +254,7 @@ pub const MASK_W: u8 = 8;
 
 /// Cached procedural tile, road, bridge, ruin, and auto-tiled fortification atlas.
 pub struct TileAtlas {
-    /// `[season 0..4][water_frame 0..2][terrain 0..18][variant 0..4]`
+    /// `[season 0..4][water_frame 0..2][terrain 0..22][variant 0..4]`
     pub terrain: Vec<Sprite>,
     /// `[season 0..4][mask 0..16]` for Dirt, Cobble, PavedHighway
     pub dirt_roads: Vec<Sprite>,
@@ -299,6 +303,10 @@ impl TileAtlas {
             TerrainKind::Oasis,
             TerrainKind::Tundra,
             TerrainKind::SaltFlat,
+            TerrainKind::Jungle,
+            TerrainKind::Savanna,
+            TerrainKind::Taiga,
+            TerrainKind::SnowPeak,
         ];
 
         for &season in &seasons {
@@ -647,18 +655,59 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             s
         }
         TerrainKind::Oasis => {
+            // Natural asymmetric desert spring: warm sand banks, irregular shallow turquoise pool,
+            // sparse mossy tufts and 1-2 delicate off-center date palms (no giant repeated circles!).
             let mut s = Sprite::filled(16, 16, pal.desert_base);
-            // Lush green ring + turquoise water pool + twin palm crowns
-            s.fill_circle(8, 8, 6, rgb_to_rgba(pal.oasis_grass, 255));
-            s.fill_circle(8, 9, 3, rgb_to_rgba(pal.oasis_water, 255));
-            s.hline(7, 9, 8, rgb_to_rgba(lighten(pal.oasis_water, 0.35), 255));
-            // Two little palm trees
-            for &(px, py) in &[(4, 6), (12, 6)] {
-                s.vline(px, py, py + 3, rgb_to_rgba(pal.trunk, 255));
-                s.hline(px - 2, px + 2, py - 1, rgb_to_rgba(pal.canopy_mid, 255));
-                s.set_rgb(px, py - 2, pal.canopy_light);
-                s.set_rgb(px - 2, py, pal.canopy_dark);
-                s.set_rgb(px + 2, py, pal.canopy_dark);
+            let light_sand = lighten(pal.desert_base, 0.14);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    let h = tile_hash(x, y, 741 + v);
+                    if h.is_multiple_of(8) {
+                        s.set_rgb(x as i32, y as i32, pal.desert_dune);
+                    } else if h.is_multiple_of(13) {
+                        s.set_rgb(x as i32, y as i32, light_sand);
+                    }
+                }
+            }
+            let ox = (variant as i32 % 3) - 1;
+            let oy = ((variant as i32 / 2) % 2) * 2 - 1;
+            let deep_pool = darken(pal.oasis_water, 0.80);
+            let glint = lighten(pal.oasis_water, 0.38);
+            // Soft damp shoreline moss tufts (irregular cluster, not a full disk)
+            let moss_pts = [
+                (5 + ox, 9 + oy),
+                (6 + ox, 10 + oy),
+                (9 + ox, 7 + oy),
+                (10 + ox, 9 + oy),
+                (8 + ox, 11 + oy),
+                (6 + ox, 7 + oy),
+            ];
+            for &(mx, my) in &moss_pts {
+                s.set_rgb(mx, my, pal.oasis_grass);
+                s.set_rgb(mx + 1, my, pal.oasis_grass);
+            }
+            // Small kidney-shaped spring pool
+            s.hline(6 + ox, 9 + ox, 8 + oy, rgb_to_rgba(pal.oasis_water, 255));
+            s.hline(5 + ox, 10 + ox, 9 + oy, rgb_to_rgba(pal.oasis_water, 255));
+            s.hline(6 + ox, 9 + ox, 10 + oy, rgb_to_rgba(deep_pool, 255));
+            s.set_rgb(7 + ox, 8 + oy, glint);
+            s.set_rgb(8 + ox, 9 + oy, glint);
+            // One main tall date palm + optional smaller second palm on alternating variants
+            let palms: &[(i32, i32)] = if variant.is_multiple_of(2) {
+                &[(4 + ox, 6 + oy), (11 + ox, 8 + oy)]
+            } else {
+                &[(10 + ox, 6 + oy)]
+            };
+            for &(px, py) in palms {
+                s.set_rgb(px, py + 3, darken(pal.trunk, 0.82));
+                s.set_rgb(px, py + 2, pal.trunk);
+                s.set_rgb(px, py + 1, pal.trunk);
+                // Delicate arching fronds
+                s.hline(px - 2, px + 2, py, rgb_to_rgba(pal.canopy_mid, 255));
+                s.set_rgb(px - 2, py + 1, pal.canopy_dark);
+                s.set_rgb(px + 2, py + 1, pal.canopy_dark);
+                s.set_rgb(px - 1, py - 1, pal.canopy_light);
+                s.set_rgb(px + 1, py - 1, pal.canopy_light);
             }
             s
         }
@@ -689,6 +738,168 @@ fn bake_terrain_tile(kind: TerrainKind, pal: &SeasonPalette, variant: u8, frame:
             let gx = (3 + variant as i32 * 4) % 13;
             s.set_rgb(gx, 3, pal.salt_glint);
             s.set_rgb((gx + 6) % 14, 13, pal.salt_glint);
+            s
+        }
+        TerrainKind::Jungle => {
+            // Lush tropical canopy stays vivid emerald even in Winter (tropical evergreen).
+            let floor = lerp_rgb([24, 58, 32], darken(pal.forest_ground, 0.72), 0.25);
+            let deep_leaf = lerp_rgb([18, 72, 34], darken(pal.canopy_dark, 0.85), 0.20);
+            let mid_leaf = lerp_rgb([36, 118, 52], pal.canopy_mid, 0.20);
+            let bright_leaf = lerp_rgb([74, 168, 72], pal.canopy_light, 0.15);
+            let vine = [48, 134, 62];
+            let bloom = match variant {
+                0 => [246, 108, 118], // hibiscus red-pink
+                1 => [252, 198, 66],  // golden orchid
+                2 => [168, 128, 246], // tropical violet
+                _ => [248, 152, 86],  // bird-of-paradise orange
+            };
+            let mut s = Sprite::filled(16, 16, floor);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    let h = tile_hash(x, y, 1201 + v);
+                    if h.is_multiple_of(5) {
+                        s.set_rgb(x as i32, y as i32, deep_leaf);
+                    }
+                }
+            }
+            // Overlapping multi-layer broadleaf tropical crowns
+            let crowns: [(i32, i32, i32); 4] = match variant {
+                0 => [(4, 5, 4), (12, 4, 3), (6, 11, 3), (12, 12, 3)],
+                1 => [(3, 4, 3), (11, 5, 4), (5, 12, 3), (12, 11, 3)],
+                2 => [(5, 4, 3), (12, 6, 3), (4, 10, 4), (11, 12, 3)],
+                _ => [(4, 6, 3), (11, 4, 4), (8, 11, 3), (13, 12, 2)],
+            };
+            for &(cx, cy, r) in &crowns {
+                s.fill_circle(cx, cy, r, rgb_to_rgba(deep_leaf, 255));
+                s.fill_circle(cx, cy - 1, (r - 1).max(1), rgb_to_rgba(mid_leaf, 255));
+                s.set_rgb(cx - 1, cy - 2, bright_leaf);
+                s.set_rgb(cx, cy - 2, bright_leaf);
+            }
+            // Hanging jungle vines
+            let vx = (3 + (variant as i32 * 4)) % 12 + 1;
+            s.vline(vx, 6, 11, rgb_to_rgba(vine, 255));
+            s.vline((vx + 7) % 13 + 1, 7, 13, rgb_to_rgba(vine, 255));
+            // Subtle exotic blossom pops
+            let bx = (2 + tile_hash(v, 3, 1230) % 12) as i32;
+            let by = (2 + tile_hash(v, 7, 1240) % 11) as i32;
+            s.set_rgb(bx, by, bloom);
+            s.set_rgb((bx + 6) % 13 + 1, (by + 5) % 12 + 1, [248, 224, 96]);
+            s
+        }
+        TerrainKind::Savanna => {
+            // Warm golden-ochre grassland with signature flat-top acacia tree
+            let base = lerp_rgb([188, 158, 76], lighten(pal.steppe_base, 0.14), 0.32);
+            let warm_alt = lerp_rgb([166, 134, 62], pal.steppe_speck, 0.30);
+            let gold_tuft = lerp_rgb([214, 186, 98], lighten(pal.steppe_base, 0.25), 0.30);
+            let mut s = Sprite::filled(16, 16, base);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    let h = tile_hash(x, y, 1301 + v);
+                    if h.is_multiple_of(6) {
+                        s.set_rgb(x as i32, y as i32, warm_alt);
+                    } else if h.is_multiple_of(11) {
+                        s.set_rgb(x as i32, y as i32, gold_tuft);
+                    }
+                }
+            }
+            // Swept golden grass blades
+            let gx = 2 + (variant as i32 * 3) % 7;
+            s.hline(gx, gx + 3, 12, rgb_to_rgba(gold_tuft, 255));
+            s.hline((gx + 6) % 11 + 1, (gx + 6) % 11 + 3, 4, rgb_to_rgba(warm_alt, 255));
+            // Signature flat-top umbrella acacia (varied position)
+            let (ax, ay) = match variant {
+                0 => (8, 7),
+                1 => (6, 8),
+                2 => (10, 7),
+                _ => (8, 9),
+            };
+            let acacia_dark = lerp_rgb([56, 88, 42], pal.canopy_dark, 0.25);
+            let acacia_mid = lerp_rgb([84, 122, 52], pal.canopy_mid, 0.25);
+            let acacia_light = lerp_rgb([124, 152, 68], pal.canopy_light, 0.25);
+            // Ground shadow + curved slender trunk
+            s.hline(ax - 3, ax + 3, ay + 4, rgb_to_rgba(darken(base, 0.72), 255));
+            s.vline(ax, ay + 1, ay + 4, rgb_to_rgba(darken(pal.trunk, 0.85), 255));
+            s.set_rgb(ax - 1, ay + 1, pal.trunk);
+            s.set_rgb(ax + 1, ay + 1, pal.trunk);
+            // Flat umbrella canopy
+            s.hline(ax - 4, ax + 4, ay, rgb_to_rgba(acacia_dark, 255));
+            s.hline(ax - 5, ax + 5, ay - 1, rgb_to_rgba(acacia_mid, 255));
+            s.hline(ax - 3, ax + 3, ay - 2, rgb_to_rgba(acacia_light, 255));
+            if pal.snow_dusted {
+                s.set_rgb(ax - 2, ay - 2, lighten(acacia_light, 0.35));
+            }
+            s
+        }
+        TerrainKind::Taiga => {
+            // Boreal mossy/frosted floor with tall dark blue-green spruces & snow dust
+            let ground = if pal.snow_dusted {
+                lerp_rgb([116, 134, 128], pal.tundra_base, 0.45)
+            } else {
+                lerp_rgb([64, 92, 74], pal.forest_ground, 0.35)
+            };
+            let pine_dark = lerp_rgb([26, 56, 52], pal.canopy_dark, 0.25);
+            let pine_mid = lerp_rgb([38, 78, 70], pal.canopy_mid, 0.25);
+            let pine_light = lerp_rgb([58, 108, 94], pal.canopy_light, 0.20);
+            let mut s = Sprite::filled(16, 16, ground);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    let h = tile_hash(x, y, 1401 + v);
+                    if h.is_multiple_of(7) {
+                        s.set_rgb(x as i32, y as i32, darken(ground, 0.86));
+                    } else if pal.snow_dusted && h.is_multiple_of(9) {
+                        s.set_rgb(x as i32, y as i32, pal.snow_shade);
+                    }
+                }
+            }
+            let pines: [(i32, i32); 3] = match variant {
+                0 => [(4, 6), (11, 5), (8, 11)],
+                1 => [(3, 5), (12, 7), (7, 12)],
+                2 => [(5, 5), (11, 11), (4, 12)],
+                _ => [(4, 7), (10, 5), (12, 12)],
+            };
+            for &(cx, cy) in &pines {
+                s.set_rgb(cx, cy + 3, darken(pal.trunk, 0.82));
+                s.set_rgb(cx, cy + 2, pal.trunk);
+                s.hline(cx - 2, cx + 2, cy + 1, rgb_to_rgba(pine_dark, 255));
+                s.hline(cx - 2, cx + 2, cy, rgb_to_rgba(pine_mid, 255));
+                s.hline(cx - 1, cx + 1, cy - 1, rgb_to_rgba(pine_mid, 255));
+                s.hline(cx - 1, cx + 1, cy - 2, rgb_to_rgba(pine_light, 255));
+                s.set_rgb(cx, cy - 3, pine_light);
+                // Crisp boreal snow dust (lighter in warm seasons, heavier in winter)
+                if pal.snow_dusted {
+                    s.set_rgb(cx, cy - 3, pal.snow_cap);
+                    s.set_rgb(cx - 1, cy - 2, pal.snow_cap);
+                    s.set_rgb(cx + 1, cy - 1, pal.snow_shade);
+                    s.set_rgb(cx - 2, cy, pal.snow_shade);
+                } else {
+                    s.set_rgb(cx, cy - 3, lighten(pine_light, 0.45));
+                }
+            }
+            s
+        }
+        TerrainKind::SnowPeak => {
+            // Dramatic white-capped alpine summit towering over dark slate rocky base
+            let base = lerp_rgb([96, 108, 126], darken(pal.rock_mid, 0.86), 0.35);
+            let mut s = Sprite::filled(16, 16, base);
+            let ox = (variant as i32 % 3) - 1;
+            // Subtle alpine snow drift at base
+            for x in 0..16u32 {
+                if tile_hash(x, v, 1501).is_multiple_of(3) {
+                    s.set_rgb(x as i32, 14, pal.snow_shade);
+                }
+            }
+            // Flanking secondary icy ridge
+            draw_mountain_peak(&mut s, 12 + ox, 14, 5, 10, pal, true);
+            // Main towering white-capped alpine peak
+            draw_mountain_peak(&mut s, 7 - ox, 15, 8, 14, pal, true);
+            // Extra gleaming sunlit snow crest & blue-grey shadow facet
+            let px = 7 - ox;
+            s.hline(px - 2, px + 1, 4, rgb_to_rgba(pal.snow_cap, 255));
+            s.hline(px - 3, px, 5, rgb_to_rgba(pal.snow_cap, 255));
+            s.hline(px + 1, px + 3, 5, rgb_to_rgba(pal.snow_shade, 255));
+            s.hline(px + 1, px + 4, 7, rgb_to_rgba(pal.snow_shade, 255));
+            s.set_rgb(px, 2, [252, 254, 255]);
+            s.set_rgb(px - 1, 3, [248, 250, 255]);
             s
         }
     }

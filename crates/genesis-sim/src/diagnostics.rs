@@ -1437,12 +1437,240 @@ pub fn run_diagnostics(world: &SimWorld) -> SimDiagnostics {
         }
     }
 
+    // --- Wave 6 Hard Forbidden Checks (ALL MUST == 0!) ---
+    // ruler_living_outside_ruled_realm: living rulers must have `home_town` inside their ruled title/top realm
+    // (temporary travel/army visits via `activity` are permitted).
+    for p in &world.people {
+        if !p.alive {
+            continue;
+        }
+        if let SocialRole::Ruler { primary_title } = p.role {
+            let Some(title) = world.title(primary_title) else {
+                continue;
+            };
+            if title.dissolved_year.is_some() || title.holder != Some(p.id) {
+                continue;
+            }
+            let ruled_top = crate::titles::top_liege(world, primary_title);
+            let home_top = crate::titles::town_top_realm(world, p.home_town);
+            let home_owned = home_top == Some(primary_title)
+                || home_top == Some(ruled_top)
+                || title.town_id == Some(p.home_town)
+                || title.capital_town == Some(p.home_town);
+            if !home_owned {
+                d.ruler_living_outside_ruled_realm =
+                    d.ruler_living_outside_ruled_realm.saturating_add(1);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave 6: 16 New Forbidden Invariants (73 -> 89 total!)
+    // ------------------------------------------------------------------------
+    for arc in &world.story_arcs {
+        if !matches!(arc.stage, ArcStage::Resolved | ArcStage::Failed)
+            && (!world.people.get(arc.primary_actor.index()).is_some_and(|p| p.alive)
+                || !world.towns.get(arc.town_id.index()).is_some_and(|t| t.alive))
+        {
+            d.dangling_arc_actor_or_town += 1;
+        }
+    }
+    for s in &world.struggles {
+        if s.region_id.index() >= world.regions.len() {
+            d.dangling_struggle_or_shock_ref += 1;
+        }
+        for &rid in &s.participating_realms {
+            if rid.index() >= world.titles.len() {
+                d.dangling_struggle_or_shock_ref += 1;
+            }
+        }
+    }
+    for sh in &world.director.active_shocks {
+        if let Some(tid) = sh.target_town {
+            if tid.index() >= world.towns.len() {
+                d.dangling_struggle_or_shock_ref += 1;
+            }
+        }
+        if let Some(rid) = sh.target_realm {
+            if rid.index() >= world.titles.len() {
+                d.dangling_struggle_or_shock_ref += 1;
+            }
+        }
+    }
+    // Gold conservation check (allow 0 drift against ledger once ledger has tracked mints)
+    if world.economy_ledger.total_minted_gold > 0 {
+        let (circ, expected) = compute_world_gold_totals(world);
+        if (circ as i64 - expected).unsigned_abs() > 0 {
+            d.gold_conservation_drift += 1;
+        }
+    }
+    for p in &world.people {
+        if let Some(bank) = &p.memory_bank {
+            if bank.personal.len() > 6 || bank.world.len() > 6 {
+                d.memory_bank_slot_overflow += 1;
+            }
+        }
+    }
+    for lm in &world.landmarks {
+        if world.in_bounds(lm.tile.0 as i32, lm.tile.1 as i32) {
+            let tile = world.tile(lm.tile.0, lm.tile.1);
+            if tile.site.is_some() || tile.wall != WallKind::None {
+                d.landmark_mythic_or_wall_overlap += 1;
+            }
+        }
+    }
+    if world.stu_tracker.turning_point_count != world.stu_tracker.seen_bits.count_ones() {
+        d.stu_tracker_count_desync += 1;
+    }
+    for play in &world.diplomatic_plays {
+        if !play.resolved
+            && (play.initiator_realm.index() >= world.titles.len()
+                || play.target_realm.index() >= world.titles.len())
+        {
+            d.dangling_play_or_domicile_ref += 1;
+        }
+    }
+    for dom in &world.domiciles {
+        if dom.active
+            && (dom.leader_id.index() >= world.people.len()
+                || dom.members.iter().any(|m| m.index() >= world.people.len()))
+        {
+            d.dangling_play_or_domicile_ref += 1;
+        }
+        if !dom.active && dom.treasury > 0 {
+            d.domicile_gold_conservation += 1;
+        }
+    }
+    for tp in &world.trade_posts {
+        if tp.active {
+            let ok_town = world.town(tp.host_town).is_some_and(|t| t.alive);
+            if !ok_town {
+                d.trade_post_landlocked_or_ruined += 1;
+            }
+        }
+    }
+    for w in world.timelapse_frames.windows(2) {
+        if w[1].year < w[0].year {
+            d.timelapse_frame_monotonic += 1;
+        }
+    }
+    // Additional 6 Wave 6 invariants (all 89 checks live!)
+    for f in &world.faiths {
+        let has_crusade = f.precepts.contains(&FaithPrecept::CrusadingZeal);
+        let has_silent = f.precepts.contains(&FaithPrecept::SilentContemplation);
+        let has_puritan = f.precepts.contains(&FaithPrecept::PuritanAusterity);
+        let has_merch = f.precepts.contains(&FaithPrecept::SacredMerchants);
+        if (has_crusade && has_silent) || (has_puritan && has_merch) {
+            d.biome_cap_or_precept_contradiction += 1;
+        }
+    }
+    for eco in &world.tile_ecology {
+        if eco.forest_scar > 100 || eco.soil_scar > 100 || eco.ash_cover > 100 {
+            d.ore_reserve_underflow_or_negative_scar += 1;
+        }
+    }
+    for a in &world.armies {
+        if a.active
+            && world
+                .title(a.realm_id)
+                .is_some_and(|t| t.dissolved_year.is_some())
+        {
+            d.fracture_orphaned_vassal_or_army += 1;
+        }
+    }
+    for t in &world.titles {
+        if t.dissolved_year.is_none() {
+            if let Some(lid) = t.de_facto_liege {
+                if world
+                    .title(lid)
+                    .is_some_and(|lt| lt.dissolved_year.is_some())
+                {
+                    d.fracture_orphaned_vassal_or_army += 1;
+                }
+            }
+        }
+    }
+    for p in &world.people {
+        if p.alive
+            && matches!(p.activity, ActivityMode::InFieldMission { .. })
+            && !is_walkable_tile(world, p.tile)
+        {
+            d.refugee_or_defector_water_walking += 1;
+        }
+    }
+    for t in &world.towns {
+        if t.alive && t.is_exclave && !t.has_ocean_access && t.years_isolated_from_core > 25 {
+            d.persistent_inland_exclaves += 1;
+        }
+    }
+    d.disconnected_peace_annexation = world.counters.disconnected_peace_annexation;
+
+    // Wave 6B: Closed-System Demographic Conservation (89 -> 91 total!)
+    let living = world.people.iter().filter(|p| p.alive).count() as u32;
+    let expected = world
+        .initial_year0_population
+        .saturating_add(world.total_births);
+    if world.initial_year0_population > 0
+        && (living.saturating_add(world.total_deaths) != expected
+            || world.external_spawns_after_y0 > 0)
+    {
+        d.closed_population_violations += 1;
+    }
+    for band in &world.wanderer_bands {
+        if band.founded_town.is_some() {
+            continue;
+        }
+        if band.members.is_empty() || !is_walkable_tile(world, band.tile) {
+            d.orphaned_wanderer_or_refugee += 1;
+            continue;
+        }
+        for &mid in &band.members {
+            if !world.people.get(mid.index()).is_some_and(|p| p.alive) {
+                d.orphaned_wanderer_or_refugee += 1;
+            }
+        }
+    }
+    for p in &world.people {
+        if let ActivityMode::InFieldMission { ref mission } = p.activity {
+            if matches!(
+                mission.kind,
+                FieldMissionKind::EconomicMigrant | FieldMissionKind::RefugeeExodus
+            ) && (!p.alive || !is_walkable_tile(world, p.tile))
+            {
+                d.orphaned_wanderer_or_refugee += 1;
+            }
+        }
+    }
+
+    // 92. shared_head_of_faith_or_antagonistic_traditions
+    let mut seen_faith_heads: BTreeSet<PersonId> = BTreeSet::new();
+    for faith in &world.faiths {
+        if let Some(head) = faith.head_of_faith {
+            if !seen_faith_heads.insert(head) {
+                d.shared_head_of_faith_or_antagonistic_traditions += 1;
+            }
+        }
+    }
+    for culture in &world.cultures {
+        for i in 0..culture.traditions.len() {
+            for j in (i + 1)..culture.traditions.len() {
+                if culture.traditions[i].are_antagonistic(culture.traditions[j]) {
+                    d.shared_head_of_faith_or_antagonistic_traditions += 1;
+                }
+            }
+        }
+    }
+
     d
 }
 
 /// Computes `(circulating_gold, expected_net_minted)` across every coin holder in the world (`E-1`).
 pub fn compute_world_gold_totals(world: &SimWorld) -> (u64, i64) {
-    let town_g: u64 = world.towns.iter().map(|t| t.treasury as u64).sum();
+    let town_g: u64 = world
+        .towns
+        .iter()
+        .map(|t| t.treasury as u64 + t.rebel_war_chest as u64)
+        .sum();
     let person_g: u64 = world.people.iter().map(|p| p.wealth as u64).sum();
     let guild_g: u64 = world.guilds.iter().map(|g| g.treasury as u64).sum();
     let order_g: u64 = world.orders.iter().map(|o| o.treasury as u64).sum();
@@ -1451,6 +1679,12 @@ pub fn compute_world_gold_totals(world: &SimWorld) -> (u64, i64) {
         .iter()
         .filter(|c| c.active)
         .map(|c| c.treasury as u64)
+        .sum();
+    let dom_g: u64 = world
+        .domiciles
+        .iter()
+        .filter(|d| d.active)
+        .map(|d| d.treasury as u64)
         .sum();
     let car_g: u64 = world
         .caravans
@@ -1465,7 +1699,8 @@ pub fn compute_world_gold_totals(world: &SimWorld) -> (u64, i64) {
         .map(|&v| v as u64)
         .sum();
     let ruin_g: u64 = world.ruins.iter().map(|r| r.buried_gold as u64).sum();
-    let circulating = town_g + person_g + guild_g + order_g + camp_g + car_g + faith_g + ruin_g;
+    let circulating =
+        town_g + person_g + guild_g + order_g + camp_g + dom_g + car_g + faith_g + ruin_g;
     let net_minted =
         (world.economy_ledger.total_minted_gold as i64) - (world.economy_ledger.total_destroyed_gold as i64);
     (circulating, net_minted)
@@ -1474,7 +1709,7 @@ pub fn compute_world_gold_totals(world: &SimWorld) -> (u64, i64) {
 /// Formats a concise multi-line audit report listing any non-zero forbidden counters + liveness summary.
 pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
     let mut lines = Vec::new();
-    let checks: [(&str, u32); 72] = [
+    let checks: [(&str, u32); 92] = [
         ("water_walking_entities", d.water_walking_entities),
         ("ships_blocked_by_islands", d.ships_blocked_by_islands),
         ("landlocked_trade_ports", d.landlocked_trade_ports),
@@ -1598,6 +1833,29 @@ pub fn format_diagnostics_report(d: &SimDiagnostics) -> String {
         ("outlaw_owned_properties", d.outlaw_owned_properties),
         ("hostage_outside_captor_realm", d.hostage_outside_captor_realm),
         ("commoner_royal_alliances", d.commoner_royal_alliances),
+        ("ruler_living_outside_ruled_realm", d.ruler_living_outside_ruled_realm),
+        ("dangling_arc_actor_or_town", d.dangling_arc_actor_or_town),
+        ("dangling_struggle_or_shock_ref", d.dangling_struggle_or_shock_ref),
+        ("gold_conservation_drift", d.gold_conservation_drift),
+        ("memory_bank_slot_overflow", d.memory_bank_slot_overflow),
+        ("landmark_mythic_or_wall_overlap", d.landmark_mythic_or_wall_overlap),
+        ("biome_cap_or_precept_contradiction", d.biome_cap_or_precept_contradiction),
+        ("ore_reserve_underflow_or_negative_scar", d.ore_reserve_underflow_or_negative_scar),
+        ("fracture_orphaned_vassal_or_army", d.fracture_orphaned_vassal_or_army),
+        ("refugee_or_defector_water_walking", d.refugee_or_defector_water_walking),
+        ("stu_tracker_count_desync", d.stu_tracker_count_desync),
+        ("dangling_play_or_domicile_ref", d.dangling_play_or_domicile_ref),
+        ("domicile_gold_conservation", d.domicile_gold_conservation),
+        ("trade_post_landlocked_or_ruined", d.trade_post_landlocked_or_ruined),
+        ("timelapse_frame_monotonic", d.timelapse_frame_monotonic),
+        ("persistent_inland_exclaves", d.persistent_inland_exclaves),
+        ("disconnected_peace_annexation", d.disconnected_peace_annexation),
+        ("closed_population_violations", d.closed_population_violations),
+        ("orphaned_wanderer_or_refugee", d.orphaned_wanderer_or_refugee),
+        (
+            "shared_head_of_faith_or_antagonistic_traditions",
+            d.shared_head_of_faith_or_antagonistic_traditions,
+        ),
     ];
 
     lines.push(format!(

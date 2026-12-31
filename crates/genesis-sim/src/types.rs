@@ -254,6 +254,10 @@ pub struct WorldRules {
     pub starting_camps: Option<u8>,
     #[serde(default = "default_true")]
     pub wanderer_start: bool,
+    #[serde(default)]
+    pub director_pacing: DirectorPacing,
+    #[serde(default)]
+    pub god_tools_enabled: bool,
 }
 
 impl Default for WorldRules {
@@ -263,6 +267,8 @@ impl Default for WorldRules {
             mysticism: MysticismMode::Grounded,
             starting_camps: None,
             wanderer_start: true,
+            director_pacing: DirectorPacing::Normal,
+            god_tools_enabled: false,
         }
     }
 }
@@ -301,6 +307,9 @@ pub struct TownLockLedger {
     /// `camp_id -> total_day` cooldown preventing OutlawBand wall-bounce loops.
     #[serde(default)]
     pub camp_raid_cooldown: BTreeMap<CampId, u32>,
+    /// `town_id -> (conquering_realm, expires_year)` conquest lock used by diplomacy/threat.
+    #[serde(default)]
+    pub conquest_locks: BTreeMap<TownId, (TitleId, u32)>,
 }
 
 impl TownLockLedger {
@@ -575,6 +584,10 @@ pub enum TerrainKind {
     Oasis,
     Tundra,
     SaltFlat,
+    Jungle,
+    Savanna,
+    Taiga,
+    SnowPeak,
 }
 
 impl TerrainKind {
@@ -587,8 +600,13 @@ impl TerrainKind {
     }
 
     #[inline]
+    pub fn is_mountain(self) -> bool {
+        matches!(self, Self::Mountain | Self::SnowPeak)
+    }
+
+    #[inline]
     pub fn is_walkable_land(self) -> bool {
-        !self.is_water() && self != Self::Mountain
+        !self.is_water() && !self.is_mountain()
     }
 
     #[inline]
@@ -603,6 +621,8 @@ impl TerrainKind {
                 | Self::Oasis
                 | Self::BeachSand
                 | Self::Tundra
+                | Self::Savanna
+                | Self::Taiga
         )
     }
 
@@ -673,6 +693,146 @@ pub enum BiomeRegionKind {
     Coast,
     DesertOasis,
     Strait,
+    Jungle,
+    Savanna,
+    Taiga,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum BiomeArchetype {
+    #[default]
+    Floodplain,
+    Steppe,
+    Highland,
+    Deepwoods,
+    Tundra,
+    Archipelago,
+}
+
+impl BiomeArchetype {
+    pub const ALL: [BiomeArchetype; 6] = [
+        Self::Floodplain,
+        Self::Steppe,
+        Self::Highland,
+        Self::Deepwoods,
+        Self::Tundra,
+        Self::Archipelago,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Floodplain => "Floodplain",
+            Self::Steppe => "Steppe",
+            Self::Highland => "Highland",
+            Self::Deepwoods => "Deepwoods",
+            Self::Tundra => "Tundra",
+            Self::Archipelago => "Archipelago",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum LandmarkKind {
+    VolcanicCaldera,
+    IronGatePass,
+    GrandRiverDelta,
+    AncientMeteorCrater,
+    TwinFjords,
+    SaltFlats,
+    SunkenCauseway,
+    SacredMonolith,
+}
+
+impl LandmarkKind {
+    pub const ALL: [LandmarkKind; 8] = [
+        Self::VolcanicCaldera,
+        Self::IronGatePass,
+        Self::GrandRiverDelta,
+        Self::AncientMeteorCrater,
+        Self::TwinFjords,
+        Self::SaltFlats,
+        Self::SunkenCauseway,
+        Self::SacredMonolith,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VolcanicCaldera => "Volcanic Caldera",
+            Self::IronGatePass => "Iron Gate Pass",
+            Self::GrandRiverDelta => "Grand River Delta",
+            Self::AncientMeteorCrater => "Ancient Meteor Crater",
+            Self::TwinFjords => "Twin Fjords",
+            Self::SaltFlats => "Salt Flats",
+            Self::SunkenCauseway => "Sunken Causeway",
+            Self::SacredMonolith => "Sacred Monolith",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorldLandmark {
+    pub id: u16,
+    pub kind: LandmarkKind,
+    pub name: String,
+    pub tile: (u16, u16),
+    pub region_id: RegionId,
+    #[serde(default)]
+    pub discovered_year: Option<u32>,
+    #[serde(default)]
+    pub owner_realm: Option<TitleId>,
+    #[serde(default)]
+    pub active_toggle: bool,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum WorldSeedQuirk {
+    IronFamine,
+    LongWinters,
+    HorsePlainsBounty,
+    RestlessSeas,
+}
+
+impl WorldSeedQuirk {
+    pub const ALL: [WorldSeedQuirk; 4] = [
+        Self::IronFamine,
+        Self::LongWinters,
+        Self::HorsePlainsBounty,
+        Self::RestlessSeas,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::IronFamine => "Iron Famine",
+            Self::LongWinters => "Long Winters",
+            Self::HorsePlainsBounty => "Horse Plains Bounty",
+            Self::RestlessSeas => "Restless Seas",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct TileEcology {
+    pub ore_reserve: u16,
+    pub forest_scar: u8,
+    pub soil_scar: u8,
+    pub ash_cover: u8,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum EdgeKind {
+    Overland,
+    River,
+    MountainPass,
+    SeaLane,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct TownEdge {
+    pub a: TownId,
+    pub b: TownId,
+    pub kind: EdgeKind,
+    pub distance: u16,
+    pub chokepoint_tile: Option<(u16, u16)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1348,11 +1508,11 @@ pub enum SettlementStage {
 impl SettlementStage {
     pub fn from_pop(pop: usize) -> Self {
         match pop {
-            0..=7 => Self::Camp,
-            8..=17 => Self::Hamlet,
-            18..=39 => Self::Village,
-            40..=79 => Self::Town,
-            80..=139 => Self::City,
+            0..=26 => Self::Camp,
+            27..=44 => Self::Hamlet,
+            45..=79 => Self::Village,
+            80..=139 => Self::Town,
+            140..=219 => Self::City,
             _ => Self::Metropolis,
         }
     }
@@ -1637,6 +1797,82 @@ pub struct Town {
     pub dynamic_wage_bp: u16,
     #[serde(default)]
     pub buildings_rev: u32,
+    #[serde(default)]
+    pub shipyard_queue: Vec<(ShipKind, u8)>,
+    #[serde(default)]
+    pub biome_archetype: BiomeArchetype,
+    #[serde(default = "default_control")]
+    pub control: u8,
+    #[serde(default)]
+    pub is_exclave: bool,
+    #[serde(default)]
+    pub active_festival: Option<ActiveFestival>,
+    #[serde(default)]
+    pub domestic_pride: u8,
+    #[serde(default)]
+    pub former_names: Vec<FormerNameRecord>,
+    #[serde(default)]
+    pub cultural_control_years: BTreeMap<CultureId, u16>,
+    #[serde(default)]
+    pub years_under_foreign_culture: u16,
+    #[serde(default)]
+    pub years_isolated_from_core: u16,
+    #[serde(default)]
+    pub dormant_techs: BTreeSet<TechId>,
+    #[serde(default)]
+    pub tech_exposure: BTreeMap<TechId, u16>,
+    #[serde(default)]
+    pub literacy_pct: u8,
+    #[serde(default = "default_openness")]
+    pub openness_score: u8,
+    #[serde(default)]
+    pub guild_import_bounty: Option<GoodKind>,
+    #[serde(default)]
+    pub secret_followers: BTreeMap<FaithId, u8>,
+    #[serde(default)]
+    pub wild_food_base: u16,
+    #[serde(default)]
+    pub sustainable_food_ema: u16,
+    #[serde(default)]
+    pub consecutive_starve_seasons: u8,
+    #[serde(default)]
+    pub crowding_bp: u16,
+    #[serde(default)]
+    pub last_unrest_breakdown: Vec<String>,
+    /// Wave 6C: Fear/deterrence suppressing immediate repeat uprisings (0..=100).
+    /// Decays by ~5 every Spring, drops sharply (-55%) on ruler death / major crown defeat.
+    #[serde(default)]
+    pub pacification_dread: u8,
+    /// Wave 6C: Clandestine dissident organization level (0..=100).
+    #[serde(default)]
+    pub rebel_organization: u8,
+    /// Wave 6C: Conserved coin chest funded by dissidents (counted in `compute_world_gold_totals`).
+    #[serde(default)]
+    pub rebel_war_chest: u32,
+}
+
+fn default_control() -> u8 {
+    100
+}
+
+fn default_openness() -> u8 {
+    50
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum FestivalMood {
+    GrandFeast,
+    GrimFast,
+    HarvestJubilee,
+    SolsticeVigil,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActiveFestival {
+    pub mood: FestivalMood,
+    pub name: String,
+    pub ends_total_day: u32,
+    pub cost_paid: u32,
 }
 
 fn default_wage_bp() -> u16 {
@@ -1700,6 +1936,8 @@ pub enum GovernmentForm {
     FreeCharteredCity,
     Theocracy,
     HighlandClan,
+    PeasantCommune,
+    SteppeKhanate,
 }
 
 impl GovernmentForm {
@@ -1711,6 +1949,8 @@ impl GovernmentForm {
             Self::FreeCharteredCity => "Free Chartered City",
             Self::Theocracy => "Theocracy",
             Self::HighlandClan => "Highland Clan",
+            Self::PeasantCommune => "Peasant Commune",
+            Self::SteppeKhanate => "Steppe Khanate",
         }
     }
 
@@ -1719,6 +1959,9 @@ impl GovernmentForm {
             (Self::MaritimeRepublic, TitleTier::Empire | TitleTier::Kingdom, false) => "High Archon",
             (Self::MaritimeRepublic, _, _) => "Archon",
             (Self::FreeCharteredCity, _, _) => "Mayor",
+            (Self::PeasantCommune, _, _) => "Tribune",
+            (Self::SteppeKhanate, TitleTier::Empire, false) => "Great Khan",
+            (Self::SteppeKhanate, _, _) => "Khan",
             (Self::Theocracy, _, _) => "High Priest",
             (Self::HighlandClan, TitleTier::Kingdom | TitleTier::Empire, false) => "High Chief",
             (Self::HighlandClan, _, _) => "Chief",
@@ -1729,6 +1972,51 @@ impl GovernmentForm {
             (Self::FeudalMonarchy, TitleTier::Duchy, _) => "Duke",
             (Self::FeudalMonarchy, TitleTier::Barony, _) => "Baron",
             (_, TitleTier::Empire, _) => "Emperor",
+        }
+    }
+
+    /// Unique realm prefix for each government form and title tier.
+    pub const fn tier_prefix(self, tier: TitleTier) -> &'static str {
+        match (self, tier) {
+            (Self::TribalChiefdom, TitleTier::Barony) => "Chiefdom",
+            (Self::TribalChiefdom, TitleTier::Duchy) => "High Chiefdom",
+            (Self::TribalChiefdom, TitleTier::Kingdom) => "Confederation",
+            (Self::TribalChiefdom, TitleTier::Empire) => "Grand Confederation",
+
+            (Self::FeudalMonarchy, TitleTier::Barony) => "Barony",
+            (Self::FeudalMonarchy, TitleTier::Duchy) => "Duchy",
+            (Self::FeudalMonarchy, TitleTier::Kingdom) => "Kingdom",
+            (Self::FeudalMonarchy, TitleTier::Empire) => "Empire",
+
+            (Self::MaritimeRepublic, TitleTier::Barony) => "Trade Port",
+            (Self::MaritimeRepublic, TitleTier::Duchy) => "Merchant League",
+            (Self::MaritimeRepublic, TitleTier::Kingdom) => "Maritime Republic",
+            (Self::MaritimeRepublic, TitleTier::Empire) => "Thalassocracy",
+
+            (Self::FreeCharteredCity, TitleTier::Barony) => "Free Town",
+            (Self::FreeCharteredCity, TitleTier::Duchy) => "Chartered League",
+            (Self::FreeCharteredCity, TitleTier::Kingdom) => "Free Republic",
+            (Self::FreeCharteredCity, TitleTier::Empire) => "Grand Commonwealth",
+
+            (Self::Theocracy, TitleTier::Barony) => "Parish",
+            (Self::Theocracy, TitleTier::Duchy) => "Bishopric",
+            (Self::Theocracy, TitleTier::Kingdom) => "Theocracy",
+            (Self::Theocracy, TitleTier::Empire) => "Holy Dominion",
+
+            (Self::HighlandClan, TitleTier::Barony) => "Clan Hold",
+            (Self::HighlandClan, TitleTier::Duchy) => "High Clan",
+            (Self::HighlandClan, TitleTier::Kingdom) => "Clan Union",
+            (Self::HighlandClan, TitleTier::Empire) => "Great Clan Union",
+
+            (Self::PeasantCommune, TitleTier::Barony) => "Commune",
+            (Self::PeasantCommune, TitleTier::Duchy) => "Free Commons",
+            (Self::PeasantCommune, TitleTier::Kingdom) => "Commonwealth",
+            (Self::PeasantCommune, TitleTier::Empire) => "Grand Commune",
+
+            (Self::SteppeKhanate, TitleTier::Barony) => "Horde Camp",
+            (Self::SteppeKhanate, TitleTier::Duchy) => "Ulus",
+            (Self::SteppeKhanate, TitleTier::Kingdom) => "Khanate",
+            (Self::SteppeKhanate, TitleTier::Empire) => "Khaganate",
         }
     }
 }
@@ -1982,6 +2270,20 @@ pub struct Title {
     pub peak_towns: u16,
     pub peak_tier: TitleTier,
     pub fall_cause: Option<String>,
+    #[serde(default)]
+    pub rally_cooldown_days: u16,
+    #[serde(default)]
+    pub last_law_change_year: u32,
+    #[serde(default)]
+    pub threat: u8,
+    #[serde(default)]
+    pub herd_strength: u16,
+    #[serde(default = "default_obedience")]
+    pub vassal_obedience: u8,
+}
+
+fn default_obedience() -> u8 {
+    75
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
@@ -2333,6 +2635,8 @@ pub enum FieldMissionKind {
     RefugeeFlight(TownId),
     ExileRefuge(TownId),
     CampMarch(CampId),
+    EconomicMigrant,
+    RefugeeExodus,
 }
 
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -2349,6 +2653,10 @@ pub struct FieldMission {
     pub path: Vec<(u16, u16)>,
     #[serde(default)]
     pub discovered_towns: Vec<TownId>,
+    #[serde(default)]
+    pub pending_proposal: Option<PactKind>,
+    #[serde(default)]
+    pub target_realm: Option<TitleId>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -2797,6 +3105,8 @@ pub struct Person {
     pub faith_id: Option<FaithId>,
 
     pub role: SocialRole,
+    #[serde(default)]
+    pub workplace: Option<BuildingId>,
     pub occupation_locked: bool, // TRUE for inhabited character
     pub daily_order: DailyOrder,
     pub activity: ActivityMode,
@@ -2848,6 +3158,12 @@ pub struct Person {
     pub memories: Vec<Memory>, // Deduplicated by Memory::key
     pub epitaph: Option<String>,
     pub cooldowns: BTreeMap<String, u32>, // action_key -> expires_total_day
+    #[serde(default)]
+    pub memory_bank: Option<NotableMemoryBank>,
+    #[serde(default)]
+    pub conqueror_until_year: Option<u32>,
+    #[serde(default)]
+    pub immune_strains_mask: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2969,6 +3285,8 @@ pub struct Scheme {
     pub started_year: u32,
     pub mid_dilemma_fired: bool,
     pub active: bool,
+    #[serde(default)]
+    pub origin_chronicle_id: Option<ChronicleId>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
@@ -3071,6 +3389,21 @@ pub enum CulturalTradition {
 }
 
 impl CulturalTradition {
+    pub const fn are_antagonistic(self, other: Self) -> bool {
+        use CulturalTradition::*;
+        matches!(
+            (self, other),
+            (MaritimeBanking, SteppeHorsemanship)
+                | (SteppeHorsemanship, MaritimeBanking)
+                | (MaritimeBanking, HighlandRaiding)
+                | (HighlandRaiding, MaritimeBanking)
+                | (SacredLiturgies, HighlandRaiding)
+                | (HighlandRaiding, SacredLiturgies)
+                | (CharteredGuilds, HighlandRaiding)
+                | (HighlandRaiding, CharteredGuilds)
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::FeudalLevies => "duchies, feudal contracts and heavy levies",
@@ -3085,6 +3418,175 @@ impl CulturalTradition {
     }
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub struct HeritageId(pub u16);
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum PhoneticProfile {
+    #[default]
+    NordicHard,
+    LatinateFlow,
+    SteppeGuttural,
+    CelticMist,
+    DesertSibilant,
+    RiverineSoft,
+}
+
+impl PhoneticProfile {
+    pub const ALL: [PhoneticProfile; 6] = [
+        Self::NordicHard,
+        Self::LatinateFlow,
+        Self::SteppeGuttural,
+        Self::CelticMist,
+        Self::DesertSibilant,
+        Self::RiverineSoft,
+    ];
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FormerNameRecord {
+    pub name: String,
+    pub culture_id: Option<CultureId>,
+    pub renamed_year: u32,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum ClothingStyle {
+    #[default]
+    TunicCloak,
+    QuiltedCoat,
+    KaftanRobe,
+    FurParka,
+    TogaSash,
+    BrigandineVest,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum HeadwearStyle {
+    #[default]
+    None,
+    Hood,
+    FurCap,
+    Turban,
+    Circlet,
+    KettleHelm,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum BannerShape {
+    #[default]
+    Pennant,
+    Swallowtail,
+    SquareStandard,
+    Gonfalon,
+    Horsetail,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum SailStyle {
+    #[default]
+    Square,
+    Lateen,
+    Junk,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum PlazaPropStyle {
+    #[default]
+    StoneWell,
+    Runestone,
+    MarketCanopy,
+    Fountain,
+    FireBrazier,
+    Obelisk,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CultureAesthetics {
+    pub clothing: ClothingStyle,
+    pub headwear: HeadwearStyle,
+    pub banner: BannerShape,
+    pub sail: SailStyle,
+    pub plaza_prop: PlazaPropStyle,
+    pub primary_rgb: [u8; 3],
+    pub accent_rgb: [u8; 3],
+}
+
+impl Default for CultureAesthetics {
+    fn default() -> Self {
+        Self {
+            clothing: ClothingStyle::TunicCloak,
+            headwear: HeadwearStyle::Hood,
+            banner: BannerShape::Pennant,
+            sail: SailStyle::Square,
+            plaza_prop: PlazaPropStyle::StoneWell,
+            primary_rgb: [96, 128, 168],
+            accent_rgb: [212, 180, 96],
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum CulturalObsession {
+    RelicHunting,
+    TowerBuilding,
+    HorseRacing,
+    SilkTrade,
+    LawCoding,
+    DeepMining,
+}
+
+impl CulturalObsession {
+    pub const ALL: [CulturalObsession; 6] = [
+        Self::RelicHunting,
+        Self::TowerBuilding,
+        Self::HorseRacing,
+        Self::SilkTrade,
+        Self::LawCoding,
+        Self::DeepMining,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RelicHunting => "Relic Hunting",
+            Self::TowerBuilding => "Tower Building",
+            Self::HorseRacing => "Horse Racing",
+            Self::SilkTrade => "Silk Trade",
+            Self::LawCoding => "Law Coding",
+            Self::DeepMining => "Deep Mining",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum FaithOrganization {
+    UnorganizedFolk,
+    #[default]
+    Organized,
+    ReformedSchism,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum FaithPrecept {
+    CharityFirst,
+    CrusadingZeal,
+    SilentContemplation,
+    SacredMerchants,
+    AncestorVeneration,
+    PuritanAusterity,
+}
+
+impl FaithPrecept {
+    pub const ALL: [FaithPrecept; 6] = [
+        Self::CharityFirst,
+        Self::CrusadingZeal,
+        Self::SilentContemplation,
+        Self::SacredMerchants,
+        Self::AncestorVeneration,
+        Self::PuritanAusterity,
+    ];
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Culture {
     pub id: CultureId,
@@ -3096,6 +3598,24 @@ pub struct Culture {
     pub way_of_life: WayOfLife,
     pub acceptance: BTreeMap<CultureId, u8>, // 0..=100 whole points
     pub created_year: u32,
+    #[serde(default)]
+    pub ethos: [i8; 4], // [martial, mercantile, pious, traditional]
+    #[serde(default)]
+    pub dialect_seed: u16,
+    #[serde(default)]
+    pub heritage_id: HeritageId,
+    #[serde(default)]
+    pub formed_year: u32,
+    #[serde(default)]
+    pub prestige_gravity: u16,
+    #[serde(default)]
+    pub extinct_year: Option<u32>,
+    #[serde(default)]
+    pub obsession: Option<CulturalObsession>,
+    #[serde(default)]
+    pub aesthetics: CultureAesthetics,
+    #[serde(default)]
+    pub phonetics: PhoneticProfile,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
@@ -3141,6 +3661,14 @@ pub struct Faith {
     pub clerical_decadence: u8,   // 0..=100
     #[serde(default)]
     pub syncretic_with: BTreeSet<FaithId>,
+    #[serde(default)]
+    pub organization: FaithOrganization,
+    #[serde(default)]
+    pub formed_year: u32,
+    #[serde(default)]
+    pub liturgical_language_heritage: Option<HeritageId>,
+    #[serde(default)]
+    pub precepts: Vec<FaithPrecept>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3288,10 +3816,37 @@ pub enum TechId {
     GrandCanals,
     Constitutionalism,
     EnlightenmentThought,
+    // Wave 6 Regional, Maritime, Economic & Statecraft Expansion (15 -> 56 total!)
+    TerraceFarming,
+    StirrupsAndCompositeBows,
+    ClinkerLongships,
+    DeepShaftMining,
+    CanalLocksAndDikes,
+    CharcoalCoppicing,
+    SaltPreservation,
+    DoubleEntryBookkeeping,
+    RoyalPostalRelays,
+    QuarantineLazarettos,
+    StarFortresses,
+    Manufactories,
+    DiplomaticCiphers,
+    LettersOfMarque,
+    PublicPamphlets,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum TechOriginGate {
+    Any,
+    Highland,
+    Steppe,
+    Coastal,
+    Forest,
+    Floodplain,
+    SaltOrTrade,
 }
 
 impl TechId {
-    pub const ALL: [TechId; 41] = [
+    pub const ALL: [TechId; 56] = [
         Self::Agriculture,
         Self::AnimalHusbandry,
         Self::Pottery,
@@ -3333,6 +3888,21 @@ impl TechId {
         Self::GrandCanals,
         Self::Constitutionalism,
         Self::EnlightenmentThought,
+        Self::TerraceFarming,
+        Self::StirrupsAndCompositeBows,
+        Self::ClinkerLongships,
+        Self::DeepShaftMining,
+        Self::CanalLocksAndDikes,
+        Self::CharcoalCoppicing,
+        Self::SaltPreservation,
+        Self::DoubleEntryBookkeeping,
+        Self::RoyalPostalRelays,
+        Self::QuarantineLazarettos,
+        Self::StarFortresses,
+        Self::Manufactories,
+        Self::DiplomaticCiphers,
+        Self::LettersOfMarque,
+        Self::PublicPamphlets,
     ];
 
     pub const fn era(self) -> Era {
@@ -3343,41 +3913,70 @@ impl TechId {
             | Self::Carpentry
             | Self::Herbalism
             | Self::Sailing
-            | Self::Palisades => Era::Era1,
+            | Self::Palisades
+            | Self::CharcoalCoppicing
+            | Self::SaltPreservation => Era::Era1,
             Self::LegalCodes
             | Self::Metallurgy
             | Self::Masonry
             | Self::Writing
             | Self::CropRotation
             | Self::Shipbuilding
-            | Self::Milling => Era::Era2,
+            | Self::Milling
+            | Self::TerraceFarming
+            | Self::StirrupsAndCompositeBows
+            | Self::ClinkerLongships => Era::Era2,
             Self::GuildCharters
             | Self::Coinage
             | Self::Cartography
             | Self::Mathematics
             | Self::Siegecraft
             | Self::FeudalHeraldry
-            | Self::Quarantine => Era::Era3,
+            | Self::Quarantine
+            | Self::DeepShaftMining
+            | Self::DoubleEntryBookkeeping => Era::Era3,
             Self::SteelArms
             | Self::Engineering
             | Self::OceanNavigation
             | Self::GrandArchitecture
             | Self::BankingCredit
-            | Self::PrintingLore => Era::Era4,
+            | Self::PrintingLore
+            | Self::CanalLocksAndDikes
+            | Self::RoyalPostalRelays
+            | Self::QuarantineLazarettos => Era::Era4,
             Self::Blackpowder
             | Self::PikeAndShot
             | Self::StarFortifications
             | Self::Galleons
             | Self::CharteredCompanies
             | Self::Universities
-            | Self::Parliamentarism => Era::Era5,
+            | Self::Parliamentarism
+            | Self::StarFortresses
+            | Self::DiplomaticCiphers
+            | Self::LettersOfMarque => Era::Era5,
             Self::FieldArtillery
             | Self::StandingRegiments
             | Self::Broadsheets
             | Self::PublicHospitals
             | Self::GrandCanals
             | Self::Constitutionalism
-            | Self::EnlightenmentThought => Era::Era6,
+            | Self::EnlightenmentThought
+            | Self::Manufactories
+            | Self::PublicPamphlets => Era::Era6,
+        }
+    }
+
+    pub const fn origin_gate(self) -> TechOriginGate {
+        match self {
+            Self::TerraceFarming | Self::DeepShaftMining => TechOriginGate::Highland,
+            Self::StirrupsAndCompositeBows => TechOriginGate::Steppe,
+            Self::ClinkerLongships | Self::LettersOfMarque | Self::QuarantineLazarettos => {
+                TechOriginGate::Coastal
+            }
+            Self::CharcoalCoppicing => TechOriginGate::Forest,
+            Self::CanalLocksAndDikes => TechOriginGate::Floodplain,
+            Self::SaltPreservation | Self::DoubleEntryBookkeeping => TechOriginGate::SaltOrTrade,
+            _ => TechOriginGate::Any,
         }
     }
 
@@ -3435,6 +4034,21 @@ impl TechId {
             Self::GrandCanals => "Grand Canals",
             Self::Constitutionalism => "Constitutionalism",
             Self::EnlightenmentThought => "Enlightenment Thought",
+            Self::TerraceFarming => "Terrace Farming",
+            Self::StirrupsAndCompositeBows => "Stirrups & Composite Bows",
+            Self::ClinkerLongships => "Clinker Longships",
+            Self::DeepShaftMining => "Deep-Shaft Mining",
+            Self::CanalLocksAndDikes => "Canal Locks & Dikes",
+            Self::CharcoalCoppicing => "Charcoal Coppicing",
+            Self::SaltPreservation => "Salt Preservation",
+            Self::DoubleEntryBookkeeping => "Double-Entry Bookkeeping",
+            Self::RoyalPostalRelays => "Royal Postal Relays",
+            Self::QuarantineLazarettos => "Quarantine Lazarettos",
+            Self::StarFortresses => "Star Fortresses",
+            Self::Manufactories => "Manufactories",
+            Self::DiplomaticCiphers => "Diplomatic Ciphers",
+            Self::LettersOfMarque => "Letters of Marque",
+            Self::PublicPamphlets => "Public Pamphlets",
         }
     }
 
@@ -3460,7 +4074,7 @@ impl TechId {
             Self::Mathematics => "Unlocks Market Exchange & precise taxation",
             Self::Siegecraft => "Unlocks Trebuchets & Siege Rams against Stone Walls",
             Self::FeudalHeraldry => "Unlocks De Jure Duchies, Tournaments & Retinue morale",
-            Self::Quarantine => "Enables Port/Gate Quarantine cutting plague spread by 65%",
+            Self::Quarantine => "Unlocks Port/Gate Quarantine cutting plague spread by 65%",
             Self::SteelArms => "Unlocks Tier 3 Steel Plate & Masterwork Arms (1.95x)",
             Self::Engineering => "Unlocks Paved Highways, Canals, Levees & Great Bridges",
             Self::OceanNavigation => "Unlocks Grand Ports, long-haul colonies & deep-sea navies",
@@ -3481,6 +4095,21 @@ impl TechId {
             Self::GrandCanals => "Great inland waterways boosting carrying capacity & regional trade",
             Self::Constitutionalism => "Codified charters slashing separatist unrest & decadence in empires",
             Self::EnlightenmentThought => "Peak civic scholarship, religious toleration & administrative mastery",
+            Self::TerraceFarming => "Highland & hill farms yield +30% grain and resist slope erosion",
+            Self::StirrupsAndCompositeBows => "Steppe & plains cavalry gain +25% shock and pursuit power",
+            Self::ClinkerLongships => "Coastal raiders and explorers traverse rivers and shallow straits faster",
+            Self::DeepShaftMining => "Halves ore depletion and boosts iron/stone extraction in highlands",
+            Self::CanalLocksAndDikes => "Floodplains avoid flood devastation and gain +20% carrying capacity",
+            Self::CharcoalCoppicing => "Sustainable woodland management reducing forest scarring & fuel costs",
+            Self::SaltPreservation => "Cuts winter grain/fish spoilage and extends siege & voyage stores",
+            Self::DoubleEntryBookkeeping => "Guilds and merchants gain +15% trade profit & lower debt interest",
+            Self::RoyalPostalRelays => "Multi-town realms gain +15 administrative control & faster envoys",
+            Self::QuarantineLazarettos => "Port infirmaries cut maritime plague entry by 75%",
+            Self::StarFortresses => "Modern bastion earthworks neutralize Era V gunpowder siege bonuses",
+            Self::Manufactories => "Guild workshops double cloth/tool/arms output in high-development towns",
+            Self::DiplomaticCiphers => "Protects Spy Networks and doubles counter-espionage detection",
+            Self::LettersOfMarque => "Authorizes privateer cogs to raid rival trade posts & sea lanes",
+            Self::PublicPamphlets => "Accelerates reform movements, literacy & rumor spread across realms",
         }
     }
 }
@@ -3738,6 +4367,8 @@ pub struct War {
     pub war_exhaustion_def: u8,
     pub end_year: Option<u32>,
     pub outcome: Option<WarOutcome>,
+    #[serde(default)]
+    pub origin_chronicle_id: Option<ChronicleId>,
 }
 
 impl War {
@@ -3853,6 +4484,8 @@ pub struct Siege {
     pub port_blockaded: bool,
     pub siege_plague_active: bool,
     pub bread_riot_pressure: u8,
+    #[serde(default)]
+    pub origin_chronicle_id: Option<ChronicleId>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -3878,6 +4511,8 @@ pub struct Ship {
     pub target_tile: (u16, u16),
     pub path: Vec<(u16, u16)>,
     pub hull: u8, // 0..=100
+    #[serde(default)]
+    pub crew_count: u8,
     pub cargo_good: Option<GoodKind>,
     pub cargo_amount: u16,
     pub target_town: Option<TownId>,
@@ -3940,6 +4575,8 @@ pub struct PlagueWave {
     pub active_towns: BTreeSet<TownId>,
     pub total_deaths: u32,
     pub active: bool,
+    #[serde(default)]
+    pub origin_chronicle_id: Option<ChronicleId>,
 }
 
 // ============================================================================
@@ -4024,6 +4661,10 @@ pub struct MythicSite {
     pub delves_completed: u16,
     pub last_delved_year: Option<u32>,
     pub effect_ticks: u32,
+    #[serde(default)]
+    pub cooldown_until_year: u32,
+    #[serde(default)]
+    pub vault_era: u8,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
@@ -4141,6 +4782,16 @@ pub struct Artifact {
     pub buried_in_ruin: Option<RuinId>,
     pub created_year: u32,
     pub times_changed_hands: u16,
+    #[serde(default)]
+    pub provenance: Vec<ProvenanceHop>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProvenanceHop {
+    pub year: u32,
+    pub holder_name: String,
+    pub town_name: String,
+    pub reason: String,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -4678,6 +5329,22 @@ pub enum PlayerCommand {
         target_town: Option<TownId>,
         target_person: Option<PersonId>,
     },
+    GodToolBlessTown {
+        town_id: TownId,
+    },
+    GodToolTriggerDrought {
+        town_id: TownId,
+    },
+    GodToolInspireProphet {
+        town_id: TownId,
+    },
+    GodToolSparkBorderFeud {
+        town_a: TownId,
+        town_b: TownId,
+    },
+    GodToolTriggerShock {
+        card: ShockCard,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4944,6 +5611,52 @@ pub struct SimDiagnostics {
     pub hostage_outside_captor_realm: u32,
     #[serde(default)]
     pub commoner_royal_alliances: u32,
+    #[serde(default)]
+    pub ruler_living_outside_ruled_realm: u32,
+
+    // --- Wave 6 Hard Forbidden Counters (16 new -> 89 total, ALL MUST == 0!) ---
+    #[serde(default)]
+    pub dangling_arc_actor_or_town: u32,
+    #[serde(default)]
+    pub dangling_struggle_or_shock_ref: u32,
+    #[serde(default)]
+    pub gold_conservation_drift: u32,
+    #[serde(default)]
+    pub memory_bank_slot_overflow: u32,
+    #[serde(default)]
+    pub landmark_mythic_or_wall_overlap: u32,
+    #[serde(default)]
+    pub biome_cap_or_precept_contradiction: u32,
+    #[serde(default)]
+    pub ore_reserve_underflow_or_negative_scar: u32,
+    #[serde(default)]
+    pub fracture_orphaned_vassal_or_army: u32,
+    #[serde(default)]
+    pub refugee_or_defector_water_walking: u32,
+    #[serde(default)]
+    pub stu_tracker_count_desync: u32,
+    #[serde(default)]
+    pub dangling_play_or_domicile_ref: u32,
+    #[serde(default)]
+    pub domicile_gold_conservation: u32,
+    #[serde(default)]
+    pub trade_post_landlocked_or_ruined: u32,
+    #[serde(default)]
+    pub timelapse_frame_monotonic: u32,
+    #[serde(default)]
+    pub persistent_inland_exclaves: u32,
+    #[serde(default)]
+    pub disconnected_peace_annexation: u32,
+
+    // --- Wave 6B Closed-System Demographic Conservation (89 -> 91 total, ALL MUST == 0!) ---
+    #[serde(default)]
+    pub closed_population_violations: u32,
+    #[serde(default)]
+    pub orphaned_wanderer_or_refugee: u32,
+
+    // --- Wave 6C Faith Head & Cultural Tradition Coherence (91 -> 92 total, ALL MUST == 0!) ---
+    #[serde(default)]
+    pub shared_head_of_faith_or_antagonistic_traditions: u32,
 
     // --- v7 Liveness Metrics ---
     #[serde(default)]
@@ -5024,5 +5737,484 @@ impl SimDiagnostics {
             + self.outlaw_owned_properties
             + self.hostage_outside_captor_realm
             + self.commoner_royal_alliances
+            + self.ruler_living_outside_ruled_realm
+            + self.dangling_arc_actor_or_town
+            + self.dangling_struggle_or_shock_ref
+            + self.gold_conservation_drift
+            + self.memory_bank_slot_overflow
+            + self.landmark_mythic_or_wall_overlap
+            + self.biome_cap_or_precept_contradiction
+            + self.ore_reserve_underflow_or_negative_scar
+            + self.fracture_orphaned_vassal_or_army
+            + self.refugee_or_defector_water_walking
+            + self.stu_tracker_count_desync
+            + self.dangling_play_or_domicile_ref
+            + self.domicile_gold_conservation
+            + self.trade_post_landlocked_or_ruined
+            + self.timelapse_frame_monotonic
+            + self.persistent_inland_exclaves
+            + self.disconnected_peace_annexation
+            + self.closed_population_violations
+            + self.orphaned_wanderer_or_refugee
+            + self.shared_head_of_faith_or_antagonistic_traditions
     }
+}
+
+// ============================================================================
+// 10. Wave 6 Story Engine, Memory Banks, Geopolitics, Domiciles & Timelapse
+// ============================================================================
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum DirectorPacing {
+    Calm,
+    #[default]
+    Normal,
+    Dramatic,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum DirectorPhase {
+    #[default]
+    BuildUp,
+    Peak,
+    Relax,
+    Recovery,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum ShockCard {
+    VolcanicWinter,
+    RedDeath,
+    GreatSteppeHorde,
+    SchismCouncil,
+}
+
+impl ShockCard {
+    pub const ALL: [ShockCard; 4] = [
+        Self::VolcanicWinter,
+        Self::RedDeath,
+        Self::GreatSteppeHorde,
+        Self::SchismCouncil,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VolcanicWinter => "Volcanic Winter",
+            Self::RedDeath => "The Red Death",
+            Self::GreatSteppeHorde => "Great Steppe Horde",
+            Self::SchismCouncil => "Great Schism Council",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActiveWorldShock {
+    pub card: ShockCard,
+    pub started_year: u32,
+    pub ends_year: u32,
+    pub target_town: Option<TownId>,
+    pub target_realm: Option<TitleId>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HistoricalDirector {
+    pub phase: DirectorPhase,
+    pub phase_years_elapsed: u16,
+    pub tension: u8,
+    pub deck: Vec<ShockCard>,
+    pub active_shocks: Vec<ActiveWorldShock>,
+    pub total_shocks_triggered: u32,
+    #[serde(default)]
+    pub cooldown_until_year: u32,
+}
+
+impl HistoricalDirector {
+    #[inline]
+    pub fn has_volcanic_winter(&self) -> bool {
+        self.active_shocks
+            .iter()
+            .any(|s| s.card == ShockCard::VolcanicWinter)
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum MemoryGroup {
+    Personal,
+    World,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TimedMemory {
+    pub year: u32,
+    pub group: MemoryGroup,
+    pub weight: u8,
+    pub tag: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoreMemory {
+    pub year: u32,
+    pub tag: String,
+    pub text: String,
+    pub origin_chronicle_id: Option<ChronicleId>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NotableMemoryBank {
+    pub personal: Vec<TimedMemory>, // MAX 6
+    pub world: Vec<TimedMemory>,    // MAX 6
+    pub core: Option<CoreMemory>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum ArcStage {
+    #[default]
+    Seeded,
+    Rising,
+    Climax,
+    Resolved,
+    Failed,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum StoryArcKind {
+    ExiledPretender,
+    MasterDefection,
+    BloodFeud,
+    ProphetSchism,
+    MerchantMonopolist,
+    BorderWarden,
+    PeasantTribune,
+    LostHeirloomQuest,
+}
+
+impl StoryArcKind {
+    pub const ALL: [StoryArcKind; 8] = [
+        Self::ExiledPretender,
+        Self::MasterDefection,
+        Self::BloodFeud,
+        Self::ProphetSchism,
+        Self::MerchantMonopolist,
+        Self::BorderWarden,
+        Self::PeasantTribune,
+        Self::LostHeirloomQuest,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ExiledPretender => "Exiled Pretender",
+            Self::MasterDefection => "Master Defection",
+            Self::BloodFeud => "Blood Feud",
+            Self::ProphetSchism => "Prophet Schism",
+            Self::MerchantMonopolist => "Merchant Monopolist",
+            Self::BorderWarden => "Border Warden",
+            Self::PeasantTribune => "Peasant Tribune",
+            Self::LostHeirloomQuest => "Lost Heirloom Quest",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoryArc {
+    pub id: u32,
+    pub kind: StoryArcKind,
+    pub stage: ArcStage,
+    pub title: String,
+    pub primary_actor: PersonId,
+    pub secondary_actor: Option<PersonId>,
+    pub town_id: TownId,
+    pub target_town: Option<TownId>,
+    pub started_year: u32,
+    pub progress: u8,
+    pub summary: String,
+    #[serde(default)]
+    pub event_log: Vec<String>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum StrugglePhase {
+    #[default]
+    Opportunity,
+    Hostility,
+    Conciliation,
+    Ended,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum StruggleCatalyst {
+    BorderSkirmish,
+    SiegeFall,
+    TradePact,
+    RoyalMarriage,
+    FaithConversion,
+    Embargo,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegionalStruggle {
+    pub id: u32,
+    pub name: String,
+    pub region_id: RegionId,
+    pub phase: StrugglePhase,
+    pub hostility_pts: u16,
+    pub conciliation_pts: u16,
+    pub participating_realms: Vec<TitleId>,
+    pub started_year: u32,
+    pub ended_year: Option<u32>,
+    pub ends_when: String,
+    #[serde(default)]
+    pub event_log: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoricSite {
+    pub id: u32,
+    pub name: String,
+    pub tile: (u16, u16),
+    pub year: u32,
+    pub casualties: u32,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StUSurpriseTracker {
+    pub seen_bits: u64,
+    pub turning_point_count: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiplomaticPlay {
+    pub id: u32,
+    pub initiator_realm: TitleId,
+    pub target_realm: TitleId,
+    pub target_town: Option<TownId>,
+    pub demand_label: String,
+    pub escalation: u8,
+    pub supporters_atk: Vec<TitleId>,
+    pub supporters_def: Vec<TitleId>,
+    pub started_year: u32,
+    pub resolves_year: u32,
+    pub resolved: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForeignTradePost {
+    pub id: u32,
+    pub owner_realm: TitleId,
+    pub host_town: TownId,
+    pub built_year: u32,
+    pub active: bool,
+    pub seasonal_revenue: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpyNetwork {
+    pub id: u32,
+    pub owner_realm: TitleId,
+    pub target_town: TownId,
+    pub strength: u8,
+    pub compromised: bool,
+    #[serde(default)]
+    pub last_operation: Option<String>,
+    #[serde(default)]
+    pub ops_completed: u16,
+    #[serde(default)]
+    pub operation_log: Vec<String>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum DomicileKind {
+    AdventurerCamp,
+    OutlawHideout,
+    MonasticHermitage,
+    MerchantCaravanserai,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum CampPurpose {
+    RelicDelving,
+    MercenaryService,
+    Raiding,
+    Preaching,
+    Trading,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LandlessDomicile {
+    pub id: u32,
+    pub name: String,
+    pub kind: DomicileKind,
+    pub purpose: CampPurpose,
+    pub leader_id: PersonId,
+    pub members: Vec<PersonId>,
+    pub tile: (u16, u16),
+    pub treasury: u32,
+    pub provisions: u16,
+    pub active: bool,
+    pub founded_year: u32,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum MilestoneTier {
+    Bronze,
+    Silver,
+    Gold,
+    Mythic,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum MilestoneKind {
+    FirstHearth,
+    FirstFarm,
+    FirstPier,
+    FirstContact,
+    FirstGuild,
+    FirstDuchy,
+    FirstKingdom,
+    FirstEmpire,
+    GreatCathedralBuilt,
+    FirstOverseasColony,
+    FirstInlandColony,
+    ThousandSouls,
+    TwoThousandSouls,
+    FirstSchism,
+    FirstReformation,
+    FirstHybridCulture,
+    FirstDivergentCulture,
+    EraThreeReached,
+    EraFourReached,
+    EraFiveReached,
+    EraSixReached,
+    StruggleResolved,
+    EmpireRestored,
+    WorldShockSurvived,
+    FirstTradeLeague,
+    FirstSpyGateSabotage,
+    MasterworkHoard,
+    ThousandYears,
+}
+
+impl MilestoneKind {
+    pub const ALL: [MilestoneKind; 28] = [
+        Self::FirstHearth,
+        Self::FirstFarm,
+        Self::FirstPier,
+        Self::FirstContact,
+        Self::FirstGuild,
+        Self::FirstDuchy,
+        Self::FirstKingdom,
+        Self::FirstEmpire,
+        Self::GreatCathedralBuilt,
+        Self::FirstOverseasColony,
+        Self::FirstInlandColony,
+        Self::ThousandSouls,
+        Self::TwoThousandSouls,
+        Self::FirstSchism,
+        Self::FirstReformation,
+        Self::FirstHybridCulture,
+        Self::FirstDivergentCulture,
+        Self::EraThreeReached,
+        Self::EraFourReached,
+        Self::EraFiveReached,
+        Self::EraSixReached,
+        Self::StruggleResolved,
+        Self::EmpireRestored,
+        Self::WorldShockSurvived,
+        Self::FirstTradeLeague,
+        Self::FirstSpyGateSabotage,
+        Self::MasterworkHoard,
+        Self::ThousandYears,
+    ];
+
+    pub const fn tier(self) -> MilestoneTier {
+        match self {
+            Self::FirstHearth
+            | Self::FirstFarm
+            | Self::FirstPier
+            | Self::FirstContact
+            | Self::FirstGuild
+            | Self::FirstDuchy
+            | Self::FirstInlandColony => MilestoneTier::Bronze,
+            Self::FirstKingdom
+            | Self::FirstOverseasColony
+            | Self::ThousandSouls
+            | Self::FirstSchism
+            | Self::FirstHybridCulture
+            | Self::EraThreeReached
+            | Self::FirstTradeLeague => MilestoneTier::Silver,
+            Self::FirstEmpire
+            | Self::GreatCathedralBuilt
+            | Self::TwoThousandSouls
+            | Self::FirstReformation
+            | Self::FirstDivergentCulture
+            | Self::EraFourReached
+            | Self::EraFiveReached
+            | Self::FirstSpyGateSabotage
+            | Self::MasterworkHoard => MilestoneTier::Gold,
+            Self::EraSixReached
+            | Self::StruggleResolved
+            | Self::EmpireRestored
+            | Self::WorldShockSurvived
+            | Self::ThousandYears => MilestoneTier::Mythic,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FirstHearth => "First Hearth",
+            Self::FirstFarm => "First Harvest",
+            Self::FirstPier => "First Pier",
+            Self::FirstContact => "First Contact",
+            Self::FirstGuild => "Chartered Guild",
+            Self::FirstDuchy => "First Duchy",
+            Self::FirstKingdom => "First Kingdom",
+            Self::FirstEmpire => "First Empire",
+            Self::GreatCathedralBuilt => "Great Cathedral",
+            Self::FirstOverseasColony => "Overseas Colony",
+            Self::FirstInlandColony => "Inland Colony",
+            Self::ThousandSouls => "1,000 Souls",
+            Self::TwoThousandSouls => "2,000 Souls",
+            Self::FirstSchism => "Great Schism",
+            Self::FirstReformation => "Reformation",
+            Self::FirstHybridCulture => "Hybrid Culture",
+            Self::FirstDivergentCulture => "Divergent Culture",
+            Self::EraThreeReached => "Era III: Guilds",
+            Self::EraFourReached => "Era IV: Renaissance",
+            Self::EraFiveReached => "Era V: Gunpowder",
+            Self::EraSixReached => "Era VI: Enlightenment",
+            Self::StruggleResolved => "Struggle Ended",
+            Self::EmpireRestored => "Empire Restored",
+            Self::WorldShockSurvived => "Black Swan Survived",
+            Self::FirstTradeLeague => "Trade League",
+            Self::FirstSpyGateSabotage => "Gates Betrayed",
+            Self::MasterworkHoard => "Masterwork Hoard",
+            Self::ThousandYears => "A Thousand Years",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MilestoneRecord {
+    pub kind: MilestoneKind,
+    pub unlocked_year: u32,
+    pub description: String,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub enum PinnedEntity {
+    Person(PersonId),
+    Town(TownId),
+    Title(TitleId),
+    Artifact(ArtifactId),
+    Culture(CultureId),
+    Faith(FaithId),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TimelapseFrame {
+    pub year: u32,
+    pub total_pop: u32,
+    pub town_owners: Vec<(TownId, Option<TitleId>, u8)>,
 }

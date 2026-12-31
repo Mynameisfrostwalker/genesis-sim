@@ -267,22 +267,22 @@ pub fn start_siege(
         .get(besieger_army.index())
         .is_some_and(|a| a.has_siege_engines);
 
-    // Amphibious Siege Blockade Law (`amphibious_siege_without_blockade == 0`):
-    // If attacking a coastal port amphibiouly, anchor a warship blockade immediately!
+    // Amphibious Siege Blockade: attempt to station an EXISTING attacker warship on blockade
+    // (zero magic ship spawns!). Only mark `port_blockaded` if an actual ship is blockading!
     let mut port_blockaded = world
-        .town(town_id)
-        .is_some_and(|t| t.blockaded_by.is_some())
-        || world
-            .ships
-            .iter()
-            .any(|s| s.active && s.blockading_town == Some(town_id));
+        .ships
+        .iter()
+        .any(|s| s.active && s.blockading_town == Some(town_id));
     if is_amphibious && has_ocean_port && !port_blockaded {
         crate::maritime::ensure_blockade_for_amphibious_siege(
             world,
             attacker_realm,
             town_id,
         );
-        port_blockaded = true;
+        port_blockaded = world
+            .ships
+            .iter()
+            .any(|s| s.active && s.blockading_town == Some(town_id));
     }
 
     if let Some(t) = world.town_mut(town_id) {
@@ -319,6 +319,7 @@ pub fn start_siege(
         port_blockaded,
         siege_plague_active: false,
         bread_riot_pressure: 0,
+        origin_chronicle_id: None,
     });
 
     let tname = world
@@ -344,7 +345,7 @@ pub fn start_siege(
         },
     });
 
-    crate::chronicle::log_chronicle(
+    let siege_cid = crate::chronicle::log_chronicle(
         world,
         ChronicleCategory::War,
         false,
@@ -372,8 +373,13 @@ pub fn start_siege(
         Some(town_id),
         Some(center),
         Vec::new(),
-        None,
+        war.origin_chronicle_id,
     );
+    if let Some(last_s) = world.sieges.last_mut() {
+        if last_s.town_id == town_id && last_s.war_id == war_id {
+            last_s.origin_chronicle_id = Some(siege_cid);
+        }
+    }
     true
 }
 
@@ -426,26 +432,78 @@ pub fn step_day_sieges(world: &mut SimWorld) {
         // Keep besieging army strictly adjacent to and outside the outer wall ring!
         place_besieger_at_outer_wall(world, army_id, town_id);
 
-        // Sync besieger army's Siegecraft engines and Naval Blockade status.
-        // Era II+ besiegers (Engineering / Siegecraft / Masonry) construct on-map catapults & rams after 2 days!
+        // Physical Siegecraft: requires `Siegecraft` or `Blackpowder` tech AND real `Timber` (4) +
+        // `IronOre` (2) drawn from the attacker's supply/capital town; living `MasonBuilder`/`Blacksmith` speeds assembly!
         let days_next = world.sieges[si].days_elapsed.saturating_add(1);
-        let atk_has_siege_tech = world
+        let supply_town_opt = world
             .title(attacker_realm)
-            .and_then(|t| t.capital_town)
+            .and_then(|t| t.capital_town.or(t.town_id))
+            .filter(|&tid| world.town(tid).is_some_and(|t| t.alive))
+            .or_else(|| {
+                world
+                    .armies
+                    .get(army_id.index())
+                    .and_then(|a| a.source_towns.iter().copied().find(|&tid| world.town(tid).is_some_and(|t| t.alive)))
+            });
+        let has_siege_artisan = world.armies.get(army_id.index()).is_some_and(|a| {
+            a.soldiers.iter().any(|&pid| {
+                world.person(pid).is_some_and(|p| {
+                    p.alive
+                        && matches!(
+                            p.role,
+                            crate::types::SocialRole::Burgher {
+                                craft: crate::types::CraftKind::MasonBuilder
+                                    | crate::types::CraftKind::Blacksmith,
+                                ..
+                            }
+                        )
+                })
+            })
+        }) || supply_town_opt.is_some_and(|st| {
+            world.town(st).is_some_and(|t| {
+                t.residents.iter().any(|&pid| {
+                    world.person(pid).is_some_and(|p| {
+                        p.alive
+                            && matches!(
+                                p.role,
+                                crate::types::SocialRole::Burgher {
+                                    craft: crate::types::CraftKind::MasonBuilder
+                                        | crate::types::CraftKind::Blacksmith,
+                                    ..
+                                }
+                            )
+                    })
+                })
+            })
+        });
+        let build_delay: u16 = if has_siege_artisan { 1 } else { 3 };
+        let atk_has_siege_tech = supply_town_opt
             .and_then(|tid| world.town(tid))
             .is_some_and(|t| {
                 t.known_techs.contains(&TechId::Siegecraft)
-                    || t.known_techs.contains(&TechId::Engineering)
-                    || t.known_techs.contains(&TechId::Masonry)
+                    || t.known_techs.contains(&TechId::Blackpowder)
             });
         let army_engines = world
             .armies
             .get(army_id.index())
             .is_some_and(|a| a.has_siege_engines);
-        let has_engines = army_engines || (atk_has_siege_tech && days_next >= 2);
-        if has_engines && !army_engines {
-            if let Some(a) = world.armies.get_mut(army_id.index()) {
-                a.has_siege_engines = true;
+        let mut has_engines = army_engines;
+        if !has_engines && atk_has_siege_tech && days_next >= build_delay {
+            if let Some(st) = supply_town_opt {
+                let has_mats = world.town(st).is_some_and(|t| {
+                    t.stockpiles[GoodKind::Timber as usize] >= 4
+                        && t.stockpiles[GoodKind::IronOre as usize] >= 2
+                });
+                if has_mats {
+                    if let Some(t) = world.town_mut(st) {
+                        t.stockpiles[GoodKind::Timber as usize] -= 4;
+                        t.stockpiles[GoodKind::IronOre as usize] -= 2;
+                    }
+                    has_engines = true;
+                    if let Some(a) = world.armies.get_mut(army_id.index()) {
+                        a.has_siege_engines = true;
+                    }
+                }
             }
         }
         let has_ocean_port = world
@@ -455,20 +513,103 @@ pub fn step_day_sieges(world: &mut SimWorld) {
             .ships
             .iter()
             .any(|s| s.active && s.blockading_town == Some(town_id));
-        let port_blockaded =
-            active_ship_blockade || world.town(town_id).is_some_and(|t| t.blockaded_by.is_some());
+        let port_blockaded = active_ship_blockade;
 
         world.sieges[si].days_elapsed = days_next;
         world.sieges[si].has_engines = has_engines;
         world.sieges[si].port_blockaded = port_blockaded;
         let days_elapsed = days_next;
 
-        // Besieging army forages & camps outside the walls up to 60–90 days!
-        if let Some(a) = world.armies.get_mut(army_id.index()) {
-            a.camped_tonight = true;
-            if a.rations_days <= 6 {
-                a.rations_days = a.rations_days.saturating_add(8);
-                world.counters.army_forages = world.counters.army_forages.saturating_add(1);
+        // Depleting Siege Camp Foraging: strips local radius fertility over ~25-30 days ->
+        // requires friendly supply depot or offshore sea supply, else camp starvation/dysentery!
+        let army_tile_opt = world.armies.get(army_id.index()).map(|a| a.tile);
+        if let Some(atile) = army_tile_opt {
+            if let Some(a) = world.armies.get_mut(army_id.index()) {
+                a.camped_tonight = true;
+            }
+            let has_depot = supply_town_opt.is_some_and(|st| {
+                world.town(st).is_some_and(|t| {
+                    t.alive
+                        && t.under_siege.is_none()
+                        && crate::travel::chebyshev_dist(t.center, atile) <= 10
+                        && (t.granary_food
+                            + t.stockpiles[GoodKind::Grain as usize]
+                            + t.stockpiles[GoodKind::Bread as usize])
+                            >= 18
+                })
+            });
+            let has_sea_supply = world.ships[world.first_active_ship.min(world.ships.len())..]
+                .iter()
+                .any(|s| {
+                    s.active
+                        && s.realm_id == Some(attacker_realm)
+                        && crate::travel::chebyshev_dist(s.tile, atile) <= 5
+                });
+            let cur_rations = world
+                .armies
+                .get(army_id.index())
+                .map(|a| a.rations_days)
+                .unwrap_or(0);
+            if cur_rations <= 6 {
+                if has_depot {
+                    if let Some(st) = supply_town_opt {
+                        if let Some(dt) = world.town_mut(st) {
+                            let draw = 2u32.min(dt.stockpiles[GoodKind::Grain as usize].saturating_sub(10));
+                            dt.stockpiles[GoodKind::Grain as usize] -= draw;
+                        }
+                    }
+                    if let Some(a) = world.armies.get_mut(army_id.index()) {
+                        a.rations_days = a.rations_days.saturating_add(8).min(20);
+                    }
+                } else if has_sea_supply {
+                    if let Some(a) = world.armies.get_mut(army_id.index()) {
+                        a.rations_days = a.rations_days.saturating_add(6).min(18);
+                    }
+                } else {
+                    // Forage off the siege camp tile until stripped (fertility <= 12 -> 0 yield!).
+                    let tidx = world.tile_idx(atile.0, atile.1);
+                    if world.tiles[tidx].fertility > 12 {
+                        world.tiles[tidx].fertility =
+                            world.tiles[tidx].fertility.saturating_sub(7).max(12);
+                        for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                            let nx = atile.0 as i32 + dx;
+                            let ny = atile.1 as i32 + dy;
+                            if world.in_bounds(nx, ny) {
+                                let nidx = world.tile_idx(nx as u16, ny as u16);
+                                if world.tiles[nidx].fertility > 12 {
+                                    world.tiles[nidx].fertility =
+                                        world.tiles[nidx].fertility.saturating_sub(3).max(12);
+                                }
+                            }
+                        }
+                        if let Some(a) = world.armies.get_mut(army_id.index()) {
+                            a.rations_days = a.rations_days.saturating_add(5).min(16);
+                        }
+                        world.counters.army_forages =
+                            world.counters.army_forages.saturating_add(1);
+                    } else if cur_rations == 0 {
+                        // Stripped siege ring without depot/sea supply -> camp starvation & dysentery!
+                        if let Some(a) = world.armies.get_mut(army_id.index()) {
+                            a.morale = a.morale.saturating_sub(5).max(12);
+                        }
+                        let victim = world.armies.get(army_id.index()).and_then(|a| {
+                            if a.soldiers.len() > 3 && days_elapsed.is_multiple_of(4) {
+                                a.soldiers.last().copied().filter(|&pid| {
+                                    Some(pid) != world.inhabited_person
+                                        && world.person(pid).is_some_and(|p| p.alive)
+                                })
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(v) = victim {
+                            crate::people::on_person_died(world, v, DeathCause::SiegeStarvation);
+                            if let Some(a) = world.armies.get_mut(army_id.index()) {
+                                a.soldiers.retain(|&id| id != v);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -511,7 +652,8 @@ pub fn step_day_sieges(world: &mut SimWorld) {
                 (
                     t.wall_tier,
                     t.garrison_strength,
-                    t.known_techs.contains(&TechId::StarFortifications),
+                    t.known_techs.contains(&TechId::StarFortifications)
+                        || t.known_techs.contains(&TechId::StarFortresses),
                 )
             })
             .unwrap_or((0, 4, false));
@@ -543,8 +685,36 @@ pub fn step_day_sieges(world: &mut SimWorld) {
             (_, true) => if atk_has_gunpowder { 6 } else { 4 }, // Stone Walls breached by Artillery / Trebuchets!
             (_, false) => 2,  // Stone Walls without Siegecraft rely on starvation
         };
+        if has_engines && has_siege_artisan {
+            daily_progress = daily_progress.saturating_add(1);
+        }
+        // Regional Struggle `Hostility` phase boosts siege zeal & levy morale (+1 daily breach progress)!
+        let siege_region = world
+            .town(town_id)
+            .map(|t| world.tile(t.center.0, t.center.1).region_id);
+        if siege_region.is_some_and(|rid| {
+            crate::struggles::active_struggle_phase_for_region(world, rid)
+                == Some(crate::types::StrugglePhase::Hostility)
+        }) {
+            daily_progress = daily_progress.saturating_add(1);
+        }
+        // Era V Gunpowder Wall Obsolescence vs StarFortresses:
+        // Gunpowder bombards tear down medieval walls (+3 daily breach) unless neutralized by StarFortresses!
+        if atk_has_gunpowder && wall_tier >= 1 && !has_star_fort {
+            daily_progress = daily_progress.saturating_add(3);
+        }
         if has_star_fort && wall_tier >= 2 {
             daily_progress = daily_progress.saturating_sub(1).max(1);
+        }
+        // Active SpyNetwork inside the besieged town sabotages gate locks & sally ports (+2 progress)!
+        let has_spy_sabotage = world.spy_networks.iter().any(|sn| {
+            !sn.compromised
+                && sn.owner_realm == attacker_realm
+                && sn.target_town == town_id
+                && sn.strength >= 40
+        });
+        if has_spy_sabotage {
+            daily_progress = daily_progress.saturating_add(2);
         }
         if open_sea_supply {
             daily_progress = daily_progress.saturating_sub(1).max(1);
@@ -873,10 +1043,23 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
             t.last_battle = Some(battle_rec);
         }
         world.counters.sieges_fallen = world.counters.sieges_fallen.saturating_add(1);
+    crate::struggles::record_catalyst(
+        world,
+        world.tile(center.0, center.1).region_id,
+        crate::types::StruggleCatalyst::SiegeFall,
+        10,
+    );
         if let Some(a) = world.armies.get_mut(siege.besieger_army.index()) {
             a.camped_tonight = false;
             a.target_town = None;
         }
+        let war_origin = world
+            .active_wars
+            .iter()
+            .find(|w| w.id == siege.war_id)
+            .and_then(|w| w.origin_chronicle_id);
+        let sparked = siege.origin_chronicle_id.or(war_origin);
+        crate::war::sync_town_garrison_strength(world, siege.town_id);
         crate::chronicle::log_chronicle(
             world,
             ChronicleCategory::War,
@@ -889,7 +1072,7 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
             Some(siege.town_id),
             Some(center),
             Vec::new(),
-            None,
+            sparked,
         );
         if let Some(outcome) = decisive_peace {
             crate::war::end_war(world, siege.war_id, outcome);
@@ -995,11 +1178,83 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
                     victor,
                     &format!("the sack of {}", town_name),
                 );
+                let vname = world.full_name(victor);
+                let yr = world.clock.year;
+                if let Some(art) = world.artifacts.get_mut(aid.index()) {
+                    art.provenance.push(crate::types::ProvenanceHop {
+                        year: yr,
+                        holder_name: vname,
+                        town_name: town_name.clone(),
+                        reason: format!("Looted in the sack of {}", town_name),
+                    });
+                    if art.provenance.len() > 5 {
+                        let excess = art.provenance.len() - 5;
+                        art.provenance.drain(..excess);
+                    }
+                }
+            }
+        }
+    }
+
+    let war_origin = world
+        .active_wars
+        .iter()
+        .find(|w| w.id == siege.war_id)
+        .and_then(|w| w.origin_chronicle_id);
+    let siege_sparked = siege.origin_chronicle_id.or(war_origin);
+
+    // Lootable Relic seizure on sack: relocate a sacred Relic housed in the fallen town to the
+    // captor's capital Temple + Chronicle!
+    if let Some(cap) = atk_capital {
+        if cap != siege.town_id && world.town(cap).is_some_and(|t| t.alive) {
+            if let Some(ri) = world
+                .relics
+                .iter()
+                .position(|r| r.housed_in_town == siege.town_id)
+            {
+                let relic_name = world.relics[ri].name.clone();
+                world.relics[ri].housed_in_town = cap;
+                let cap_name = world
+                    .town(cap)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| "the captor capital".to_string());
+                let cap_has_temple = world.town(cap).is_some_and(|t| {
+                    t.buildings.iter().any(|bid| {
+                        world
+                            .buildings
+                            .get(bid.index())
+                            .is_some_and(|b| b.kind == BuildingKind::Temple)
+                    })
+                });
+                let atk_title_name = world
+                    .title(siege.attacker_realm)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| "The victors".to_string());
+                crate::chronicle::log_chronicle(
+                    world,
+                    ChronicleCategory::Faith,
+                    true,
+                    format!(
+                        "{} seized the sacred relic {} from {} and bore it to {}",
+                        atk_title_name, relic_name, town_name, cap_name
+                    ),
+                    format!(
+                        "Carried off as a trophy during the sack of {} and enshrined in {}{}.",
+                        town_name,
+                        cap_name,
+                        if cap_has_temple { "'s Temple" } else { "" }
+                    ),
+                    Some(cap),
+                    world.town(cap).map(|t| t.center),
+                    Vec::new(),
+                    siege_sparked,
+                );
             }
         }
     }
 
     // Sack genuinely damages or burns the Library, destroying manuscripts and slowing regional lore!
+    crate::tech::sack_town_library_lore(world, siege.town_id, atk_capital);
     let lib_bid = world
         .town(siege.town_id)
         .and_then(|t| {
@@ -1061,7 +1316,7 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
                 Some(siege.town_id),
                 Some(lib_tile),
                 Vec::new(),
-                None,
+                siege_sparked,
             );
         }
     }
@@ -1184,12 +1439,19 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
     }
 
     world.counters.sieges_fallen = world.counters.sieges_fallen.saturating_add(1);
+    crate::struggles::record_catalyst(
+        world,
+        world.tile(center.0, center.1).region_id,
+        crate::types::StruggleCatalyst::SiegeFall,
+        10,
+    );
 
     // Clear army camping flag so victorious army can advance to next target!
     if let Some(a) = world.armies.get_mut(siege.besieger_army.index()) {
         a.camped_tonight = false;
         a.target_town = None;
     }
+    crate::war::sync_town_garrison_strength(world, siege.town_id);
 
     crate::chronicle::log_chronicle(
         world,
@@ -1203,7 +1465,7 @@ fn resolve_siege_fall(world: &mut SimWorld, siege: Siege) {
         Some(siege.town_id),
         Some(center),
         Vec::new(),
-        None,
+        siege_sparked,
     );
 
     if let Some(outcome) = decisive_peace {

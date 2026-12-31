@@ -10,19 +10,64 @@ use crate::types::{
 };
 use crate::world::SimWorld;
 
-/// Daily mortal prayer generation, expiry, and passive Divine Favour regeneration.
+/// Daily mortal prayer generation, expiry, and **earned** seasonal Divine Favour
+/// (from completed Great Cathedrals, high-fervor Temples, enshrined Relics, and active Pilgrims).
 pub fn step_day_prayers(world: &mut SimWorld) {
-    // Passive Divine Favour regen scaled by active faith fervor & temples (capped at 500).
-    let temple_bonus = (world
-        .buildings
-        .iter()
-        .filter(|b| b.kind == crate::types::BuildingKind::Temple)
-        .count() as u32)
-        .min(6);
-    world.divine_favour = world
-        .divine_favour
-        .saturating_add(1 + temple_bonus / 2)
-        .min(500);
+    // Earned Divine Favour once per season (replaces the unconditional daily passive faucet!).
+    if world.clock.day_in_season == 1 {
+        let cathedral_gain = (world
+            .towns
+            .iter()
+            .filter(|t| {
+                t.alive
+                    && t.completed_great_works
+                        .contains(&crate::types::GreatWorkKind::GreatCathedral)
+            })
+            .count() as u32)
+            .saturating_mul(3)
+            .min(9);
+        let devout_temple_gain = (world
+            .buildings
+            .iter()
+            .filter(|b| {
+                b.kind == crate::types::BuildingKind::Temple
+                    && world.town(b.town_id).is_some_and(|t| {
+                        t.alive
+                            && t.faith_id
+                                .and_then(|fid| world.faith(fid))
+                                .is_some_and(|f| f.fervor >= 60)
+                    })
+            })
+            .count() as u32)
+            .min(4);
+        let enshrined_relic_gain = (world
+            .relics
+            .iter()
+            .filter(|r| world.town(r.housed_in_town).is_some_and(|t| t.alive))
+            .count() as u32)
+            .min(4);
+        let active_pilgrim_gain = (world
+            .field_traveler_cache
+            .iter()
+            .filter(|&&idx| {
+                world.people.get(idx).is_some_and(|p| {
+                    p.alive
+                        && matches!(
+                            &p.activity,
+                            ActivityMode::InFieldMission { mission }
+                            if matches!(mission.kind, FieldMissionKind::Pilgrimage(_))
+                        )
+                })
+            })
+            .count() as u32)
+            .saturating_mul(2)
+            .min(4);
+
+        let earned = cathedral_gain + devout_temple_gain + enshrined_relic_gain + active_pilgrim_gain;
+        if earned > 0 {
+            world.divine_favour = world.divine_favour.saturating_add(earned).min(500);
+        }
+    }
 
     // Expire unanswered prayers older than 3 years.
     let year = world.clock.year;
@@ -141,6 +186,18 @@ pub fn cast_god_power(
 ) -> CommandResult {
     let resolved_town = target_town.or_else(|| find_nearest_town(world, tile));
     let resolved_person = target_person.or_else(|| find_nearest_living_person(world, tile));
+    let is_benevolent = matches!(
+        power,
+        GodPower::Bless
+            | GodPower::Heal
+            | GodPower::Genius
+            | GodPower::Rain
+            | GodPower::Deer
+            | GodPower::Wisdom
+            | GodPower::Migrate
+            | GodPower::Concord
+    );
+    apply_mortal_religious_interpretation(world, resolved_town, power, is_benevolent);
 
     match power {
         GodPower::Bless => {
@@ -645,12 +702,12 @@ pub fn answer_prayer(world: &mut SimWorld, prayer_id: PrayerId, accept: bool) ->
         }
     };
 
-    // Boost local faith fervor & occasionally enshrine a non-remains Miracle Relic!
+    // Boost local faith fervor & (outside strictly grounded Historical mode) occasionally enshrine a Miracle Relic!
     if let Some(fid) = world.town(town_id).and_then(|t| t.faith_id) {
         if let Some(f) = world.faiths.get_mut(fid.index()) {
             f.fervor = f.fervor.saturating_add(8).min(100);
         }
-        if world.rng.chance_pct(20) {
+        if world.rules.mysticism.allows_mythic() && world.rng.chance_pct(20) {
             let rid = RelicId(world.relics.len() as u32);
             let tname = world
                 .town(town_id)
@@ -668,10 +725,79 @@ pub fn answer_prayer(world: &mut SimWorld, prayer_id: PrayerId, accept: bool) ->
             if let Some(t) = world.town_mut(town_id) {
                 t.relics.push(rid);
             }
+            // Consecrating a new Miracle Relic earns a small devotion surge.
+            world.divine_favour = world.divine_favour.saturating_add(5).min(500);
         }
     }
 
     CommandResult::ok(format!("Answered prayer: {}", outcome_msg))
+}
+
+/// Applies mortal religious interpretation when a God Power touches a settlement:
+/// - In `Historical` mode, stays strictly grounded (modest natural providence/calamity reaction,
+///   never claiming supernatural miracles or spawning mythic relics).
+/// - In `LowFantasy` / `HighMythic`, benevolent signs stir devout fervor & pilgrim reverence,
+///   while wrathful signs provoke penitential preaching or apocalyptic dread.
+fn apply_mortal_religious_interpretation(
+    world: &mut SimWorld,
+    town_id: Option<TownId>,
+    power: GodPower,
+    benevolent: bool,
+) {
+    let Some(tid) = town_id else {
+        return;
+    };
+    let Some((tname, center, faith_opt)) = world
+        .town(tid)
+        .filter(|t| t.alive)
+        .map(|t| (t.name.clone(), t.center, t.faith_id))
+    else {
+        return;
+    };
+    if !world.rules.mysticism.allows_mythic() {
+        // Strictly grounded Historical mode: mortal clergy interpret fortune/calamity naturally.
+        if let Some(fid) = faith_opt {
+            if let Some(f) = world.faiths.get_mut(fid.index()) {
+                if benevolent {
+                    f.fervor = f.fervor.saturating_add(2).min(100);
+                } else {
+                    f.fervor = f.fervor.saturating_sub(2);
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some(fid) = faith_opt {
+        if let Some(f) = world.faiths.get_mut(fid.index()) {
+            if benevolent {
+                f.fervor = f.fervor.saturating_add(5).min(100);
+            } else {
+                f.fervor = f.fervor.saturating_add(2).min(100);
+            }
+        }
+    }
+    if benevolent {
+        if let Some(t) = world.town_mut(tid) {
+            t.unrest = t.unrest.saturating_sub(4);
+        }
+        world.divine_favour = world.divine_favour.saturating_add(2).min(500);
+        if matches!(power, GodPower::Heal | GodPower::Rain | GodPower::Concord)
+            && world.rng.chance_pct(35)
+        {
+            crate::chronicle::log_chronicle(
+                world,
+                ChronicleCategory::Faith,
+                false,
+                format!("Clergy in {} hailed a sign of heavenly grace", tname),
+                "Devout townsfolk gathered in thanksgiving at the local shrine.".to_string(),
+                Some(tid),
+                Some(center),
+                Vec::new(),
+                None,
+            );
+        }
+    }
 }
 
 fn maybe_spark_doomsaying_heresy(world: &mut SimWorld, town_id: TownId, calamity: &str) {

@@ -43,9 +43,126 @@ const COLONY_NAMES: [&str; 24] = [
     "Hearthbay",
 ];
 
-/// Returns an ocean/navigable sea tile adjacent to `tile` (or within radius 5).
+/// Returns `true` if `(x, y)` is a navigable ocean sea tile (zero inland-lake ships!).
+#[inline]
+fn is_valid_ocean_ship_tile(world: &SimWorld, x: u16, y: u16) -> bool {
+    if !crate::topology::is_navigable_by_ship(world, x, y) {
+        return false;
+    }
+    world.topology.water_body_id.is_empty() || crate::topology::is_ocean_tile(world, x, y)
+}
+
+/// Counts living adult `(sailors_and_fishers, shipwrights)` in `town_id` for crew-scaled speed,
+/// naval combat, hull repair, and dockyard build speed.
+fn port_maritime_crew_counts(world: &SimWorld, town_id: TownId) -> (usize, usize) {
+    let Some(t) = world.town(town_id) else {
+        return (0, 0);
+    };
+    let mut sailors_fishers = 0usize;
+    let mut shipwrights = 0usize;
+    for &pid in &t.residents {
+        if let Some(p) = world.person(pid) {
+            if !p.alive || p.age < 16 {
+                continue;
+            }
+            match p.role {
+                SocialRole::Commoner {
+                    work: crate::types::CommonerWork::Sailor | crate::types::CommonerWork::Fisher,
+                } => sailors_fishers += 1,
+                SocialRole::Burgher {
+                    craft: crate::types::CraftKind::Shipwright,
+                    ..
+                } => shipwrights += 1,
+                _ => {}
+            }
+        }
+    }
+    (sailors_fishers, shipwrights)
+}
+
+/// Computes a realistic bounded `Ship.crew_count` strictly from real town Sailors/population
+/// (`<= town.residents.len() / 3`) and ship class limits (e.g. a 14-person town's ship has 2..=4
+/// sailors, NEVER 18!).
+fn compute_bounded_ship_crew(
+    world: &SimWorld,
+    kind: ShipKind,
+    owner_town: Option<TownId>,
+) -> u8 {
+    let (class_min, class_max): (u8, u8) = match kind {
+        ShipKind::FishingBoat => (1, 3),
+        ShipKind::ExplorerCaravel => (2, 6),
+        ShipKind::TradeCog => (2, 6),
+        ShipKind::TroopTransport => (3, 8),
+        ShipKind::WarGalley => (4, 12),
+        ShipKind::CorsairRaider => (3, 8),
+    };
+    let Some(tid) = owner_town else {
+        return class_min.saturating_add(1).min(class_max);
+    };
+    let pop = world.town(tid).map(|t| t.residents.len()).unwrap_or(0);
+    let pop_cap = ((pop / 3).max(1)).min(u8::MAX as usize) as u8;
+    let (sf, _) = port_maritime_crew_counts(world, tid);
+    let desired = (sf as u8).max(class_min).min(class_max);
+    desired.min(pop_cap).max(1)
+}
+
+/// Assigns a living adult captain from `owner_town` (`Sailor` > `Fisher` > `Shipwright` > adult)
+/// to `ship_id`, setting `ActivityMode::AtSea { ship_id }`.
+fn assign_ship_captain(
+    world: &mut SimWorld,
+    ship_id: ShipId,
+    owner_town: TownId,
+    sea_tile: (u16, u16),
+) -> Option<PersonId> {
+    let candidate = world.town(owner_town).and_then(|t| {
+        t.residents
+            .iter()
+            .copied()
+            .filter(|&pid| {
+                Some(pid) != world.inhabited_person
+                    && !crate::titles::is_sitting_ruler(world, pid)
+                    && world.person(pid).is_some_and(|p| {
+                        p.alive
+                            && (16..=60).contains(&p.age)
+                            && matches!(p.activity, ActivityMode::InTown { .. })
+                            && !matches!(p.role, SocialRole::Clergy { .. })
+                    })
+            })
+            .max_by_key(|&pid| {
+                let Some(p) = world.person(pid) else {
+                    return (0u8, 0u8, std::cmp::Reverse(pid));
+                };
+                let role_prio: u8 = match p.role {
+                    SocialRole::Commoner {
+                        work: crate::types::CommonerWork::Sailor,
+                    } => 4,
+                    SocialRole::Commoner {
+                        work: crate::types::CommonerWork::Fisher,
+                    } => 3,
+                    SocialRole::Burgher {
+                        craft: crate::types::CraftKind::Shipwright,
+                        ..
+                    } => 2,
+                    _ => 1,
+                };
+                (role_prio, p.skills.combat.max(p.skills.trading), std::cmp::Reverse(pid))
+            })
+    })?;
+
+    if let Some(p) = world.person_mut(candidate) {
+        p.prev_tile = p.tile;
+        p.tile = sea_tile;
+        p.activity = ActivityMode::AtSea { ship_id };
+    }
+    if let Some(s) = world.ships.get_mut(ship_id.index()) {
+        s.captain_id = Some(candidate);
+    }
+    Some(candidate)
+}
+
+/// Returns an ocean/navigable sea tile adjacent to `tile` (or within radius 6), strictly excluding inland lakes.
 pub fn find_nearby_sea_tile(world: &SimWorld, tile: (u16, u16)) -> Option<(u16, u16)> {
-    if crate::topology::is_navigable_by_ship(world, tile.0, tile.1) {
+    if is_valid_ocean_ship_tile(world, tile.0, tile.1) {
         return Some(tile);
     }
     for r in 1..=6i32 {
@@ -57,7 +174,7 @@ pub fn find_nearby_sea_tile(world: &SimWorld, tile: (u16, u16)) -> Option<(u16, 
                 let nx = tile.0 as i32 + dx;
                 let ny = tile.1 as i32 + dy;
                 if world.in_bounds(nx, ny)
-                    && crate::topology::is_navigable_by_ship(world, nx as u16, ny as u16)
+                    && is_valid_ocean_ship_tile(world, nx as u16, ny as u16)
                 {
                     return Some((nx as u16, ny as u16));
                 }
@@ -265,23 +382,23 @@ pub fn find_outside_wall_beachhead(world: &SimWorld, enemy_town: TownId) -> (u16
     crate::travel::find_outside_town_walkable_tile(world, enemy_town, 3)
 }
 
-/// Ensures an amphibious siege on a coastal town always has an anchored WarGalley blockade
-/// (`amphibious_siege_without_blockade == 0`).
+/// Assigns an EXISTING attacker `WarGalley` or `TroopTransport` to blockade `target_town`
+/// during an amphibious siege. NEVER spawns free magic warships out of thin air!
 pub fn ensure_blockade_for_amphibious_siege(
     world: &mut SimWorld,
     attacker_realm: TitleId,
     target_town: TownId,
 ) {
-    if let Some(t) = world.town_mut(target_town) {
-        if t.has_ocean_access && t.dock_tier > 0 {
-            t.blockaded_by = Some(attacker_realm);
-        }
-    }
     let already_stationed = world
         .ships
         .iter()
         .any(|s| s.active && s.blockading_town == Some(target_town));
     if already_stationed {
+        if let Some(t) = world.town_mut(target_town) {
+            if t.has_ocean_access && t.dock_tier > 0 {
+                t.blockaded_by = Some(attacker_realm);
+            }
+        }
         return;
     }
 
@@ -298,7 +415,7 @@ pub fn ensure_blockade_for_amphibious_siege(
         return;
     };
 
-    // Assign an existing attacker WarGalley/TroopTransport if nearby, or commission a blockade galley.
+    // Assign an existing active attacker WarGalley/TroopTransport only — ZERO free warship spawns!
     if let Some(ship) = world.ships.iter_mut().find(|s| {
         s.active
             && s.realm_id == Some(attacker_realm)
@@ -307,43 +424,19 @@ pub fn ensure_blockade_for_amphibious_siege(
             && s.carrying_army.is_none()
     }) {
         ship.blockading_town = Some(target_town);
-        ship.tile = sea_tile;
+        ship.target_town = Some(target_town);
         ship.target_tile = sea_tile;
+        ship.returning = false;
         ship.path.clear();
-        return;
+        if crate::travel::chebyshev_dist(ship.tile, sea_tile) <= 6 {
+            ship.tile = sea_tile;
+        }
+        if let Some(t) = world.town_mut(target_town) {
+            if t.has_ocean_access && t.dock_tier > 0 {
+                t.blockaded_by = Some(attacker_realm);
+            }
+        }
     }
-
-    let active_ships = world.ships[world.first_active_ship.min(world.ships.len())..]
-        .iter()
-        .filter(|s| s.active)
-        .count();
-    if active_ships >= 44 {
-        return;
-    }
-    let id = ShipId(world.ships.len() as u32);
-    let owner_town = world
-        .title(attacker_realm)
-        .and_then(|t| t.capital_town.or(t.town_id));
-    world.ships.push(Ship {
-        id,
-        kind: ShipKind::WarGalley,
-        owner_town,
-        realm_id: Some(attacker_realm),
-        captain_id: None,
-        tile: sea_tile,
-        prev_tile: sea_tile,
-        target_tile: sea_tile,
-        path: Vec::new(),
-        hull: 100,
-        cargo_good: None,
-        cargo_amount: 0,
-        target_town: Some(target_town),
-        blockading_town: Some(target_town),
-        carrying_army: None,
-        carrying_settlers: Vec::new(),
-        returning: false,
-        active: true,
-    });
 }
 
 /// Clears `ship_id`'s blockade assignment and clears `Town::blockaded_by` on the town if no
@@ -375,6 +468,7 @@ fn handle_sunk_ship_cleanup(world: &mut SimWorld, ship_id: ShipId, is_combat_sin
         match world.ships.get_mut(ship_id.index()) {
             Some(s) => {
                 s.active = false;
+                s.crew_count = 0;
                 s.path.clear();
                 (
                     s.owner_town,
@@ -446,11 +540,11 @@ fn handle_sunk_ship_cleanup(world: &mut SimWorld, ship_id: ShipId, is_combat_sin
             a.soldiers.clear();
             a.horses_mounted = 0;
         }
-        for (idx, pid) in soldiers.into_iter().enumerate() {
+        for pid in soldiers {
             if is_combat_sinking
-                && idx % 2 == 0
                 && Some(pid) != world.inhabited_person
                 && !crate::titles::is_sitting_ruler(world, pid)
+                && world.rng.chance_pct(45)
             {
                 crate::people::on_person_died(world, pid, DeathCause::Shipwreck);
             } else if let Some(ht) = world.person(pid).map(|p| p.home_town) {
@@ -468,7 +562,13 @@ fn handle_sunk_ship_cleanup(world: &mut SimWorld, ship_id: ShipId, is_combat_sin
     }
 
     for pid in sunk_settlers {
-        if let Some(ht) = world.person(pid).map(|p| p.home_town) {
+        if is_combat_sinking
+            && Some(pid) != world.inhabited_person
+            && !crate::titles::is_sitting_ruler(world, pid)
+            && world.rng.chance_pct(30)
+        {
+            crate::people::on_person_died(world, pid, DeathCause::Shipwreck);
+        } else if let Some(ht) = world.person(pid).map(|p| p.home_town) {
             let safe = crate::travel::safe_town_tile(world, ht);
             if let Some(p) = world.person_mut(pid) {
                 if p.alive {
@@ -583,7 +683,18 @@ pub fn try_embark_army_for_invasion(
         return false;
     };
 
-    // Find an idle TroopTransport of this realm, or commission one if port has dock & timber.
+    // Physical transport capacity cap: 12..=18 based on dock tier (24 with Galleons)!
+    let (dock_tier, has_galleons) = world
+        .town(embark_port)
+        .map(|t| (t.dock_tier, t.known_techs.contains(&TechId::Galleons)))
+        .unwrap_or((1, false));
+    let transport_cap: usize = if has_galleons {
+        24
+    } else {
+        (10usize + (dock_tier as usize) * 2).clamp(12, 18)
+    };
+
+    // Find an idle docked TroopTransport of this realm, or commission one if port has dock, ocean, & timber.
     let existing_ship = world
         .ships
         .iter()
@@ -593,6 +704,7 @@ pub fn try_embark_army_for_invasion(
                 && s.realm_id == Some(army_realm)
                 && s.carrying_army.is_none()
                 && s.carrying_settlers.is_empty()
+                && s.blockading_town.is_none()
         })
         .map(|s| s.id);
 
@@ -615,7 +727,7 @@ pub fn try_embark_army_for_invasion(
             && world
                 .town(embark_port)
                 .is_some_and(|t| t.has_ocean_access && t.dock_tier > 0 && t.treasury >= 20)
-            && crate::topology::is_navigable_by_ship(world, start_sea.0, start_sea.1);
+            && is_valid_ocean_ship_tile(world, start_sea.0, start_sea.1);
         if !can_build {
             return false;
         }
@@ -623,8 +735,12 @@ pub fn try_embark_army_for_invasion(
         if let Some(t) = world.town_mut(embark_port) {
             t.stockpiles[GoodKind::Timber as usize] =
                 t.stockpiles[GoodKind::Timber as usize].saturating_sub(4);
+            t.fleet_roster.cogs = t.fleet_roster.cogs.saturating_add(1);
         }
+        world.counters.ships_built = world.counters.ships_built.saturating_add(1);
         let sid = ShipId(world.ships.len() as u32);
+        let transport_crew =
+            compute_bounded_ship_crew(world, ShipKind::TroopTransport, Some(embark_port));
         world.ships.push(Ship {
             id: sid,
             kind: ShipKind::TroopTransport,
@@ -636,6 +752,7 @@ pub fn try_embark_army_for_invasion(
             target_tile: goal_sea,
             path,
             hull: 100,
+            crew_count: transport_crew,
             cargo_good: None,
             cargo_amount: 0,
             target_town: Some(enemy_town),
@@ -645,8 +762,39 @@ pub fn try_embark_army_for_invasion(
             returning: false,
             active: true,
         });
+        assign_ship_captain(world, sid, embark_port, start_sea);
         sid
     };
+
+    // Enforce physical transport capacity cap: detach any excess soldiers cleanly back to `embark_port`!
+    let mut detached: Vec<PersonId> = Vec::new();
+    if let Some(a) = world.armies.get_mut(army_id.index()) {
+        if a.soldiers.len() > transport_cap {
+            detached = a.soldiers.split_off(transport_cap);
+            a.horses_mounted =
+                a.horses_mounted.min(a.soldiers.len().min(u16::MAX as usize) as u16);
+        }
+    }
+    if !detached.is_empty() {
+        let port_center = crate::travel::safe_town_tile(world, embark_port);
+        for pid in detached {
+            if let Some(p) = world.person_mut(pid) {
+                if p.alive {
+                    p.tile = port_center;
+                    p.activity = ActivityMode::InTown {
+                        task: TownTask::Idle,
+                    };
+                }
+            }
+        }
+        if let Some(rem) = world.armies.get(army_id.index()).map(|a| a.soldiers.clone()) {
+            let comp = crate::war::compute_army_composition(world, &rem);
+            if let Some(a) = world.armies.get_mut(army_id.index()) {
+                a.composition = comp;
+            }
+        }
+        crate::war::sync_town_garrison_strength(world, embark_port);
+    }
 
     if let Some(a) = world.armies.get_mut(army_id.index()) {
         a.embarked_ship = Some(ship_id);
@@ -818,7 +966,7 @@ pub fn step_phase_ships(world: &mut SimWorld) {
         }
         let target_tile = world.ships[si].target_tile;
 
-        // Compute speed (Compass of the Drowned Star / Cartography / Ocean Navigation boost).
+        // Compute speed (Compass of the Drowned Star / Cartography / Ocean Navigation / Sailor-Fisher crew boost).
         let has_compass =
             !compass_towns.is_empty() && owner_town.is_some_and(|ot| compass_towns.contains(&ot));
         let has_nav = owner_town.is_some_and(|ot| {
@@ -830,13 +978,23 @@ pub fn step_phase_ships(world: &mut SimWorld) {
         let has_galleons = owner_town
             .and_then(|ot| world.town(ot))
             .is_some_and(|t| t.known_techs.contains(&TechId::Galleons));
-        let steps = if has_compass || has_galleons {
+        let has_clinker = owner_town
+            .and_then(|ot| world.town(ot))
+            .is_some_and(|t| t.known_techs.contains(&TechId::ClinkerLongships));
+        let crew_speed_bonus = owner_town
+            .map(|ot| {
+                let (sf, _) = port_maritime_crew_counts(world, ot);
+                usize::from(sf >= 2)
+            })
+            .unwrap_or(0)
+            + usize::from(has_clinker);
+        let steps = (if has_compass || has_galleons {
             6
         } else if has_nav || kind == ShipKind::ExplorerCaravel {
             5
         } else {
             3
-        };
+        }) + crew_speed_bonus;
 
         // Ensure path exists if not at target_tile.
         if cur_tile != target_tile && world.ships[si].path.is_empty() {
@@ -878,6 +1036,16 @@ pub fn step_phase_ships(world: &mut SimWorld) {
                 world.ships[si].path.clear();
             } else if consumed > 0 {
                 world.ships[si].path.drain(..consumed);
+            }
+        }
+
+        // Sync captain's tile position with their ship!
+        if let Some(cid) = world.ships[si].captain_id {
+            if let Some(p) = world.person_mut(cid) {
+                if p.alive && matches!(p.activity, ActivityMode::AtSea { ship_id: sid } if sid == ship_id) {
+                    p.prev_tile = p.tile;
+                    p.tile = cur_tile;
+                }
             }
         }
 
@@ -1224,110 +1392,33 @@ fn check_naval_encounters(
         })
         .map(|s| s.id);
 
-    // If blockading an enemy port that maintains a defender galley, trigger a real Naval Breakout Battle!
+    // If blockading an enemy port that actually has a real docked/nearby defender `WarGalley`,
+    // launch that physical `WarGalley` entity to contest the blockade!
+    let mut target_ship = target_ship;
     if target_ship.is_none() && world.clock.day_in_season.is_multiple_of(3) {
         let blockading_opt = world.ships.get(ship_id.index()).and_then(|s| s.blockading_town);
         if let Some(bt) = blockading_opt {
-            let def_has_galley = world
-                .town(bt)
-                .is_some_and(|t| t.alive && (t.fleet_roster.war_galleys >= 1 || t.dock_tier >= 2));
-            if def_has_galley && world.rng.chance_pct(35) {
-                fought_today.insert(ship_id);
-                let atk_power = my_hull as u32 + 50 + world.rng.gen_range_u32(0, 25);
-                let def_power = 75 + world.rng.gen_range_u32(0, 45);
-                let blk_name = my_realm
-                    .and_then(|r| world.title(r))
-                    .map(|t| t.name.clone())
-                    .unwrap_or_else(|| "the blockading fleet".to_string());
-                let def_name = world
-                    .town(bt)
-                    .map(|t| t.name.clone())
-                    .unwrap_or_else(|| "the harbour".to_string());
-                world.counters.naval_battles_fought =
-                    world.counters.naval_battles_fought.saturating_add(1);
-                let blk_col = my_realm
-                    .and_then(|r| world.title(r))
-                    .map(|t| t.color_idx)
-                    .unwrap_or(2);
-                world.active_scenes.retain(|sc| {
-                    !(sc.kind == VisualSceneKind::FieldClash
-                        && crate::travel::chebyshev_dist(sc.tile, my_tile) <= 3)
-                });
-                world.push_visual_scene(VisualScene {
-                    kind: VisualSceneKind::FieldClash,
-                    tile: my_tile,
-                    secondary_tile: world.town(bt).map(|t| t.center),
-                    realm_color: blk_col,
-                    participants: Vec::new(),
-                    ttl_subticks: 4,
-                    label: format!("Naval breakout off {}", def_name),
-                });
-                if atk_power >= def_power {
-                    if let Some(s) = world.ships.get_mut(ship_id.index()) {
-                        s.hull = s.hull.saturating_sub(14).max(20);
-                    }
-                    if let Some(t) = world.town_mut(bt) {
-                        t.fleet_roster.war_galleys = t.fleet_roster.war_galleys.saturating_sub(1);
-                    }
-                    world.counters.ships_sunk_or_captured =
-                        world.counters.ships_sunk_or_captured.saturating_add(1);
-                    crate::chronicle::log_chronicle(
-                        world,
-                        ChronicleCategory::War,
-                        true,
-                        format!(
-                            "The fleet of {} repelled a naval breakout of {}, keeping sea control",
-                            blk_name, def_name
-                        ),
-                        format!(
-                            "Blockading power {} held against breakout power {}.",
-                            atk_power, def_power
-                        ),
-                        Some(bt),
-                        Some(my_tile),
-                        Vec::new(),
-                        None,
-                    );
-                } else {
-                    clear_ship_blockade(world, ship_id);
-                    let sunk = if let Some(s) = world.ships.get_mut(ship_id.index()) {
-                        s.hull = s.hull.saturating_sub(45);
-                        s.returning = true;
-                        s.hull <= 10
-                    } else {
-                        false
-                    };
-                    if sunk {
-                        handle_sunk_ship_cleanup(world, ship_id, true);
-                    } else if let Some(home_sea) = my_owner
-                        .and_then(|ot| world.town(ot))
-                        .and_then(|t| t.port_tile.or(Some(t.center)))
-                        .and_then(|pt| find_nearby_sea_tile(world, pt))
-                    {
-                        if let Some(s) = world.ships.get_mut(ship_id.index()) {
-                            s.target_tile = home_sea;
-                            s.path.clear();
-                        }
-                    }
-                    crate::chronicle::log_chronicle(
-                        world,
-                        ChronicleCategory::War,
-                        true,
-                        format!(
-                            "The fleet of {} broke the naval blockade of {}",
-                            def_name, blk_name
-                        ),
-                        format!(
-                            "Breakout power {} overwhelmed blockading power {}.",
-                            def_power, atk_power
-                        ),
-                        Some(bt),
-                        Some(my_tile),
-                        Vec::new(),
-                        None,
-                    );
+            let defender_galley_id = world.ships[ship_start..]
+                .iter()
+                .find(|s| {
+                    s.active
+                        && s.id != ship_id
+                        && !fought_today.contains(&s.id)
+                        && s.kind == ShipKind::WarGalley
+                        && s.owner_town == Some(bt)
+                        && s.hull >= 40
+                })
+                .map(|s| s.id);
+            if let Some(dg_id) = defender_galley_id {
+                // Sortie the real defender WarGalley to the blockade line!
+                if let Some(dg) = world.ships.get_mut(dg_id.index()) {
+                    dg.prev_tile = dg.tile;
+                    dg.tile = my_tile;
+                    dg.target_tile = my_tile;
+                    dg.returning = false;
+                    dg.path.clear();
                 }
-                return;
+                target_ship = Some(dg_id);
             }
         }
     }
@@ -1443,6 +1534,17 @@ fn check_naval_encounters(
             world.counters.commerce_raids_at_sea.saturating_add(1);
         world.counters.route_linked_bandits_and_pirates =
             world.counters.route_linked_bandits_and_pirates.saturating_add(1);
+        // Commerce raiding / LettersOfMarque privateers disrupt enemy ForeignTradePosts at the victim's port!
+        if let Some(eo) = enemy_owner {
+            for tp in &mut world.trade_posts {
+                if tp.active && tp.host_town == eo && Some(tp.owner_realm) != my_realm {
+                    tp.seasonal_revenue /= 2;
+                    if my_kind == ShipKind::CorsairRaider && tp.seasonal_revenue == 0 {
+                        tp.active = false;
+                    }
+                }
+            }
+        }
         if enemy_sunk {
             handle_sunk_ship_cleanup(world, enemy_id, true);
         }
@@ -1451,11 +1553,19 @@ fn check_naval_encounters(
         return;
     }
 
-    // Full Naval Battle between warships / corsairs / transports!
+    // Full Naval Battle between warships / corsairs / transports (scaled by port Sailor/Fisher crew)!
+    let my_crew_bonus = my_owner
+        .map(|ot| (port_maritime_crew_counts(world, ot).0.min(6) * 4) as u32)
+        .unwrap_or(0);
+    let enemy_crew_bonus = enemy_owner
+        .map(|ot| (port_maritime_crew_counts(world, ot).0.min(6) * 4) as u32)
+        .unwrap_or(0);
     let mut atk_power = my_hull as u32
+        + my_crew_bonus
         + if my_kind == ShipKind::WarGalley { 45 } else { 32 }
         + world.rng.gen_range_u32(0, 30);
     let mut def_power = enemy_hull as u32
+        + enemy_crew_bonus
         + if enemy_kind == ShipKind::WarGalley {
             45
         } else if enemy_kind == ShipKind::CorsairRaider {
@@ -1471,6 +1581,28 @@ fn check_naval_encounters(
 
     if my_realm.is_some_and(|r| crate::mystic::realm_has_site_kind(world, r, SiteKind::LeviathansGraveyard)) {
         atk_power = (atk_power * 120) / 100;
+    }
+    // Apply CulturalTradition maritime bonus (`#266` contract)!
+    if let Some(mo) = my_owner {
+        let bonus = crate::culture_faith::tradition_maritime_bonus_pct(world, mo);
+        atk_power = ((atk_power as i64) * (100 + bonus as i64) / 100).max(1) as u32;
+    }
+    if let Some(eo) = enemy_owner {
+        let bonus = crate::culture_faith::tradition_maritime_bonus_pct(world, eo);
+        def_power = ((def_power as i64) * (100 + bonus as i64) / 100).max(1) as u32;
+    }
+
+    if my_owner
+        .and_then(|ot| world.town(ot))
+        .is_some_and(|t| t.known_techs.contains(&TechId::ClinkerLongships))
+    {
+        atk_power = (atk_power * 115) / 100;
+    }
+    if enemy_owner
+        .and_then(|ot| world.town(ot))
+        .is_some_and(|t| t.known_techs.contains(&TechId::ClinkerLongships))
+    {
+        def_power = (def_power * 115) / 100;
     }
     if my_owner
         .and_then(|ot| world.town(ot))
@@ -1517,11 +1649,16 @@ fn check_naval_encounters(
 
     if let Some(ws) = world.ships.get_mut(winner_id.index()) {
         ws.hull = ws.hull.saturating_sub(18).max(15);
+        if ws.crew_count > 1 && world.rng.chance_pct(40) {
+            ws.crew_count = ws.crew_count.saturating_sub(1).max(1);
+        }
     }
     let mut loser_sunk = false;
     let loser_owner = world.ships.get(loser_id.index()).and_then(|s| s.owner_town);
     if let Some(ls) = world.ships.get_mut(loser_id.index()) {
         ls.hull = ls.hull.saturating_sub(55);
+        let crew_loss = if ls.crew_count >= 4 { 2 } else { 1 };
+        ls.crew_count = ls.crew_count.saturating_sub(crew_loss).max(1);
         if ls.hull <= 10 {
             loser_sunk = true;
         }
@@ -1785,6 +1922,7 @@ fn handle_ship_arrival(world: &mut SimWorld, ship_id: ShipId) {
                 .unwrap_or((None, 0));
             if !returning {
                 if let (Some(ot), Some(dt)) = (owner_town, target_town) {
+                    crate::tech::grant_carrier_tech_exposure(world, ot, dt, 10);
                     if let Some(good) = cargo_good.filter(|_| cargo_amt > 0) {
                         // Single authoritative physical cargo settlement (checks blockades/siege & routes home!)
                         crate::trade::settle_sea_trade_arrival(world, ship_id, ot, dt, good, cargo_amt);
@@ -1981,13 +2119,12 @@ fn handle_ship_arrival(world: &mut SimWorld, ship_id: ShipId) {
                     .and_then(|pt| find_nearby_sea_tile(world, pt))
                 {
                     if crate::travel::chebyshev_dist(tile, home_sea) <= 3 {
+                        // Keep returning TroopTransport docked & reusable at home port instead of deleting it!
                         if let Some(s) = world.ships.get_mut(ship_id.index()) {
-                            s.active = false;
                             s.returning = false;
+                            s.target_town = None;
+                            s.target_tile = home_sea;
                             s.path.clear();
-                        }
-                        if let Some(t) = world.town_mut(ot) {
-                            t.fleet_roster.cogs = t.fleet_roster.cogs.saturating_sub(1);
                         }
                     } else if let Some(s) = world.ships.get_mut(ship_id.index()) {
                         s.target_tile = home_sea;
@@ -2098,9 +2235,12 @@ pub fn step_season_maritime(world: &mut SimWorld) {
                 damaged_ship_idx = Some(si);
             }
         }
+        let (_, shipwrights) = port_maritime_crew_counts(world, tid);
         let has_lev_yard =
             crate::mystic::town_has_site_kind(world, tid, SiteKind::LeviathansGraveyard);
-        let repair_step: u8 = if has_lev_yard { 50 } else { 35 };
+        let repair_step: u8 = 25u8
+            .saturating_add((shipwrights.min(3) as u8).saturating_mul(15))
+            .saturating_add(if has_lev_yard { 25 } else { 0 });
         let mut completed_repair = false;
         if let Some(t) = world.town_mut(tid) {
             t.fleet_roster.cogs = cogs;
@@ -2120,8 +2260,51 @@ pub fn step_season_maritime(world: &mut SimWorld) {
         }
         if completed_repair {
             if let Some(si) = damaged_ship_idx {
-                if let Some(s) = world.ships.get_mut(si) {
-                    s.hull = s.hull.saturating_add(25).min(100);
+                let s_kind = world.ships.get(si).map(|s| s.kind);
+                if let Some(sk) = s_kind {
+                    let target_crew = compute_bounded_ship_crew(world, sk, Some(tid));
+                    if let Some(s) = world.ships.get_mut(si) {
+                        s.hull = s.hull.saturating_add(25).min(100);
+                        s.crew_count = s.crew_count.saturating_add(1).min(target_crew).max(1);
+                    }
+                }
+            }
+        }
+        // Keep all active ships owned by `tid` strictly bounded to `<= town.residents.len() / 3`!
+        let pop_cap_u8 = ((pop / 3).max(1)).min(u8::MAX as usize) as u8;
+        for s in &mut world.ships[ship_base..] {
+            if s.active && s.owner_town == Some(tid) {
+                if s.crew_count == 0 {
+                    s.crew_count = pop_cap_u8.clamp(1, 2);
+                } else if s.crew_count > pop_cap_u8 {
+                    s.crew_count = pop_cap_u8;
+                }
+            }
+        }
+
+        // 1c. Advance Dockyard `shipyard_queue` build timers (1-2 seasons, accelerated by living `Shipwright`s!)
+        let mut ready_kind: Option<ShipKind> = None;
+        if let Some(t) = world.town_mut(tid) {
+            if t.has_ocean_access && t.dock_tier > 0 && !t.shipyard_queue.is_empty() {
+                let speed: u8 = if shipwrights >= 1 { 2 } else { 1 };
+                t.shipyard_queue[0].1 = t.shipyard_queue[0].1.saturating_sub(speed);
+                if t.shipyard_queue[0].1 == 0 {
+                    let (k, _) = t.shipyard_queue.remove(0);
+                    ready_kind = Some(k);
+                }
+            }
+        }
+        if let Some(rk) = ready_kind {
+            if let Some(p_sea) = world
+                .town(tid)
+                .and_then(|t| t.port_tile.or(Some(t.center)))
+                .and_then(|pt| find_nearby_sea_tile(world, pt))
+            {
+                let r_id = world
+                    .town(tid)
+                    .map(|t| crate::titles::top_liege(world, t.barony_title));
+                if let Some(sid) = commission_ship(world, rk, tid, r_id, p_sea, 0, 0) {
+                    dispatch_launched_ship(world, sid, rk, tid, r_id, p_sea);
                 }
             }
         }
@@ -2178,8 +2361,18 @@ pub fn step_season_maritime(world: &mut SimWorld) {
             .filter(|s| s.active && s.owner_town == Some(tid))
             .map(|s| s.kind)
             .collect();
-        let count_kind = |k: ShipKind| owned_ships.iter().filter(|&&sk| sk == k).count();
-        let can_build_more_ships = owned_ships.len() < 3 && global_active_ships < global_cap;
+        let queued_kinds: Vec<ShipKind> = world
+            .town(tid)
+            .map(|t| t.shipyard_queue.iter().map(|&(k, _)| k).collect())
+            .unwrap_or_default();
+        let count_kind = |k: ShipKind| {
+            owned_ships.iter().filter(|&&sk| sk == k).count()
+                + queued_kinds.iter().filter(|&&sk| sk == k).count()
+        };
+        let can_build_more_ships =
+            (owned_ships.len() + queued_kinds.len()) < 3
+                && queued_kinds.len() < 2
+                && (global_active_ships + queued_kinds.len()) < global_cap;
 
         let realm_at_war = realm_id.is_some_and(|r| crate::war::is_realm_at_war(world, r));
         let max_galleys = if realm_at_war { 2 } else { 1 };
@@ -2205,117 +2398,50 @@ pub fn step_season_maritime(world: &mut SimWorld) {
             && count_kind(ShipKind::ExplorerCaravel) == 0
             && (has_unknown_towns || charted_len < 6)
             && treasury >= caravel_min_treasury
+            && enqueue_ship_build(world, tid, ShipKind::ExplorerCaravel, 1, 16, 2)
         {
-            if let Some(sid) =
-                commission_ship(world, ShipKind::ExplorerCaravel, tid, realm_id, port_sea, 16, 2)
-            {
-                if let Some(target_sea) = pick_next_unexplored_sea_tile(world, tid, port_sea) {
-                    if let Some(s) = world.ships.get_mut(sid.index()) {
-                        s.target_tile = target_sea;
-                    }
-                }
-                built_this_season = true;
-            }
+            built_this_season = true;
         }
-        // 2b. Build WarGalley in wartime (Sailing + Dock >= 1 + treasury >= 25) to blockade & contest sea lanes!
+        // 2b. Queue WarGalley in wartime (Sailing + Dock >= 1 + treasury >= 25) to blockade & contest sea lanes!
         if !built_this_season
             && can_build_more_ships
             && realm_at_war
             && count_kind(ShipKind::WarGalley) < max_galleys
             && treasury >= galley_coin_need
             && timber >= galley_timber_need
+            && enqueue_ship_build(world, tid, ShipKind::WarGalley, 2, 24, galley_timber_need)
         {
-            if let Some(sid) = commission_ship(
-                world,
-                ShipKind::WarGalley,
-                tid,
-                realm_id,
-                port_sea,
-                24,
-                galley_timber_need,
-            ) {
-                let war_target = realm_id.and_then(|r| {
-                    world.towns.iter().find_map(|t| {
-                        if !t.alive || !t.has_ocean_access || t.dock_tier == 0 {
-                            return None;
-                        }
-                        let dt = crate::titles::top_liege(world, t.barony_title);
-                        if dt != r && crate::war::are_realms_at_war(world, r, dt) {
-                            t.port_tile
-                                .or(Some(t.center))
-                                .and_then(|pt| find_nearby_sea_tile(world, pt))
-                        } else {
-                            None
-                        }
-                    })
-                });
-                if let Some(nt) = war_target.or_else(|| pick_random_open_ocean_tile(world)) {
-                    if let Some(s) = world.ships.get_mut(sid.index()) {
-                        s.target_tile = nt;
-                    }
-                }
-                built_this_season = true;
-            }
+            built_this_season = true;
         }
-        // 2c. Build TradeCog (Sailing + Dock >= 1 + treasury >= 20 + known coastal partner) for overseas trade & news!
+        // 2c. Queue TradeCog (Sailing + Dock >= 1 + treasury >= 20 + known coastal partner) for overseas trade & news!
         if !built_this_season
             && can_build_more_ships
             && count_kind(ShipKind::TradeCog) < 1
             && treasury >= 20
             && (timber >= 2 || has_shipbuilding)
         {
-            let partner = world.town(tid).and_then(|t| {
-                t.known_towns.iter().copied().find(|&other| {
+            let has_partner = world.town(tid).is_some_and(|t| {
+                t.known_towns.iter().any(|&other| {
                     other != tid
                         && world
                             .town(other)
                             .is_some_and(|ot| ot.alive && ot.has_ocean_access && ot.dock_tier > 0)
                 })
             });
-            if let Some(pt) = partner {
-                if let Some(sid) =
-                    commission_ship(world, ShipKind::TradeCog, tid, realm_id, port_sea, 20, 2)
-                {
-                    let dest_sea = world
-                        .town(pt)
-                        .and_then(|t| t.port_tile.or(Some(t.center)))
-                        .and_then(|p| find_nearby_sea_tile(world, p))
-                        .unwrap_or(port_sea);
-                    let needed_good = world
-                        .town(pt)
-                        .map(|dt| {
-                            if dt.granary_food < 45 {
-                                GoodKind::Grain
-                            } else if dt.stockpiles[GoodKind::Timber as usize] < 12 {
-                                GoodKind::Timber
-                            } else if dt.stockpiles[GoodKind::Stone as usize] < 10 {
-                                GoodKind::Stone
-                            } else if dt.stockpiles[GoodKind::IronOre as usize] < 6 {
-                                GoodKind::IronOre
-                            } else {
-                                GoodKind::Salt
-                            }
-                        })
-                        .unwrap_or(GoodKind::Salt);
-                    if let Some(s) = world.ships.get_mut(sid.index()) {
-                        s.target_town = Some(pt);
-                        s.target_tile = dest_sea;
-                        s.cargo_good = Some(needed_good);
-                        s.cargo_amount = 8;
-                    }
-                    built_this_season = true;
-                }
+            if has_partner && enqueue_ship_build(world, tid, ShipKind::TradeCog, 2, 20, 2) {
+                built_this_season = true;
             }
         }
-        // 2d. Build FishingBoat so coastal ports visibly have working fishing fleets!
+        // 2d. Queue FishingBoat so coastal ports visibly have working fishing fleets!
         if !built_this_season
             && can_build_more_ships
             && count_kind(ShipKind::FishingBoat) == 0
             && treasury >= boat_min_treasury
-            && commission_ship(world, ShipKind::FishingBoat, tid, realm_id, port_sea, 16, 2).is_some() {
-                built_this_season = true;
-            }
-        // 2e. Build peacetime WarGalley (Viceroyalty capitals get shared colonial defense fleet priority!)
+            && enqueue_ship_build(world, tid, ShipKind::FishingBoat, 1, 16, 2)
+        {
+            built_this_season = true;
+        }
+        // 2e. Queue peacetime WarGalley (Viceroyalty capitals get shared colonial defense fleet priority!)
         let is_viceroyalty_seat = world.titles.iter().any(|ti| {
             ti.dissolved_year.is_none()
                 && ti.de_facto_liege.is_some()
@@ -2332,21 +2458,14 @@ pub fn step_season_maritime(world: &mut SimWorld) {
             && treasury >= peace_galley_coin
             && timber >= peace_galley_timber
         {
-            if let Some(sid) = commission_ship(
+            let _ = enqueue_ship_build(
                 world,
-                ShipKind::WarGalley,
                 tid,
-                realm_id,
-                port_sea,
+                ShipKind::WarGalley,
+                2,
                 peace_galley_coin.min(42),
                 peace_galley_timber,
-            ) {
-                if let Some(nt) = pick_random_open_ocean_tile(world) {
-                    if let Some(s) = world.ships.get_mut(sid.index()) {
-                        s.target_tile = nt;
-                    }
-                }
-            }
+            );
         }
 
         // 3. Overseas Colony Launch!
@@ -2533,7 +2652,8 @@ pub fn step_season_maritime(world: &mut SimWorld) {
         }
     }
 
-    // 4. Emergent Corsair Raiders when active sea trade lanes flourish (keeps navies sharp!).
+    // 4. Causal Corsair Raiders: ONLY spawn from coastal `OutlawBand`s, impoverished/unrest
+    //    coastal ports, or wartime privateer ports (NEVER out of empty ocean!).
     let active_corsairs = world
         .ships
         .iter()
@@ -2551,22 +2671,73 @@ pub fn step_season_maritime(world: &mut SimWorld) {
     if active_corsairs < 2
         && active_trade_ships >= 3
         && total_active_ships < 44
-        && world.rng.chance_pct(22)
+        && world.rng.chance_pct(25)
     {
-        if let Some(spawn_sea) = pick_random_open_ocean_tile(world) {
+        // Priority 1: Coastal OutlawBand camp near ocean.
+        type CorsairOrigin = ((u16, u16), Option<TownId>, Option<TitleId>);
+        let causal_origin: Option<CorsairOrigin> = world
+            .camps
+            .iter()
+            .filter(|c| c.active && c.kind == crate::types::CampKind::OutlawBand)
+            .find_map(|c| find_nearby_sea_tile(world, c.tile).map(|sea| (sea, None, None)))
+            // Priority 2: Impoverished or restless coastal port.
+            .or_else(|| {
+                world.towns.iter().find_map(|t| {
+                    if t.alive
+                        && t.has_ocean_access
+                        && t.dock_tier > 0
+                        && (t.treasury < 20 || t.unrest >= 45)
+                    {
+                        t.port_tile
+                            .or(Some(t.center))
+                            .and_then(|pt| find_nearby_sea_tile(world, pt))
+                            .map(|sea| (sea, None, None))
+                    } else {
+                        None
+                    }
+                })
+            })
+            // Priority 3: Wartime privateer commissioned by a coastal port of a warring realm
+            // (prioritizing ports with `TechId::LettersOfMarque`!).
+            .or_else(|| {
+                world
+                    .towns
+                    .iter()
+                    .filter(|t| t.alive && t.has_ocean_access && t.dock_tier > 0)
+                    .filter(|t| {
+                        let top = crate::titles::top_liege(world, t.barony_title);
+                        crate::war::is_realm_at_war(world, top)
+                            || t.known_techs.contains(&TechId::LettersOfMarque)
+                    })
+                    .max_by_key(|t| (t.known_techs.contains(&TechId::LettersOfMarque), t.id))
+                    .and_then(|t| {
+                        let top = crate::titles::top_liege(world, t.barony_title);
+                        t.port_tile
+                            .or(Some(t.center))
+                            .and_then(|pt| find_nearby_sea_tile(world, pt))
+                            .map(|sea| (sea, Some(t.id), Some(top)))
+                    })
+            });
+
+        if let Some((spawn_sea, priv_town, priv_realm)) = causal_origin {
             let sid = ShipId(world.ships.len() as u32);
-            let target_sea = pick_random_open_ocean_tile(world).unwrap_or(spawn_sea);
+            let my_wb = ship_water_body(world, spawn_sea);
+            let target_sea =
+                pick_random_open_ocean_tile_in_body(world, my_wb).unwrap_or(spawn_sea);
+            let corsair_crew =
+                compute_bounded_ship_crew(world, ShipKind::CorsairRaider, priv_town);
             world.ships.push(Ship {
                 id: sid,
                 kind: ShipKind::CorsairRaider,
-                owner_town: None,
-                realm_id: None,
+                owner_town: priv_town,
+                realm_id: priv_realm,
                 captain_id: None,
                 tile: spawn_sea,
                 prev_tile: spawn_sea,
                 target_tile: target_sea,
                 path: Vec::new(),
                 hull: 85,
+                crew_count: corsair_crew,
                 cargo_good: None,
                 cargo_amount: 0,
                 target_town: None,
@@ -2576,6 +2747,9 @@ pub fn step_season_maritime(world: &mut SimWorld) {
                 returning: false,
                 active: true,
             });
+            if let Some(pt) = priv_town {
+                assign_ship_captain(world, sid, pt, spawn_sea);
+            }
         }
     }
 
@@ -2679,6 +2853,11 @@ fn maybe_charter_colonial_viceroyalties(world: &mut SimWorld) {
             peak_towns: col_towns.len() as u16,
             peak_tier: v_tier,
             fall_cause: None,
+        rally_cooldown_days: 0,
+        last_law_change_year: 0,
+        threat: 0,
+        herd_strength: 0,
+        vassal_obedience: 75,
         });
 
         for &ctid in &col_towns {
@@ -2718,6 +2897,117 @@ fn maybe_charter_colonial_viceroyalties(world: &mut SimWorld) {
     }
 }
 
+/// Enqueues a ship keel in `owner_town.shipyard_queue` after paying conserved coin & timber up front!
+fn enqueue_ship_build(
+    world: &mut SimWorld,
+    owner_town: TownId,
+    kind: ShipKind,
+    build_seasons: u8,
+    coin_cost: u32,
+    timber_cost: u32,
+) -> bool {
+    let ok = world.town(owner_town).is_some_and(|t| {
+        t.alive
+            && t.has_ocean_access
+            && t.dock_tier > 0
+            && t.treasury >= coin_cost
+            && t.shipyard_queue.len() < 2
+    });
+    if !ok {
+        return false;
+    }
+    let _ = crate::economy::destroy_gold_from_town(world, owner_town, coin_cost);
+    if let Some(t) = world.town_mut(owner_town) {
+        t.stockpiles[GoodKind::Timber as usize] =
+            t.stockpiles[GoodKind::Timber as usize].saturating_sub(timber_cost);
+        t.shipyard_queue.push((kind, build_seasons.max(1)));
+    }
+    true
+}
+
+/// Dispatches a newly launched ship from `owner_town`'s dockyard onto its initial mission!
+fn dispatch_launched_ship(
+    world: &mut SimWorld,
+    sid: ShipId,
+    kind: ShipKind,
+    owner_town: TownId,
+    realm_id: Option<TitleId>,
+    port_sea: (u16, u16),
+) {
+    match kind {
+        ShipKind::ExplorerCaravel => {
+            if let Some(target_sea) = pick_next_unexplored_sea_tile(world, owner_town, port_sea) {
+                if let Some(s) = world.ships.get_mut(sid.index()) {
+                    s.target_tile = target_sea;
+                }
+            }
+        }
+        ShipKind::WarGalley => {
+            let war_target = realm_id.and_then(|r| {
+                world.towns.iter().find_map(|t| {
+                    if !t.alive || !t.has_ocean_access || t.dock_tier == 0 {
+                        return None;
+                    }
+                    let dt = crate::titles::top_liege(world, t.barony_title);
+                    if dt != r && crate::war::are_realms_at_war(world, r, dt) {
+                        t.port_tile
+                            .or(Some(t.center))
+                            .and_then(|pt| find_nearby_sea_tile(world, pt))
+                    } else {
+                        None
+                    }
+                })
+            });
+            let my_wb = ship_water_body(world, port_sea);
+            if let Some(nt) = war_target.or_else(|| pick_random_open_ocean_tile_in_body(world, my_wb)) {
+                if let Some(s) = world.ships.get_mut(sid.index()) {
+                    s.target_tile = nt;
+                }
+            }
+        }
+        ShipKind::TradeCog => {
+            let partner = world.town(owner_town).and_then(|t| {
+                t.known_towns.iter().copied().find(|&other| {
+                    other != owner_town
+                        && world
+                            .town(other)
+                            .is_some_and(|ot| ot.alive && ot.has_ocean_access && ot.dock_tier > 0)
+                })
+            });
+            if let Some(pt) = partner {
+                let dest_sea = world
+                    .town(pt)
+                    .and_then(|t| t.port_tile.or(Some(t.center)))
+                    .and_then(|p| find_nearby_sea_tile(world, p))
+                    .unwrap_or(port_sea);
+                let needed_good = world
+                    .town(pt)
+                    .map(|dt| {
+                        if dt.granary_food < 45 {
+                            GoodKind::Grain
+                        } else if dt.stockpiles[GoodKind::Timber as usize] < 12 {
+                            GoodKind::Timber
+                        } else if dt.stockpiles[GoodKind::Stone as usize] < 10 {
+                            GoodKind::Stone
+                        } else if dt.stockpiles[GoodKind::IronOre as usize] < 6 {
+                            GoodKind::IronOre
+                        } else {
+                            GoodKind::Salt
+                        }
+                    })
+                    .unwrap_or(GoodKind::Salt);
+                if let Some(s) = world.ships.get_mut(sid.index()) {
+                    s.target_town = Some(pt);
+                    s.target_tile = dest_sea;
+                    s.cargo_good = Some(needed_good);
+                    s.cargo_amount = 8;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn commission_ship(
     world: &mut SimWorld,
     kind: ShipKind,
@@ -2727,19 +3017,18 @@ fn commission_ship(
     coin_cost: u32,
     timber_cost: u32,
 ) -> Option<ShipId> {
-    if !crate::topology::is_navigable_by_ship(world, port_sea.0, port_sea.1) {
-        return None;
-    }
-    if !world.topology.water_body_id.is_empty()
-        && !crate::topology::is_ocean_tile(world, port_sea.0, port_sea.1)
-    {
+    if !is_valid_ocean_ship_tile(world, port_sea.0, port_sea.1) {
         return None;
     }
     // Strictly account for every shipyard coin in `world.economy_ledger.total_destroyed_gold`!
-    let _ = crate::economy::destroy_gold_from_town(world, owner_town, coin_cost);
+    if coin_cost > 0 {
+        let _ = crate::economy::destroy_gold_from_town(world, owner_town, coin_cost);
+    }
     if let Some(t) = world.town_mut(owner_town) {
-        t.stockpiles[GoodKind::Timber as usize] =
-            t.stockpiles[GoodKind::Timber as usize].saturating_sub(timber_cost);
+        if timber_cost > 0 {
+            t.stockpiles[GoodKind::Timber as usize] =
+                t.stockpiles[GoodKind::Timber as usize].saturating_sub(timber_cost);
+        }
         match kind {
             ShipKind::TradeCog | ShipKind::TroopTransport => {
                 t.fleet_roster.cogs = t.fleet_roster.cogs.saturating_add(1);
@@ -2755,6 +3044,7 @@ fn commission_ship(
     }
     world.counters.ships_built = world.counters.ships_built.saturating_add(1);
     let id = ShipId(world.ships.len() as u32);
+    let init_crew = compute_bounded_ship_crew(world, kind, Some(owner_town));
     world.ships.push(Ship {
         id,
         kind,
@@ -2766,6 +3056,7 @@ fn commission_ship(
         target_tile: port_sea,
         path: Vec::new(),
         hull: 100,
+        crew_count: init_crew,
         cargo_good: None,
         cargo_amount: 0,
         target_town: None,
@@ -2775,6 +3066,7 @@ fn commission_ship(
         returning: false,
         active: true,
     });
+    assign_ship_captain(world, id, owner_town, port_sea);
     Some(id)
 }
 
@@ -2944,6 +3236,11 @@ pub fn found_settlement_from_expedition(
         peak_towns: 1,
         peak_tier: TitleTier::Barony,
         fall_cause: None,
+        rally_cooldown_days: 0,
+        last_law_change_year: 0,
+        threat: 0,
+        herd_strength: 0,
+        vassal_obedience: 75,
     });
 
     // Spawn starter buildings (Campfire, Dwelling, Granary, AND mandatory Wooden Pier Dock if overseas!).
@@ -3150,6 +3447,30 @@ pub fn found_settlement_from_expedition(
         credit_frozen_until_year: 0,
         colonial_charter_vassal: is_overseas,
         buildings_rev: 0,
+        shipyard_queue: Vec::new(),
+        biome_archetype: crate::types::BiomeArchetype::Floodplain,
+        control: 100,
+        is_exclave: false,
+        active_festival: None,
+        domestic_pride: 20,
+        former_names: Vec::new(),
+        cultural_control_years: BTreeMap::new(),
+        years_under_foreign_culture: 0,
+        years_isolated_from_core: 0,
+        dormant_techs: BTreeSet::new(),
+        tech_exposure: BTreeMap::new(),
+        literacy_pct: 5,
+        openness_score: 50,
+        guild_import_bounty: None,
+        secret_followers: BTreeMap::new(),
+        wild_food_base: 10,
+        sustainable_food_ema: 24,
+        consecutive_starve_seasons: 0,
+        crowding_bp: 5000,
+        last_unrest_breakdown: Vec::new(),
+        pacification_dread: 0,
+        rebel_organization: 0,
+        rebel_war_chest: 0,
     });
 
     // Properly account for starter treasury via `economy::mint_gold_to_town` (`compute_world_gold_totals` parity!).

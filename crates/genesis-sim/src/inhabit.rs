@@ -5,7 +5,7 @@
 //! Owned in Wave 2B by `sim-war-mystic`.
 
 use crate::id::{
-    CampId, CultureId, HookId, LoanId, OrderId, PersonId, PropertyId, SchemeId, SecretId, ShipId,
+    CampId, CultureId, HookId, LoanId, OrderId, PersonId, PropertyId, SchemeId, ShipId,
     TitleId, TownId,
 };
 use crate::types::{
@@ -15,7 +15,7 @@ use crate::types::{
     FieldMissionKind, FoundingOrigin, GovernmentForm, HeirCandidate, HolyOrder, HookStrength,
     InhabitGateAction, InteractionKind, InteractionOption, LandlessCamp, LifePathKind,
     LifePathProgress, ObligationLevel, OpinionModifier, OrderKind, OutcastKind, PactKind,
-    PlayerCommand, RelationshipKind, RoleBarKind, SchemeKind, Secret, SecretKind, Ship, ShipKind,
+    PlayerCommand, RelationshipKind, RoleBarKind, SchemeKind, SecretKind, Ship, ShipKind,
     SignatureOrderKind, SocialRole, SuccessionHandoff, SuccessionLaw, TechId, TerrainKind, Title,
     TitleTier, TownTask, Trait, WarDirective, WarOutcome, WayOfLife,
     CULTURE_HYBRID_MIN_ACCEPTANCE, LIFE_PATH_TOTAL_STEPS, MIN_TOWN_SPACING,
@@ -84,22 +84,42 @@ fn maybe_fire_role_dilemma(world: &mut SimWorld, pid: PersonId) {
         }
         _ => return,
     });
-    let kind_key = match path_theme {
-        LifePathKind::CraftAndMerchant => "role_merchant_guild",
-        LifePathKind::SwordAndAdventurer => "role_sword_contract",
-        LifePathKind::Shadow => "role_shadow_auction",
-        LifePathKind::Faith => "role_faith_trial",
+    let keys: [&str; 3] = match path_theme {
+        LifePathKind::CraftAndMerchant => [
+            "role_merchant_guild",
+            "role_merchant_smuggler",
+            "role_merchant_apprentice",
+        ],
+        LifePathKind::SwordAndAdventurer => [
+            "role_sword_contract",
+            "role_sword_tourney",
+            "role_sword_bounty",
+        ],
+        LifePathKind::Shadow => [
+            "role_shadow_auction",
+            "role_shadow_doubleagent",
+            "role_shadow_poison",
+        ],
+        LifePathKind::Faith => [
+            "role_faith_trial",
+            "role_faith_relic",
+            "role_faith_schism",
+        ],
     };
-    if !can_fire_ambient_card(world, kind_key) {
+    let start_idx = (world.clock.year as usize + pid.0 as usize) % 3;
+    let chosen_key = (0..3)
+        .map(|off| keys[(start_idx + off) % 3])
+        .find(|&k| can_fire_ambient_card(world, k));
+    let Some(kind_key) = chosen_key else {
         return;
-    }
+    };
     let tname = world
         .town(home_town)
         .map(|t| t.name.clone())
         .unwrap_or_else(|| "the town".to_string());
 
-    let (title, body, choices) = match path_theme {
-        LifePathKind::CraftAndMerchant => (
+    let (title, body, choices) = match kind_key {
+        "role_merchant_guild" => (
             "Guild Price-Fixing Vote",
             format!(
                 "Senior merchants in {} propose locking stall prices high through the coming season. Your vote could tip the guild hall.",
@@ -128,7 +148,65 @@ fn maybe_fire_role_dilemma(world: &mut SimWorld, pid: PersonId) {
                 },
             ],
         ),
-        LifePathKind::SwordAndAdventurer => (
+        "role_merchant_smuggler" => (
+            "Contraband Cargo at the Gate",
+            format!(
+                "A river barge moored outside {} offers untaxed silk and spices at half toll if you shelter the crates until dawn.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "fence_goods".to_string(),
+                    label: "Buy the untaxed cargo (+35g, +2 Intrigue)".to_string(),
+                    description: "Turn a brisk clandestine profit while avoiding customs.".to_string(),
+                    trait_tag: Some(Trait::Deceitful),
+                    stress_delta: if traits.contains(&Trait::Honest) { 16 } else if traits.contains(&Trait::Deceitful) { -10 } else { 0 },
+                    stress_trait_label: if traits.contains(&Trait::Honest) { Some("Honest".to_string()) } else if traits.contains(&Trait::Deceitful) { Some("Deceitful".to_string()) } else { None },
+                    gold_delta: 35,
+                    effect_key: "role_skill:intrigue:2".to_string(),
+                },
+                DilemmaChoice {
+                    id: "report_customs".to_string(),
+                    label: "Alert the harbour customs (+20 Prestige, +2 Trading)".to_string(),
+                    description: "Earn a clean charter reputation among honest guildmasters.".to_string(),
+                    trait_tag: Some(Trait::Honest),
+                    stress_delta: if traits.contains(&Trait::Greedy) { 12 } else { -8 },
+                    stress_trait_label: if traits.contains(&Trait::Greedy) { Some("Greedy".to_string()) } else { None },
+                    gold_delta: 10,
+                    effect_key: "role_skill:trading:2".to_string(),
+                },
+            ],
+        ),
+        "role_merchant_apprentice" => (
+            "Masterwork Commission Dispute",
+            format!(
+                "A rival workshop in {} claims your journeymen copied their hallmark stamp on a batch of trade wares.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "public_trial".to_string(),
+                    label: "Demonstrate superior craft publicly (+3 Crafting, +15 Prestige)".to_string(),
+                    description: "Let the guild elders judge the workmanship in open hall.".to_string(),
+                    trait_tag: Some(Trait::Diligent),
+                    stress_delta: if traits.contains(&Trait::Lazy) { 14 } else if traits.contains(&Trait::Diligent) { -10 } else { 0 },
+                    stress_trait_label: if traits.contains(&Trait::Lazy) { Some("Lazy".to_string()) } else if traits.contains(&Trait::Diligent) { Some("Diligent".to_string()) } else { None },
+                    gold_delta: 15,
+                    effect_key: "role_skill:crafting:3".to_string(),
+                },
+                DilemmaChoice {
+                    id: "settle_quietly".to_string(),
+                    label: "Pay a small settlement (-15g, -10 Stress)".to_string(),
+                    description: "Preserve goodwill and keep the workshops humming smoothly.".to_string(),
+                    trait_tag: Some(Trait::Patient),
+                    stress_delta: -10,
+                    stress_trait_label: None,
+                    gold_delta: -15,
+                    effect_key: "role_prestige:10".to_string(),
+                },
+            ],
+        ),
+        "role_sword_contract" => (
             "Caravan Escort Contract",
             format!(
                 "A wealthy factor departing {} seeks seasoned blades to guard a silver wagon through bandit country.",
@@ -157,7 +235,65 @@ fn maybe_fire_role_dilemma(world: &mut SimWorld, pid: PersonId) {
                 },
             ],
         ),
-        LifePathKind::Shadow => (
+        "role_sword_tourney" => (
+            "Challenger at the Lists",
+            format!(
+                "A boastful wandering knight in {} throws down a gauntlet before the crowd, wagering a purse of silver.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "accept_lists".to_string(),
+                    label: "Cross blades in the lists (+3 Combat, +25 Prestige)".to_string(),
+                    description: "Test your steel before cheering townsfolk (+20g purse).".to_string(),
+                    trait_tag: Some(Trait::Brave),
+                    stress_delta: if traits.contains(&Trait::Cautious) { 15 } else if traits.contains(&Trait::Brave) { -12 } else { 0 },
+                    stress_trait_label: if traits.contains(&Trait::Cautious) { Some("Cautious".to_string()) } else if traits.contains(&Trait::Brave) { Some("Brave".to_string()) } else { None },
+                    gold_delta: 20,
+                    effect_key: "role_skill:combat:3".to_string(),
+                },
+                DilemmaChoice {
+                    id: "share_cup".to_string(),
+                    label: "Turn rivalry into camaraderie (-10g, +2 Leadership)".to_string(),
+                    description: "Buy a round at the tavern and trade tactical lore.".to_string(),
+                    trait_tag: Some(Trait::Gregarious),
+                    stress_delta: -12,
+                    stress_trait_label: None,
+                    gold_delta: -10,
+                    effect_key: "role_skill:leadership:2".to_string(),
+                },
+            ],
+        ),
+        "role_sword_bounty" => (
+            "Wilderness Outlaw Trail",
+            format!(
+                "Scouts outside {} have found fresh campfire tracks belonging to highwaymen preying on local farmers.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "hunt_bandits".to_string(),
+                    label: "Track and scatter the brigands (+30g, +3 Exploration)".to_string(),
+                    description: "Claim the local bounty and secure the roads.".to_string(),
+                    trait_tag: Some(Trait::Brave),
+                    stress_delta: if traits.contains(&Trait::Cautious) { 14 } else { -8 },
+                    stress_trait_label: if traits.contains(&Trait::Cautious) { Some("Cautious".to_string()) } else { None },
+                    gold_delta: 30,
+                    effect_key: "role_skill:exploration:3".to_string(),
+                },
+                DilemmaChoice {
+                    id: "parley_outlaws".to_string(),
+                    label: "Offer amnesty to recruit them (+25 Prestige, +2 Leadership)".to_string(),
+                    description: "Turn desperate men into disciplined scouts.".to_string(),
+                    trait_tag: Some(Trait::Compassionate),
+                    stress_delta: -6,
+                    stress_trait_label: None,
+                    gold_delta: 0,
+                    effect_key: "role_skill:leadership:2".to_string(),
+                },
+            ],
+        ),
+        "role_shadow_auction" => (
             "Secret-Brokering Auction",
             format!(
                 "A hooded courier in {} offers you a sealed ledger implicating a prominent local household.",
@@ -186,7 +322,65 @@ fn maybe_fire_role_dilemma(world: &mut SimWorld, pid: PersonId) {
                 },
             ],
         ),
-        LifePathKind::Faith => (
+        "role_shadow_doubleagent" => (
+            "Whispered Double-Agent Offer",
+            format!(
+                "A disgruntled clerk inside {}'s hall offers to copy sealed correspondence in exchange for protection.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "pay_informant".to_string(),
+                    label: "Fund the informant network (-15g, +4 Intrigue)".to_string(),
+                    description: "Expand your eyes and ears across the court.".to_string(),
+                    trait_tag: Some(Trait::Deceitful),
+                    stress_delta: if traits.contains(&Trait::Honest) { 14 } else { -8 },
+                    stress_trait_label: if traits.contains(&Trait::Honest) { Some("Honest".to_string()) } else { None },
+                    gold_delta: -15,
+                    effect_key: "role_skill:intrigue:4".to_string(),
+                },
+                DilemmaChoice {
+                    id: "turn_them_in".to_string(),
+                    label: "Expose the mole to earn favour (+25 Prestige, +2 Diplomacy)".to_string(),
+                    description: "Win trust at court by unveiling a petty leak.".to_string(),
+                    trait_tag: Some(Trait::Just),
+                    stress_delta: -6,
+                    stress_trait_label: None,
+                    gold_delta: 10,
+                    effect_key: "role_skill:diplomacy:2".to_string(),
+                },
+            ],
+        ),
+        "role_shadow_poison" => (
+            "Apothecary's Nightshade Vial",
+            format!(
+                "An exiled herbalist in {} quietly offers to teach you rare antidotes — or darker tinctures.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "study_poisons".to_string(),
+                    label: "Learn court poisons (-10g, +3 Intrigue)".to_string(),
+                    description: "Master subtle tinctures and counter-measures.".to_string(),
+                    trait_tag: Some(Trait::Deceitful),
+                    stress_delta: if traits.contains(&Trait::Compassionate) { 16 } else { -6 },
+                    stress_trait_label: if traits.contains(&Trait::Compassionate) { Some("Compassionate".to_string()) } else { None },
+                    gold_delta: -10,
+                    effect_key: "role_skill:intrigue:3".to_string(),
+                },
+                DilemmaChoice {
+                    id: "study_antidotes".to_string(),
+                    label: "Study remedies and lore (+3 Scholarship, -10 Stress)".to_string(),
+                    description: "Guard yourself and your kin against court treachery.".to_string(),
+                    trait_tag: Some(Trait::Patient),
+                    stress_delta: -10,
+                    stress_trait_label: None,
+                    gold_delta: 0,
+                    effect_key: "role_skill:scholarship:3".to_string(),
+                },
+            ],
+        ),
+        "role_faith_trial" => (
             "Heresy & Alms Hearing",
             format!(
                 "An outspoken dissenter in {} has stirred the congregation. The local clergy look to you for counsel.",
@@ -212,6 +406,64 @@ fn maybe_fire_role_dilemma(world: &mut SimWorld, pid: PersonId) {
                     stress_trait_label: None,
                     gold_delta: 0,
                     effect_key: "role_skill:scholarship:3".to_string(),
+                },
+            ],
+        ),
+        "role_faith_relic" => (
+            "Questionable Pilgrim Relic",
+            format!(
+                "A travelling peddler in {} claims to possess a saint's splintered staff and begs the temple to enshrine it.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "verify_scripture".to_string(),
+                    label: "Examine its provenance with scholars (+3 Scholarship, +5 Favour)".to_string(),
+                    description: "Protect the faithful from fraud while honouring true devotion.".to_string(),
+                    trait_tag: Some(Trait::Honest),
+                    stress_delta: -8,
+                    stress_trait_label: None,
+                    gold_delta: 0,
+                    effect_key: "role_favour:5".to_string(),
+                },
+                DilemmaChoice {
+                    id: "enshrine_fest".to_string(),
+                    label: "Host a blessing vigil (+25 Prestige, +2 Diplomacy)".to_string(),
+                    description: "Unite the town in hopeful procession.".to_string(),
+                    trait_tag: Some(Trait::Gregarious),
+                    stress_delta: -10,
+                    stress_trait_label: None,
+                    gold_delta: -10,
+                    effect_key: "role_skill:diplomacy:2".to_string(),
+                },
+            ],
+        ),
+        _ => (
+            "Monastic Charity & Tithe Dispute",
+            format!(
+                "Poor families in {} struggle after a lean harvest while the temple roof leaks before winter.",
+                tname
+            ),
+            vec![
+                DilemmaChoice {
+                    id: "feed_poor".to_string(),
+                    label: "Open the alms chest for the hungry (-15g, +8 Favour)".to_string(),
+                    description: "Ease suffering and earn deep gratitude across the parish.".to_string(),
+                    trait_tag: Some(Trait::Generous),
+                    stress_delta: if traits.contains(&Trait::Greedy) { 15 } else { -12 },
+                    stress_trait_label: if traits.contains(&Trait::Greedy) { Some("Greedy".to_string()) } else { None },
+                    gold_delta: -15,
+                    effect_key: "role_favour:8".to_string(),
+                },
+                DilemmaChoice {
+                    id: "restore_sanctuary".to_string(),
+                    label: "Organize volunteers to repair the sanctuary (+20 Prestige)".to_string(),
+                    description: "Lead the parish in shared labour and solemn prayer.".to_string(),
+                    trait_tag: Some(Trait::Diligent),
+                    stress_delta: -6,
+                    stress_trait_label: None,
+                    gold_delta: 0,
+                    effect_key: "role_prestige:20".to_string(),
                 },
             ],
         ),
@@ -986,6 +1238,76 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
                 rules.mysticism.label()
             ))
         }
+        PlayerCommand::GodToolBlessTown { town_id } => {
+            if !world.rules.god_tools_enabled {
+                return CommandResult::err("Hands of Fate God Tools are disabled.");
+            }
+            if let Some(t) = world.town_mut(town_id) {
+                t.granary_food = t.granary_food.saturating_add(40);
+                t.unrest = t.unrest.saturating_sub(20);
+                t.domestic_pride = t.domestic_pride.saturating_add(15).min(100);
+                return CommandResult::ok("Blessed town with abundance and calm.");
+            }
+            CommandResult::err("Town not found.")
+        }
+        PlayerCommand::GodToolTriggerDrought { town_id } => {
+            if !world.rules.god_tools_enabled {
+                return CommandResult::err("Hands of Fate God Tools are disabled.");
+            }
+            let season_weather = match world.clock.season {
+                crate::types::Season::Summer | crate::types::Season::Autumn => {
+                    crate::types::WeatherKind::DroughtHeat
+                }
+                _ => crate::types::WeatherKind::Clear,
+            };
+            if let Some(t) = world.town_mut(town_id) {
+                t.granary_food = t.granary_food.saturating_sub(25);
+                t.weather = season_weather;
+                return CommandResult::ok("Triggered a drought over the town.");
+            }
+            CommandResult::err("Town not found.")
+        }
+        PlayerCommand::GodToolInspireProphet { town_id } => {
+            if !world.rules.god_tools_enabled {
+                return CommandResult::err("Hands of Fate God Tools are disabled.");
+            }
+            crate::culture_faith::step_year_culture_faith(world);
+            if world.town(town_id).is_some() {
+                return CommandResult::ok("Inspired prophetic fervor in the town.");
+            }
+            CommandResult::err("Town not found.")
+        }
+        PlayerCommand::GodToolSparkBorderFeud { town_a, town_b } => {
+            if !world.rules.god_tools_enabled {
+                return CommandResult::err("Hands of Fate God Tools are disabled.");
+            }
+            if let (Some(ta), Some(tb)) = (world.town(town_a), world.town(town_b)) {
+                let ra = ta.barony_title;
+                let rb = tb.barony_title;
+                if let (Some(ha), Some(hb)) = (
+                    world.title(ra).and_then(|t| t.holder),
+                    world.title(rb).and_then(|t| t.holder),
+                ) {
+                    crate::people::add_opinion_modifier(
+                        world,
+                        ha,
+                        hb,
+                        "Border Feud".to_string(),
+                        -35,
+                        Some(world.clock.year + 10),
+                    );
+                    return CommandResult::ok("Sparked a bitter border feud.");
+                }
+            }
+            CommandResult::err("Could not spark feud.")
+        }
+        PlayerCommand::GodToolTriggerShock { card } => {
+            if !world.rules.god_tools_enabled {
+                return CommandResult::err("Hands of Fate God Tools are disabled.");
+            }
+            crate::director::trigger_shock(world, card);
+            CommandResult::ok(format!("Triggered world shock: {}.", card.label()))
+        }
         PlayerCommand::WalkToTile { x, y } => handle_walk_to_tile(world, x, y),
         PlayerCommand::SetAutoSlow { enabled, filter } => {
             world.auto_slow_enabled = enabled;
@@ -1164,60 +1486,17 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
             };
             let my_top = crate::titles::top_liege(world, my_title);
             let target_top = crate::titles::top_liege(world, target_realm);
-            if my_top == target_top {
-                return CommandResult::err("Cannot send a foreign envoy to your own realm.");
-            }
-            if crate::war::are_realms_at_war(world, my_top, target_top) {
-                return CommandResult::err("Cannot sign diplomatic pacts while at war.");
-            }
-            let my_cap = world.title(my_top).and_then(|t| t.capital_town.or(t.town_id));
-            let tgt_cap = world
-                .title(target_top)
-                .and_then(|t| t.capital_town.or(t.town_id));
-            if let (Some(ac), Some(dc)) = (my_cap, tgt_cap) {
-                if !crate::diplomacy::can_towns_interact(world, ac, dc, true, false) {
-                    return CommandResult::err("Target realm is not yet known or reachable.");
-                }
-                if let Err(e) = crate::diplomacy::form_pact(world, my_top, target_top, pact_kind) {
-                    return CommandResult::err(e);
-                }
-                // Dispatch a visible DiplomaticEnvoy walker from capital to target capital!
-                if let Some(dest_tile) = world.town(dc).map(|t| t.center) {
-                    let envoy = world
-                        .title(my_top)
-                        .and_then(|t| t.council.chancellor)
-                        .filter(|&cid| {
-                            world.person(cid).is_some_and(|p| {
-                                p.alive && matches!(p.activity, ActivityMode::InTown { .. })
-                            })
-                        })
-                        .or_else(|| {
-                            world.town(ac).and_then(|tw| {
-                                tw.residents.iter().copied().find(|&rid| {
-                                    rid != pid
-                                        && !crate::titles::is_sitting_ruler(world, rid)
-                                        && world.person(rid).is_some_and(|p| {
-                                            p.alive
-                                                && p.age >= 16
-                                                && matches!(p.activity, ActivityMode::InTown { .. })
-                                        })
-                                })
-                            })
-                        });
-                    if let Some(eid) = envoy {
-                        let _ = crate::travel::start_field_mission(
-                            world,
-                            eid,
-                            FieldMissionKind::DiplomaticEnvoy,
-                            ac,
-                            dest_tile,
-                            Some(pid),
-                        );
-                    }
-                }
-                CommandResult::ok("Envoy dispatched on foot and diplomatic pact sealed.")
-            } else {
-                CommandResult::err("Target realm has no capital town.")
+            match crate::diplomacy::dispatch_pact_envoy(world, my_top, target_top, pact_kind) {
+                Ok(Some(eid)) => CommandResult::ok(format!(
+                    "Dispatched {} on foot carrying a {} proposal (sealed on arrival).",
+                    world.full_name(eid),
+                    pact_kind.label()
+                )),
+                Ok(None) => CommandResult::ok(format!(
+                    "Overseas {} proposal accepted and sealed!",
+                    pact_kind.label()
+                )),
+                Err(e) => CommandResult::err(e),
             }
         }
         PlayerCommand::SetRealmLaws {
@@ -1231,30 +1510,130 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
             let Some(pid) = require_adult_inhabited(world) else {
                 return CommandResult::err("Too young (under 16) or not inhabiting a ruler.");
             };
-            let owns = world
+            let Some(prev) = world
                 .title(realm_id)
-                .is_some_and(|t| t.dissolved_year.is_none() && t.holder == Some(pid));
-            if !owns {
+                .filter(|t| t.dissolved_year.is_none() && t.holder == Some(pid))
+                .map(|t| {
+                    (
+                        t.last_law_change_year,
+                        t.tax_law,
+                        t.levy_law,
+                        t.crown_authority,
+                        t.succession_law,
+                        t.religious_policy_zealous,
+                    )
+                })
+            else {
                 return CommandResult::err("You do not hold that realm title.");
+            };
+            let year_now = world.clock.year;
+            if prev.0 > 0 && year_now < prev.0.saturating_add(5) {
+                return CommandResult::err(format!(
+                    "Realm laws are on a 5-year cooldown (next change available in Year {}).",
+                    prev.0.saturating_add(5)
+                ));
             }
+            let mut harshness_delta: i32 = 0;
+            let mut changed = false;
+            let rank_ob = |o: ObligationLevel| -> i32 {
+                match o {
+                    ObligationLevel::Low => 0,
+                    ObligationLevel::Normal => 1,
+                    ObligationLevel::High => 2,
+                }
+            };
+            let rank_auth = |a: AuthorityLevel| -> i32 {
+                match a {
+                    AuthorityLevel::Low => 0,
+                    AuthorityLevel::Medium => 1,
+                    AuthorityLevel::High => 2,
+                }
+            };
             if let Some(t) = world.title_mut(realm_id) {
                 if let Some(tx) = tax {
-                    t.tax_law = tx;
+                    if tx != prev.1 {
+                        harshness_delta += rank_ob(tx) - rank_ob(prev.1);
+                        t.tax_law = tx;
+                        changed = true;
+                    }
                 }
                 if let Some(lv) = levy {
-                    t.levy_law = lv;
+                    if lv != prev.2 {
+                        harshness_delta += rank_ob(lv) - rank_ob(prev.2);
+                        t.levy_law = lv;
+                        changed = true;
+                    }
                 }
                 if let Some(au) = authority {
-                    t.crown_authority = au;
+                    if au != prev.3 {
+                        harshness_delta += rank_auth(au) - rank_auth(prev.3);
+                        t.crown_authority = au;
+                        changed = true;
+                    }
                 }
                 if let Some(su) = succession {
-                    t.succession_law = su;
+                    if su != prev.4 {
+                        t.succession_law = su;
+                        t.legitimacy = t.legitimacy.saturating_sub(5);
+                        changed = true;
+                    }
                 }
                 if let Some(zp) = zealous_policy {
-                    t.religious_policy_zealous = zp;
+                    if zp != prev.5 {
+                        t.religious_policy_zealous = zp;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    t.last_law_change_year = year_now;
                 }
             }
-            CommandResult::ok("Updated realm laws.")
+            if !changed {
+                return CommandResult::ok("No realm laws were changed.");
+            }
+            // Estate reactions: vassal nobility opinion + town commons unrest + clergy fervor!
+            let top = crate::titles::top_liege(world, realm_id);
+            let vassals = crate::titles::realm_vassal_titles(world, top);
+            let mut seen_v = BTreeSet::new();
+            let expires = Some(year_now + 10);
+            for vt in vassals {
+                if let Some(vh) = world.title(vt).and_then(|t| t.holder) {
+                    if vh != pid && seen_v.insert(vh) {
+                        if harshness_delta > 0 {
+                            push_opinion(world, vh, pid, "Harsh Realm Law", -12 * harshness_delta.min(2) as i16, expires);
+                        } else if harshness_delta < 0 {
+                            push_opinion(world, vh, pid, "Generous Realm Law", 10, expires);
+                        }
+                        if succession.is_some_and(|su| su != prev.4) {
+                            push_opinion(world, vh, pid, "Changed Succession Law", -10, expires);
+                        }
+                    }
+                }
+            }
+            let r_towns = crate::titles::realm_towns(world, top);
+            for tid in r_towns {
+                if let Some(tw) = world.town_mut(tid) {
+                    if harshness_delta > 0 {
+                        tw.unrest = tw.unrest.saturating_add((harshness_delta * 6).min(15) as u8).min(100);
+                    } else if harshness_delta < 0 {
+                        tw.unrest = tw.unrest.saturating_sub(6);
+                    }
+                }
+            }
+            if let Some(zp) = zealous_policy {
+                if zp != prev.5 {
+                    if let Some(fid) = world.person(pid).and_then(|p| p.faith_id) {
+                        if let Some(f) = world.faiths.get_mut(fid.index()) {
+                            if zp {
+                                f.fervor = f.fervor.saturating_add(4).min(100);
+                            } else {
+                                f.fervor = f.fervor.saturating_sub(3);
+                            }
+                        }
+                    }
+                }
+            }
+            CommandResult::ok("Enacted realm laws (5-year cooldown started; estates reacted).")
         }
         PlayerCommand::SetWarDirective {
             realm_id,
@@ -1335,13 +1714,11 @@ pub fn execute_command(world: &mut SimWorld, cmd: PlayerCommand) -> CommandResul
                 return CommandResult::err("Lender town lacks funds.");
             }
             let moved = crate::economy::transfer_town_gold(world, lender_town, borrower_town, principal);
-            if moved == 0 {
-                if let Some(l) = world.town_mut(lender_town) {
-                    l.treasury = l.treasury.saturating_sub(principal);
+            if moved < principal {
+                if moved > 0 {
+                    let _ = crate::economy::transfer_town_gold(world, borrower_town, lender_town, moved);
                 }
-                if let Some(b) = world.town_mut(borrower_town) {
-                    b.treasury = b.treasury.saturating_add(principal);
-                }
+                return CommandResult::err("Failed to transfer loan funds between treasuries.");
             }
             let id = LoanId(world.loans.len() as u32);
             let due = principal + (principal * 20) / 100;
@@ -1802,15 +2179,20 @@ fn handle_buy_or_commission_property(
             return CommandResult::err(format!("Buying this property requires {}g (have {}g).", price, wealth));
         }
         if let Some(prev) = prop.owner_id {
+            let moved = crate::economy::transfer_person_person_gold(world, pid, prev, price);
+            if moved < price {
+                if moved > 0 {
+                    let _ = crate::economy::transfer_person_person_gold(world, prev, pid, moved);
+                }
+                return CommandResult::err("Unable to transfer purchase gold to property owner.");
+            }
             if let Some(p) = world.person_mut(pid) {
-                p.wealth = p.wealth.saturating_sub(price);
                 if !p.owned_properties.contains(&prop_id) {
                     p.owned_properties.push(prop_id);
                 }
                 p.prestige += 15;
             }
             if let Some(pp) = world.person_mut(prev) {
-                pp.wealth = pp.wealth.saturating_add(price);
                 pp.owned_properties.retain(|&id| id != prop_id);
             }
         } else {
@@ -1933,6 +2315,7 @@ fn handle_buy_personal_trade_ship(world: &mut SimWorld, town_id: TownId) -> Comm
         target_tile: sea_tile,
         path: Vec::new(),
         hull: 100,
+            crew_count: 0,
         cargo_good: None,
         cargo_amount: 0,
         target_town: None,
@@ -2066,6 +2449,8 @@ fn handle_found_adventurer_or_merc_band(world: &mut SimWorld, kind: CampKind) ->
                     returning_home: false,
                     path: Vec::new(),
                     discovered_towns: Vec::new(),
+        pending_proposal: None,
+        target_realm: None,
                 },
             };
         }
@@ -2077,12 +2462,17 @@ fn handle_found_adventurer_or_merc_band(world: &mut SimWorld, kind: CampKind) ->
             }
         }
     }
-    // Conserve 100% of gold: 30g into camp treasury, remaining 10g to home town outfitters!
+    // Conserve 100% of gold: 30g into camp treasury, remaining 10g to home town outfitters (or destroyed sink)!
     let camp_seed = 30u32.min(cost);
     let outfitter_fee = cost.saturating_sub(camp_seed);
     if outfitter_fee > 0 {
         if let Some(tw) = world.town_mut(home) {
             tw.treasury = tw.treasury.saturating_add(outfitter_fee);
+        } else {
+            world.economy_ledger.total_destroyed_gold = world
+                .economy_ledger
+                .total_destroyed_gold
+                .saturating_add(outfitter_fee as u64);
         }
     }
     let band_name = format!("{}'s Company", world.full_name(pid));
@@ -2395,6 +2785,7 @@ fn handle_found_inland_colony(
             target_tile: goal_sea,
             path: Vec::new(),
             hull: 100,
+            crew_count: 0,
             cargo_good: None,
             cargo_amount: 0,
             target_town: None,
@@ -2509,14 +2900,18 @@ fn handle_signature_realm_order(
                 .saturating_add(spent as u64);
         }
     };
-    let deduct_cost_raw = |w: &mut SimWorld, amt: u32| {
+    let deduct_cost_raw = |w: &mut SimWorld, amt: u32| -> u32 {
         if w.town(cap).is_some_and(|t| t.treasury >= amt) {
             if let Some(tw) = w.town_mut(cap) {
-                tw.treasury = tw.treasury.saturating_sub(amt);
+                tw.treasury -= amt;
+                return amt;
             }
         } else if let Some(p) = w.person_mut(pid) {
-            p.wealth = p.wealth.saturating_sub(amt);
+            let actual = amt.min(p.wealth);
+            p.wealth -= actual;
+            return actual;
         }
+        0
     };
     let stamp_cd = |w: &mut SimWorld| {
         if let Some(p) = w.person_mut(pid) {
@@ -2550,10 +2945,10 @@ fn handle_signature_realm_order(
                 })
                 .unwrap_or_default();
             // Conserve gold: distribute patronage directly to senators/voters (any remainder to sink)!
-            deduct_cost_raw(world, cost);
-            let mut rem = cost;
-            if !voters.is_empty() {
-                let per = (cost / voters.len() as u32).max(1);
+            let paid = deduct_cost_raw(world, cost);
+            let mut rem = paid;
+            if !voters.is_empty() && paid > 0 {
+                let per = (paid / voters.len() as u32).max(1);
                 for &v in &voters {
                     let give = per.min(rem);
                     if give == 0 {
@@ -2568,6 +2963,11 @@ fn handle_signature_realm_order(
             if rem > 0 {
                 if let Some(tw) = world.town_mut(cap) {
                     tw.treasury = tw.treasury.saturating_add(rem);
+                } else {
+                    world.economy_ledger.total_destroyed_gold = world
+                        .economy_ledger
+                        .total_destroyed_gold
+                        .saturating_add(rem as u64);
                 }
             }
             stamp_cd(world);
@@ -2599,9 +2999,14 @@ fn handle_signature_realm_order(
                 a.landmass_id != 0 && a.landmass_id == b.landmass_id
             });
             // Conserve gold: transfer charter endowment to the partner town's treasury!
-            deduct_cost_raw(world, cost);
+            let paid = deduct_cost_raw(world, cost);
             if let Some(tw) = world.town_mut(dest) {
-                tw.treasury = tw.treasury.saturating_add(cost);
+                tw.treasury = tw.treasury.saturating_add(paid);
+            } else if paid > 0 {
+                world.economy_ledger.total_destroyed_gold = world
+                    .economy_ledger
+                    .total_destroyed_gold
+                    .saturating_add(paid as u64);
             }
             stamp_cd(world);
             if let Some(dest_realm) = crate::titles::town_top_realm(world, dest) {
@@ -2651,6 +3056,7 @@ fn handle_signature_realm_order(
                 target_tile,
                 path: Vec::new(),
                 hull: 100,
+            crew_count: 0,
                 cargo_good: None,
                 cargo_amount: 0,
                 target_town,
@@ -2696,9 +3102,9 @@ fn handle_signature_realm_order(
                 return CommandResult::err("Not enough free in-town fighters in capital to form a raiding band.");
             }
             // Conserve gold: 30g into raiding camp treasury, remaining 20g recorded cleanly as outfitting sink!
-            deduct_cost_raw(world, cost);
-            let camp_seed = 30u32.min(cost);
-            let sink = cost.saturating_sub(camp_seed);
+            let paid = deduct_cost_raw(world, cost);
+            let camp_seed = 30u32.min(paid);
+            let sink = paid.saturating_sub(camp_seed);
             if sink > 0 {
                 world.economy_ledger.total_destroyed_gold = world
                     .economy_ledger
@@ -2733,6 +3139,8 @@ fn handle_signature_realm_order(
                             returning_home: false,
                             path: raid_path.clone(),
                             discovered_towns: Vec::new(),
+        pending_proposal: None,
+        target_realm: None,
                         },
                     };
                 }
@@ -2841,12 +3249,12 @@ fn handle_signature_realm_order(
                 return CommandResult::err("Unable to dispatch missionary voyage right now.");
             }
             // Conserve gold: missionary stipend goes to the dispatched missionary (15g) + church/sink (rest)!
-            deduct_cost_raw(world, cost);
-            let stipend = 15u32.min(cost);
+            let paid = deduct_cost_raw(world, cost);
+            let stipend = 15u32.min(paid);
             if let Some(mp) = world.person_mut(mid) {
                 mp.wealth = mp.wealth.saturating_add(stipend);
             }
-            let rem = cost.saturating_sub(stipend);
+            let rem = paid.saturating_sub(stipend);
             if rem > 0 {
                 if let Some(fid) = world.person(pid).and_then(|p| p.faith_id) {
                     *world.economy_ledger.faith_treasuries.entry(fid).or_insert(0) += rem;
@@ -3053,14 +3461,56 @@ fn handle_execute_interaction(
 
     // Validate action-specific preconditions & cooldowns BEFORE spending Hook, Gold, or Stress!
     let today = world.clock.total_days;
+    let check_cd = |key: &str, msg: &str| -> Result<(), CommandResult> {
+        if world
+            .person(actor)
+            .and_then(|p| p.cooldowns.get(key).copied())
+            .is_some_and(|exp| today < exp)
+        {
+            Err(CommandResult::err(msg))
+        } else {
+            Ok(())
+        }
+    };
     match kind {
+        InteractionKind::Sway => {
+            if let Err(r) = check_cd("sway", "You already swayed someone this season (1-season cooldown).") {
+                return r;
+            }
+        }
+        InteractionKind::GiftGold => {
+            if let Err(r) = check_cd("gift_gold", "You already sent a personal gift this season (1-season cooldown).") {
+                return r;
+            }
+        }
+        InteractionKind::InviteToFeast => {
+            if let Err(r) = check_cd("invite_feast", "You recently hosted a feast (2-season cooldown).") {
+                return r;
+            }
+        }
+        InteractionKind::PrySecret => {
+            if let Err(r) = check_cd("pry_secret", "You already pried for secrets this season (1-season cooldown).") {
+                return r;
+            }
+        }
+        InteractionKind::ChallengeDuel => {
+            if let Err(r) = check_cd("challenge_duel", "You recently fought an honour duel (2-season cooldown).") {
+                return r;
+            }
+        }
+        InteractionKind::InsultDenounce => {
+            if let Err(r) = check_cd("insult_denounce", "You already issued a public denunciation this season (1-season cooldown).") {
+                return r;
+            }
+        }
+        InteractionKind::AskToApprentice => {
+            if target_craft_and_workshop(world, target).is_none() {
+                return CommandResult::err("Target is not a craftsperson or workshop owner.");
+            }
+        }
         InteractionKind::TradeGoods => {
-            if world
-                .person(actor)
-                .and_then(|p| p.cooldowns.get("trade_goods").copied())
-                .is_some_and(|exp| today < exp)
-            {
-                return CommandResult::err("You already completed a local trade deal this season.");
+            if let Err(r) = check_cd("trade_goods", "You already completed a local trade deal this season.") {
+                return r;
             }
         }
         InteractionKind::ModifyFeudalContract => {
@@ -3281,6 +3731,9 @@ fn handle_execute_interaction(
 
     match kind {
         InteractionKind::Sway => {
+            if let Some(a) = world.person_mut(actor) {
+                a.cooldowns.insert("sway".to_string(), today.saturating_add(8));
+            }
             push_opinion(world, target, actor, "Swayed", 15, expires);
             CommandResult::ok(format!("Swayed {} (+15 opinion).", tname))
         }
@@ -3295,6 +3748,9 @@ fn handle_execute_interaction(
             CommandResult::ok(format!("Won the heart of {}.", tname))
         }
         InteractionKind::GiftGold => {
+            if let Some(a) = world.person_mut(actor) {
+                a.cooldowns.insert("gift_gold".to_string(), today.saturating_add(8));
+            }
             if let Some(t) = world.person_mut(target) {
                 t.wealth = t.wealth.saturating_add(opt.gold_cost);
             }
@@ -3306,10 +3762,14 @@ fn handle_execute_interaction(
             push_opinion(world, target, actor, "Hosted Feast", 18, expires);
             if let Some(a) = world.person_mut(actor) {
                 a.stress = a.stress.saturating_sub(15);
+                a.cooldowns.insert("invite_feast".to_string(), today.saturating_add(16));
             }
             CommandResult::ok(format!("Feasted with {} (-15 Stress, +18 opinion).", tname))
         }
         InteractionKind::ChallengeDuel => {
+            if let Some(a) = world.person_mut(actor) {
+                a.cooldowns.insert("challenge_duel".to_string(), today.saturating_add(16));
+            }
             let a_pwr = world
                 .person(actor)
                 .map(|p| p.skills.combat as u32 + crate::mystic::person_combat_bonus(world, actor) as u32)
@@ -3337,6 +3797,9 @@ fn handle_execute_interaction(
             }
         }
         InteractionKind::InsultDenounce => {
+            if let Some(a) = world.person_mut(actor) {
+                a.cooldowns.insert("insult_denounce".to_string(), today.saturating_add(8));
+            }
             set_mutual_relation(world, actor, target, RelationshipKind::Rival);
             push_opinion(world, target, actor, "Publicly Denounced", -35, expires);
             CommandResult::ok(format!("Denounced {} as a rival.", tname))
@@ -3378,17 +3841,44 @@ fn handle_execute_interaction(
             CommandResult::ok(format!("Completed trade with {} (+{}g net profit).", tname, paid_margin))
         }
         InteractionKind::AskToApprentice => {
+            let Some((craft_kind, workshop_opt)) = target_craft_and_workshop(world, target) else {
+                rollback_spend(world);
+                return CommandResult::err("Target is not a craftsperson or workshop owner.");
+            };
+            // Remove actor from any prior apprenticeship before enrolling in target's workshop!
+            for prop in &mut world.properties {
+                prop.apprentices.retain(|&id| id != actor);
+            }
+            let mut enrolled_building = None;
+            if let Some(prop_id) = workshop_opt {
+                if let Some(prop) = world.properties.get_mut(prop_id.index()) {
+                    if !prop.apprentices.contains(&actor) {
+                        prop.apprentices.push(actor);
+                    }
+                    enrolled_building = Some(prop.building_id);
+                }
+            }
             if let Some(a) = world.person_mut(actor) {
                 a.relations.insert(target, RelationshipKind::Mentor);
                 a.skills.crafting = a.skills.crafting.saturating_add(4).min(100);
-                if matches!(a.role, SocialRole::Commoner { .. }) {
+                if let Some(bid) = enrolled_building {
+                    a.workplace = Some(bid);
+                }
+                if matches!(a.role, SocialRole::Commoner { .. } | SocialRole::Burgher { .. }) {
                     a.role = SocialRole::Burgher {
-                        craft: crate::types::CraftKind::Blacksmith,
+                        craft: craft_kind,
                         rank: BurgherRank::Apprentice,
                     };
                 }
             }
-            CommandResult::ok(format!("Became an apprentice under {}.", tname))
+            if let Some(t) = world.person_mut(target) {
+                t.relations.insert(actor, RelationshipKind::Apprentice);
+            }
+            CommandResult::ok(format!(
+                "Enrolled as an apprentice {} under {}.",
+                craft_kind.label(),
+                tname
+            ))
         }
         InteractionKind::TakeAsApprentice => {
             if let Some(a) = world.person_mut(actor) {
@@ -3555,6 +4045,7 @@ fn handle_execute_interaction(
             CommandResult::ok(format!("Took {} as your ward.", tname))
         }
         InteractionKind::LegitimizeBastard => {
+            conserve_sink_gold(world, opt.gold_cost);
             if let Some(t) = world.person_mut(target) {
                 t.is_bastard = false;
             }
@@ -3568,31 +4059,69 @@ fn handle_execute_interaction(
             CommandResult::ok(format!("{} converted to your faith.", tname))
         }
         InteractionKind::PrySecret => {
-            let existing = world
-                .secrets
-                .iter_mut()
-                .find(|s| !s.exposed && s.owner_id == target);
-            if let Some(s) = existing {
-                s.known_by.insert(actor);
-                CommandResult::ok(format!("Uncovered secret on {}: {}", tname, s.summary))
-            } else if world.rng.chance_pct(45) {
-                let sid = SecretId(world.secrets.len() as u32);
-                let mut known_by = BTreeSet::new();
-                known_by.insert(actor);
-                world.secrets.push(Secret {
-                    id: sid,
-                    kind: SecretKind::Embezzler,
-                    owner_id: target,
-                    related_person: None,
-                    summary: format!("{} quietly skimmed guild coin.", tname),
-                    known_by,
-                    exposed: false,
-                    created_year: world.clock.year,
-                });
-                CommandResult::ok(format!("Uncovered a secret held by {}!", tname))
-            } else {
-                CommandResult::ok(format!("Found no actionable secrets on {}.", tname))
+            // 1-season cooldown; uncover ONLY real existing secrets or real active hostile plots
+            // (NEVER fabricate fake embezzlement secrets!).
+            if let Some(a) = world.person_mut(actor) {
+                a.cooldowns.insert("pry_secret".to_string(), today.saturating_add(8));
             }
+            let actor_intrigue = world.person(actor).map(|p| p.skills.intrigue).unwrap_or(20);
+            let detect_pct = (35u32 + (actor_intrigue as u32) / 2).min(85);
+
+            // 1. Check real unexposed secrets owned by target that actor doesn't yet know
+            let real_secret_id = world
+                .secrets
+                .iter()
+                .find(|s| !s.exposed && s.owner_id == target && !s.known_by.contains(&actor))
+                .map(|s| s.id);
+            if let Some(sid) = real_secret_id {
+                if world.rng.chance_pct(detect_pct) {
+                    if let Some(s) = world.secrets.get_mut(sid.index()) {
+                        s.known_by.insert(actor);
+                        return CommandResult::ok(format!(
+                            "Uncovered real secret on {}: {}",
+                            tname, s.summary
+                        ));
+                    }
+                }
+                return CommandResult::ok(format!(
+                    "Your inquiries around {} turned up whispers, but no solid proof yet.",
+                    tname
+                ));
+            }
+
+            // 2. Check real active hostile schemes led or aided by target
+            let real_plot = world
+                .schemes
+                .iter()
+                .find(|s| {
+                    s.active
+                        && s.kind.is_hostile()
+                        && (s.owner_id == target || s.agents.contains(&target))
+                })
+                .map(|s| (s.kind, s.target_id));
+            if let Some((skind, plot_victim)) = real_plot {
+                if world.rng.chance_pct(detect_pct) {
+                    let vname = world.full_name(plot_victim);
+                    let sec_id = crate::intrigue::ensure_secret(
+                        world,
+                        target,
+                        SecretKind::TreasonousConspirator,
+                        Some(plot_victim),
+                        format!("{} is actively plotting {} against {}.", tname, skind.label(), vname),
+                    );
+                    if let Some(ms) = world.secrets.get_mut(sec_id.index()) {
+                        ms.known_by.insert(actor);
+                    }
+                    return CommandResult::ok(format!(
+                        "Uncovered an active {} plot by {} against {}!",
+                        skind.label(),
+                        tname,
+                        vname
+                    ));
+                }
+            }
+
+            CommandResult::ok(format!("Found no real secrets or active plots involving {}.", tname))
         }
         InteractionKind::ExposeSecret => {
             if let Some(sec_id) = world
@@ -3770,29 +4299,60 @@ fn handle_execute_interaction(
                 rollback_spend(world);
                 return CommandResult::err("Target is not your landed vassal.");
             };
-            let change_desc = if let Some(ti) = world.title_mut(tgt_title) {
+            let actor_lenient = !using_valid_hook
+                && world.person(actor).is_some_and(|p| {
+                    p.traits.contains(&Trait::Generous)
+                        || p.traits.contains(&Trait::Compassionate)
+                        || p.mind.generous_vs_greedy >= 20
+                });
+            let op_vassal = crate::people::compute_opinion_breakdown(world, target, actor).total;
+            let prefer_ease = actor_lenient || (!using_valid_hook && op_vassal <= -25);
+
+            let (change_desc, was_eased) = if let Some(ti) = world.title_mut(tgt_title) {
                 let c = ti.vassal_contract.get_or_insert_with(FeudalContract::default);
-                match (c.tax, c.levy) {
-                    (ObligationLevel::Low, _) => {
-                        c.tax = ObligationLevel::Normal;
-                        "raised taxes to Normal"
+                if prefer_ease && (c.tax != ObligationLevel::Low || c.levy != ObligationLevel::Low) {
+                    match (c.tax, c.levy) {
+                        (ObligationLevel::High, _) => {
+                            c.tax = ObligationLevel::Normal;
+                            ("eased taxes to Normal", true)
+                        }
+                        (_, ObligationLevel::High) => {
+                            c.levy = ObligationLevel::Normal;
+                            ("eased levies to Normal", true)
+                        }
+                        (ObligationLevel::Normal, _) => {
+                            c.tax = ObligationLevel::Low;
+                            ("eased taxes to Low", true)
+                        }
+                        (_, ObligationLevel::Normal) => {
+                            c.levy = ObligationLevel::Low;
+                            ("eased levies to Low", true)
+                        }
+                        _ => ("maintained low obligations", true),
                     }
-                    (ObligationLevel::Normal, _) => {
-                        c.tax = ObligationLevel::High;
-                        "raised taxes to High"
-                    }
-                    (ObligationLevel::High, ObligationLevel::Low) => {
-                        c.levy = ObligationLevel::Normal;
-                        "raised levies to Normal"
-                    }
-                    (ObligationLevel::High, ObligationLevel::Normal) => {
-                        c.levy = ObligationLevel::High;
-                        "raised levies to High"
-                    }
-                    (ObligationLevel::High, ObligationLevel::High) => {
-                        c.tax = ObligationLevel::Normal;
-                        c.levy = ObligationLevel::Normal;
-                        "eased obligations back to Normal"
+                } else {
+                    match (c.tax, c.levy) {
+                        (ObligationLevel::Low, _) => {
+                            c.tax = ObligationLevel::Normal;
+                            ("raised taxes to Normal", false)
+                        }
+                        (ObligationLevel::Normal, _) => {
+                            c.tax = ObligationLevel::High;
+                            ("raised taxes to High", false)
+                        }
+                        (ObligationLevel::High, ObligationLevel::Low) => {
+                            c.levy = ObligationLevel::Normal;
+                            ("raised levies to Normal", false)
+                        }
+                        (ObligationLevel::High, ObligationLevel::Normal) => {
+                            c.levy = ObligationLevel::High;
+                            ("raised levies to High", false)
+                        }
+                        (ObligationLevel::High, ObligationLevel::High) => {
+                            c.tax = ObligationLevel::Normal;
+                            c.levy = ObligationLevel::Normal;
+                            ("eased obligations back to Normal", true)
+                        }
                     }
                 }
             } else {
@@ -3802,9 +4362,15 @@ fn handle_execute_interaction(
             if let Some(a) = world.person_mut(actor) {
                 a.cooldowns.insert("modify_contract".to_string(), today.saturating_add(16));
             }
-            if !using_valid_hook {
-                let delta = if change_desc.starts_with("eased") { 12 } else { -15 };
-                push_opinion(world, target, actor, "Modified Feudal Contract", delta, expires);
+            if was_eased {
+                push_opinion(world, target, actor, "Eased Feudal Contract", 15, expires);
+                if let Some(vt_cap) = crate::titles::realm_capital_town(world, tgt_title) {
+                    if let Some(tw) = world.town_mut(vt_cap) {
+                        tw.unrest = tw.unrest.saturating_sub(5);
+                    }
+                }
+            } else if !using_valid_hook {
+                push_opinion(world, target, actor, "Raised Feudal Obligations", -15, expires);
             }
             crate::titles::reconcile_all_titles(world);
             CommandResult::ok(format!("Modified {}'s feudal contract ({}).", tname, change_desc))
@@ -3814,6 +4380,9 @@ fn handle_execute_interaction(
             let my_town = world.person(actor).map(|p| p.home_town).unwrap_or(TownId(0));
             let today = world.clock.total_days;
             let captor_tile = crate::travel::safe_town_tile(world, my_town);
+            let lawful = world
+                .person(target)
+                .is_some_and(|p| p.traitor_revocation_cause);
             if let Some(t) = world.person_mut(target) {
                 t.tile = captor_tile;
                 t.activity = ActivityMode::Imprisoned {
@@ -3840,21 +4409,42 @@ fn handle_execute_interaction(
                     fac.active = false;
                 }
             }
-            CommandResult::ok(format!("Imprisoned {} in the dungeon.", tname))
+            if !lawful {
+                apply_tyranny(world, actor, target, "imprisonment", -15, 8);
+                CommandResult::ok(format!("Imprisoned {} in the dungeon (tyranny incurred).", tname))
+            } else {
+                CommandResult::ok(format!("Lawfully imprisoned traitor {} (0 tyranny).", tname))
+            }
         }
         InteractionKind::Execute => {
+            let lawful = world
+                .person(target)
+                .is_some_and(|p| p.traitor_revocation_cause);
             crate::people::on_person_died(world, target, DeathCause::Execution);
             if crate::mystic::person_has_artifact(world, actor, crate::types::ArtifactKind::DiademOfConcord) {
                 if let Some(a) = world.person_mut(actor) {
                     a.stress = a.stress.saturating_add(15).min(100);
                 }
             }
-            CommandResult::ok(format!("Executed {}.", tname))
+            if !lawful {
+                apply_tyranny(world, actor, target, "execution", -25, 15);
+                CommandResult::ok(format!("Executed {} (tyranny incurred).", tname))
+            } else {
+                CommandResult::ok(format!("Lawfully executed traitor {} (0 tyranny).", tname))
+            }
         }
         InteractionKind::BanishExile => {
+            let lawful = world
+                .person(target)
+                .is_some_and(|p| p.traitor_revocation_cause);
             let from_town = world.person(target).map(|p| p.home_town).unwrap_or(TownId(0));
             crate::travel::banish_person(world, target, from_town);
-            CommandResult::ok(format!("Banished {} beyond the town walls.", tname))
+            if !lawful {
+                apply_tyranny(world, actor, target, "banishment", -15, 8);
+                CommandResult::ok(format!("Banished {} beyond the town walls (tyranny incurred).", tname))
+            } else {
+                CommandResult::ok(format!("Lawfully banished traitor {} (0 tyranny).", tname))
+            }
         }
         InteractionKind::Pardon => {
             let home_center = world
@@ -3872,6 +4462,7 @@ fn handle_execute_interaction(
             CommandResult::ok(format!("Pardoned and released {}.", tname))
         }
         InteractionKind::EnnobleOrKnight => {
+            conserve_sink_gold(world, opt.gold_cost);
             if let Some(t) = world.person_mut(target) {
                 t.is_knight = true;
                 t.prestige += 25;
@@ -3881,6 +4472,94 @@ fn handle_execute_interaction(
             push_opinion(world, target, actor, "Dubbed Knight", 35, None);
             CommandResult::ok(format!("Ennobled and knighted {}!", tname))
         }
+    }
+}
+
+/// Infers a target's actual `CraftKind` and owned workshop `PropertyId` (if any)
+/// so `AskToApprentice` matches the master's true trade and enrolls in `Property::apprentices`.
+fn target_craft_and_workshop(
+    world: &SimWorld,
+    target: PersonId,
+) -> Option<(crate::types::CraftKind, Option<PropertyId>)> {
+    let tp = world.person(target)?;
+    let role_craft = match tp.role {
+        SocialRole::Burgher { craft, .. } => Some(craft),
+        _ => None,
+    };
+    let workshop = tp.owned_properties.iter().copied().find_map(|pid| {
+        let prop = world.properties.get(pid.index())?;
+        let craft = match prop.kind {
+            BuildingKind::Smithy => Some(crate::types::CraftKind::Blacksmith),
+            BuildingKind::Weaver => Some(crate::types::CraftKind::Weaver),
+            BuildingKind::Kiln => Some(crate::types::CraftKind::PotterKiln),
+            BuildingKind::Windmill => Some(crate::types::CraftKind::Miller),
+            BuildingKind::Apothecary => Some(crate::types::CraftKind::Apothecary),
+            BuildingKind::Market => Some(crate::types::CraftKind::Merchant),
+            BuildingKind::Library => Some(crate::types::CraftKind::Scholar),
+            BuildingKind::Dock => Some(crate::types::CraftKind::Shipwright),
+            BuildingKind::Tavern => Some(crate::types::CraftKind::Tavernkeep),
+            _ => None,
+        }?;
+        Some((craft, pid))
+    });
+    match (role_craft, workshop) {
+        (Some(rc), Some((_, pid))) => Some((rc, Some(pid))),
+        (Some(rc), None) => Some((rc, None)),
+        (None, Some((wc, pid))) => Some((wc, Some(pid))),
+        (None, None) => None,
+    }
+}
+
+/// Unified player/AI Tyranny handler for unlawful `Imprison`, `Execute`, and `BanishExile`:
+/// penalizes realm vassals & councillors, reduces crown legitimacy, raises `Title.threat`,
+/// and angers the victim's house.
+pub fn apply_tyranny(
+    world: &mut SimWorld,
+    ruler: PersonId,
+    victim: PersonId,
+    action_label: &str,
+    vassal_penalty: i16,
+    legitimacy_loss: u8,
+) {
+    let Some(my_title) = crate::titles::primary_title(world, ruler)
+        .or_else(|| crate::titles::regency_title(world, ruler))
+    else {
+        return;
+    };
+    let top_id = crate::titles::top_liege(world, my_title);
+    let expires = Some(world.clock.year.saturating_add(12));
+    let label = format!("Tyrannical {}", action_label);
+
+    let mut penalized = BTreeSet::new();
+    // Penalize all landed vassals in the realm
+    for vt in crate::titles::realm_vassal_titles(world, top_id) {
+        if let Some(vh) = world.title(vt).and_then(|t| t.holder) {
+            if vh != ruler && vh != victim && penalized.insert(vh) {
+                push_opinion(world, vh, ruler, &label, vassal_penalty, expires);
+            }
+        }
+    }
+    // Penalize sitting councillors
+    if let Some(council) = world.title(top_id).map(|t| t.council.clone()) {
+        for seat in CouncilSeat::ALL {
+            if let Some(cid) = council.get(seat) {
+                if cid != ruler && cid != victim && penalized.insert(cid) {
+                    push_opinion(world, cid, ruler, &label, vassal_penalty, expires);
+                }
+            }
+        }
+    }
+    // Penalize victim's close kin / house head
+    if let Some(vhouse) = world.person(victim).map(|p| p.house_id) {
+        if let Some(head) = world.house(vhouse).and_then(|h| h.head_id) {
+            if head != ruler && head != victim && penalized.insert(head) {
+                push_opinion(world, head, ruler, &label, vassal_penalty - 15, expires);
+            }
+        }
+    }
+    if let Some(top_t) = world.title_mut(top_id) {
+        top_t.legitimacy = top_t.legitimacy.saturating_sub(legitimacy_loss);
+        top_t.threat = top_t.threat.saturating_add(legitimacy_loss / 2).min(100);
     }
 }
 
@@ -3937,11 +4616,11 @@ fn handle_resolve_dilemma(world: &mut SimWorld, dilemma_id: u32, choice_id: &str
         let amt = choice.gold_delta as u32;
         if let Some(p) = world.person_mut(card.person_id) {
             p.wealth = p.wealth.saturating_add(amt);
+            world.economy_ledger.total_minted_gold = world
+                .economy_ledger
+                .total_minted_gold
+                .saturating_add(amt as u64);
         }
-        world.economy_ledger.total_minted_gold = world
-            .economy_ledger
-            .total_minted_gold
-            .saturating_add(amt as u64);
     } else if choice.gold_delta < 0 {
         let amt = (-choice.gold_delta) as u32;
         if let Some(ht) = home_town {
@@ -4050,7 +4729,13 @@ fn handle_resolve_dilemma(world: &mut SimWorld, dilemma_id: u32, choice_id: &str
                 if let Some(p) = world.person_mut(card.person_id) {
                     match sk {
                         "trading" => p.skills.trading = p.skills.trading.saturating_add(amt).min(100),
+                        "crafting" => p.skills.crafting = p.skills.crafting.saturating_add(amt).min(100),
                         "combat" => p.skills.combat = p.skills.combat.saturating_add(amt).min(100),
+                        "exploration" => p.skills.exploration = p.skills.exploration.saturating_add(amt).min(100),
+                        "diplomacy" => {
+                            p.skills.diplomacy = p.skills.diplomacy.saturating_add(amt).min(100);
+                            p.prestige += 15;
+                        }
                         "leadership" => {
                             p.skills.leadership = p.skills.leadership.saturating_add(amt).min(100);
                             p.prestige += 20;
@@ -4139,6 +4824,11 @@ fn handle_create_duchy(
         peak_towns: towns.len() as u16,
         peak_tier: TitleTier::Duchy,
         fall_cause: None,
+        rally_cooldown_days: 0,
+        last_law_change_year: 0,
+        threat: 0,
+        herd_strength: 0,
+        vassal_obedience: 75,
     });
 
     for tid in towns {
@@ -4224,6 +4914,11 @@ fn handle_create_vassal_kingdom(
         peak_towns: (duchies.len() * 2) as u16,
         peak_tier: TitleTier::Kingdom,
         fall_cause: None,
+        rally_cooldown_days: 0,
+        last_law_change_year: 0,
+        threat: 0,
+        herd_strength: 0,
+        vassal_obedience: 75,
     });
     for did in duchies {
         let _ = crate::titles::set_liege(world, did, Some(kid));
@@ -4298,6 +4993,15 @@ fn handle_form_hybrid_culture(world: &mut SimWorld, target_culture: CultureId) -
         way_of_life: WayOfLife::FrontierFolk,
         acceptance,
         created_year: world.clock.year,
+        ethos: [0; 4],
+        dialect_seed: 0,
+            heritage_id: crate::types::HeritageId(0),
+            formed_year: 0,
+            prestige_gravity: 10,
+            extinct_year: None,
+            obsession: None,
+            aesthetics: crate::types::CultureAesthetics::default(),
+            phonetics: crate::types::PhoneticProfile::default(),
     });
     if let Some(p) = world.person_mut(pid) {
         p.culture_id = new_id;
@@ -4317,39 +5021,47 @@ fn check_life_path_progress(world: &mut SimWorld, pid: PersonId) {
     }
 
     let met = match (lp.kind, lp.step) {
+        // Real deed-based milestones (no freebie passive checks!)
         (LifePathKind::CraftAndMerchant, 1) => world.person(pid).is_some_and(|p| {
-            matches!(p.role, SocialRole::Burgher { .. }) || p.skills.crafting >= 35
+            matches!(p.role, SocialRole::Burgher { .. })
+                || p.cooldowns.contains_key("trade_goods")
         }),
-        (LifePathKind::CraftAndMerchant, 2) => {
-            world.person(pid).is_some_and(|p| !p.owned_properties.is_empty())
-        }
-        (LifePathKind::CraftAndMerchant, 3) => {
-            world.person(pid).is_some_and(|p| p.wealth >= 120 || p.skills.trading >= 50)
-        }
+        (LifePathKind::CraftAndMerchant, 2) => world.person(pid).is_some_and(|p| {
+            !p.owned_properties.is_empty()
+                || world.ships.iter().any(|s| s.active && s.captain_id == Some(pid))
+        }),
+        (LifePathKind::CraftAndMerchant, 3) => world.person(pid).is_some_and(|p| {
+            (p.wealth >= 120 && p.skills.trading >= 45) || p.owned_properties.len() >= 2
+        }),
         (LifePathKind::CraftAndMerchant, 4) => world
             .guilds
             .iter()
             .any(|g| g.guildmaster == Some(pid))
-            || world.person(pid).is_some_and(|p| p.wealth >= 250),
+            || world.person(pid).is_some_and(|p| p.owned_properties.len() >= 2 && p.wealth >= 220),
         (LifePathKind::CraftAndMerchant, _) => {
             crate::titles::is_sitting_ruler(world, pid)
-                || world.person(pid).is_some_and(|p| p.owned_properties.len() >= 3)
+                || world.person(pid).is_some_and(|p| p.owned_properties.len() >= 3 && p.prestige >= 120)
         }
         (LifePathKind::SwordAndAdventurer, 1) => world.person(pid).is_some_and(|p| {
-            p.skills.combat >= 35 || matches!(p.role, SocialRole::Outcast { kind: OutcastKind::Mercenary | OutcastKind::Adventurer })
+            p.cooldowns.contains_key("enlist_watch")
+                || p.cooldowns.contains_key("challenge_duel")
+                || matches!(p.role, SocialRole::Outcast { kind: OutcastKind::Mercenary | OutcastKind::Adventurer })
         }),
         (LifePathKind::SwordAndAdventurer, 2) => {
             world.person(pid).is_some_and(|p| p.prestige >= 40 && p.skills.combat >= 45)
         }
         (LifePathKind::SwordAndAdventurer, 3) => {
             world.camps.iter().any(|c| c.active && c.leader_id == pid)
-                || world.person(pid).is_some_and(|p| p.skills.leadership >= 50)
+                || world.person(pid).is_some_and(|p| p.visited_towns.len() >= 2 && p.skills.combat >= 55)
         }
         (LifePathKind::SwordAndAdventurer, 4) => {
-            world.person(pid).is_some_and(|p| p.is_knight || p.skills.combat >= 65)
+            world.person(pid).is_some_and(|p| p.is_knight || (p.skills.combat >= 70 && p.prestige >= 80))
         }
         (LifePathKind::SwordAndAdventurer, _) => crate::titles::is_sitting_ruler(world, pid),
-        (LifePathKind::Shadow, 1) => world.secrets.iter().any(|s| s.known_by.contains(&pid)),
+        (LifePathKind::Shadow, 1) => world
+            .secrets
+            .iter()
+            .any(|s| s.known_by.contains(&pid) && s.owner_id != pid),
         (LifePathKind::Shadow, 2) => world.hooks.iter().any(|h| h.holder_id == pid),
         (LifePathKind::Shadow, 3) => {
             world.schemes.iter().any(|s| s.owner_id == pid && !s.agents.is_empty())
@@ -4357,22 +5069,31 @@ fn check_life_path_progress(world: &mut SimWorld, pid: PersonId) {
         (LifePathKind::Shadow, 4) => world.hooks.iter().any(|h| {
             h.holder_id == pid && crate::titles::is_sitting_ruler(world, h.target_id)
         }),
-        (LifePathKind::Shadow, _) => world
-            .schemes
-            .iter()
-            .any(|s| s.owner_id == pid && s.kind == SchemeKind::PalaceCoup),
-        (LifePathKind::Faith, 1) => {
-            world.person(pid).is_some_and(|p| p.faith_id.is_some())
-        }
+        (LifePathKind::Shadow, _) => world.schemes.iter().any(|s| {
+            s.owner_id == pid
+                && matches!(
+                    s.kind,
+                    SchemeKind::PalaceCoup | SchemeKind::StealArtifact | SchemeKind::Murder
+                )
+        }),
+        (LifePathKind::Faith, 1) => world.person(pid).is_some_and(|p| {
+            p.cooldowns.contains_key("pilgrimage") || p.cooldowns.contains_key("tend_preach")
+        }),
         (LifePathKind::Faith, 2) => world
             .person(pid)
-            .is_some_and(|p| p.blessed_until_year.is_some() || !p.plague_immune.is_empty()),
+            .is_some_and(|p| p.blessed_until_year.is_some() && p.skills.scholarship >= 35),
         (LifePathKind::Faith, 3) => world
             .orders
             .iter()
             .any(|o| o.members.contains(&pid))
-            || world.person(pid).is_some_and(|p| matches!(p.role, SocialRole::Clergy { .. })),
-        (LifePathKind::Faith, 4) => world.person(pid).is_some_and(|p| p.prestige >= 80),
+            || world.person(pid).is_some_and(|p| {
+                matches!(p.role, SocialRole::Clergy { .. }) && p.prestige >= 50
+            }),
+        (LifePathKind::Faith, 4) => world.person(pid).is_some_and(|p| {
+            p.prestige >= 90
+                && (world.orders.iter().any(|o| o.grandmaster == Some(pid))
+                    || p.skills.scholarship >= 60)
+        }),
         (LifePathKind::Faith, _) => world
             .faiths
             .iter()
@@ -4441,50 +5162,96 @@ fn fire_mental_break_dilemma(world: &mut SimWorld, pid: PersonId) {
 }
 
 fn build_succession_handoff(world: &SimWorld, deceased_id: PersonId) -> SuccessionHandoff {
-    let (age, cause, house_id, children, existing_ep) = match world.person(deceased_id) {
+    let (age, cause, house_id, home_town, children, existing_ep) = match world.person(deceased_id) {
         Some(p) => {
             let dc = match p.activity {
                 ActivityMode::Dead { cause, .. } => cause,
                 _ => DeathCause::OldAge,
             };
-            (p.age, dc, p.house_id, p.children.clone(), p.epitaph.clone())
+            (p.age, dc, p.house_id, p.home_town, p.children.clone(), p.epitaph.clone())
         }
-        None => (0, DeathCause::OldAge, crate::id::HouseId(0), Vec::new(), None),
+        None => (0, DeathCause::OldAge, crate::id::HouseId(0), TownId(0), Vec::new(), None),
     };
 
     let epitaph = existing_ep
         .unwrap_or_else(|| crate::chronicle::generate_epitaph(world, deceased_id, cause));
 
-    let mut candidates: Vec<HeirCandidate> = Vec::new();
-    for cid in children {
-        if let Some(c) = world.person(cid) {
-            if c.alive {
-                candidates.push(HeirCandidate {
-                    person_id: cid,
-                    name: world.full_name(cid),
-                    relation: "Child".to_string(),
-                    age: c.age,
-                });
+    // Determine governing SuccessionLaw from deceased's home realm/barony
+    let law = crate::titles::town_top_realm(world, home_town)
+        .and_then(|rid| world.title(rid))
+        .map(|t| t.succession_law)
+        .unwrap_or(SuccessionLaw::Primogeniture);
+
+    let mut raw_candidates: Vec<(PersonId, String, u16, bool, bool)> = Vec::new();
+    let mut seen: BTreeSet<PersonId> = BTreeSet::new();
+    for cid in &children {
+        if let Some(c) = world.person(*cid) {
+            if c.alive && seen.insert(*cid) {
+                raw_candidates.push((
+                    *cid,
+                    if c.is_bastard { "Natural Child".to_string() } else { "Child".to_string() },
+                    c.age,
+                    !c.is_bastard,
+                    c.traitor_revocation_cause,
+                ));
             }
         }
     }
-    for p in &world.people {
-        if p.alive
-            && p.id != deceased_id
-            && p.house_id == house_id
-            && !candidates.iter().any(|c| c.person_id == p.id)
-        {
-            candidates.push(HeirCandidate {
-                person_id: p.id,
-                name: world.full_name(p.id),
-                relation: "Dynasty Kin".to_string(),
-                age: p.age,
-            });
-            if candidates.len() >= 6 {
-                break;
-            }
+    let p_start = world.first_alive_person.min(world.people.len());
+    for p in &world.people[p_start..] {
+        if p.alive && p.id != deceased_id && p.house_id == house_id && seen.insert(p.id) {
+            raw_candidates.push((
+                p.id,
+                "Dynasty Kin".to_string(),
+                p.age,
+                false,
+                p.traitor_revocation_cause,
+            ));
         }
     }
+
+    // Law-accurate candidate ordering (always placing non-traitors ahead of traitors!)
+    raw_candidates.sort_by_key(|&(pid, ref rel, c_age, is_legit_child, is_traitor)| {
+        let p = world.person(pid);
+        let prestige = p.map(|x| x.prestige).unwrap_or(0);
+        let dip_lead = p
+            .map(|x| x.skills.diplomacy as i32 + x.skills.leadership as i32)
+            .unwrap_or(0);
+        let traitor_rank: u8 = if is_traitor { 1 } else { 0 };
+        match law {
+            SuccessionLaw::Primogeniture | SuccessionLaw::Partition => {
+                let tier: u8 = if is_legit_child {
+                    0
+                } else if rel == "Natural Child" {
+                    1
+                } else {
+                    2
+                };
+                (traitor_rank, tier, std::cmp::Reverse(c_age as i32), std::cmp::Reverse(prestige), pid.0)
+            }
+            SuccessionLaw::FeudalElective => {
+                let adult_tier: u8 = if c_age >= 16 { 0 } else { 1 };
+                let score = dip_lead + prestige / 10;
+                (traitor_rank, adult_tier, std::cmp::Reverse(score), std::cmp::Reverse(c_age as i32), pid.0)
+            }
+            SuccessionLaw::Tanistry => {
+                let elder_tier: u8 = if c_age >= 25 { 0 } else if c_age >= 16 { 1 } else { 2 };
+                let score = prestige + dip_lead + (c_age as i32) * 2;
+                (traitor_rank, elder_tier, std::cmp::Reverse(score), std::cmp::Reverse(c_age as i32), pid.0)
+            }
+        }
+    });
+
+    let candidates: Vec<HeirCandidate> = raw_candidates
+        .into_iter()
+        .take(6)
+        .map(|(pid, relation, c_age, _, _)| HeirCandidate {
+            person_id: pid,
+            name: world.full_name(pid),
+            relation,
+            age: c_age,
+        })
+        .collect();
 
     let primary_heir = candidates.first().map(|c| c.person_id);
     SuccessionHandoff {
